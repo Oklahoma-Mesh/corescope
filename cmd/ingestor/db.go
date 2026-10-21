@@ -18,6 +18,7 @@ import (
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
@@ -2208,10 +2209,11 @@ type DroppedPacket struct {
 
 // InsertDroppedPacket records a rejected packet in the dropped_packets table.
 func (s *Store) InsertDroppedPacket(dp *DroppedPacket) error {
-	_, err := s.db.Exec(
-		`INSERT INTO dropped_packets (hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		dp.Hash, dp.RawHex, dp.Reason, dp.ObserverID, dp.ObserverName, dp.NodePubKey, dp.NodeName,
-	)
+	err := dropped.NewWriter(s.db, dialect.SQLite).Insert(dropped.Packet{
+		Hash: dp.Hash, RawHex: dp.RawHex, Reason: dp.Reason,
+		ObserverID: dp.ObserverID, ObserverName: dp.ObserverName,
+		NodePubKey: dp.NodePubKey, NodeName: dp.NodeName,
+	})
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		return fmt.Errorf("insert dropped packet: %w", err)
@@ -2226,11 +2228,10 @@ func (s *Store) PruneDroppedPackets(retentionDays int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
-	result, err := s.db.Exec(`DELETE FROM dropped_packets WHERE dropped_at < ?`, cutoff)
+	n, err := dropped.NewWriter(s.db, dialect.SQLite).Prune(cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune dropped packets: %w", err)
 	}
-	n, _ := result.RowsAffected()
 	if n > 0 {
 		log.Printf("Pruned %d dropped packet(s) older than %d days", n, retentionDays)
 	}
