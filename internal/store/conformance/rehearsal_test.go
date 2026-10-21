@@ -38,7 +38,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	// transmissions moves in its own slice; until then the feed's foreign key
 	// and join get a stand-in with the joined columns, filled from the source.
 	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
-		clientrx.PostgresReceptionsDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
+		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
 	copyStandIns(t, src, pg.db)
 
 	for _, c := range []struct {
@@ -49,11 +49,15 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		{"dropped_packets", dropped.CopyToPostgres},
 		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
 		{"client_receptions + client_observers", clientrx.CopyReceptionsToPostgres},
+		{"client_rf_samples + client_rx_observations", clientrx.CopyRfToPostgres},
 	} {
 		var want int64
 		countSQL := `SELECT COUNT(*) FROM ` + c.name
-		if c.name == "client_receptions + client_observers" {
+		switch c.name {
+		case "client_receptions + client_observers":
 			countSQL = `SELECT (SELECT COUNT(*) FROM client_receptions) + (SELECT COUNT(*) FROM client_observers)`
+		case "client_rf_samples + client_rx_observations":
+			countSQL = `SELECT (SELECT COUNT(*) FROM client_rf_samples) + (SELECT COUNT(*) FROM client_rx_observations)`
 		}
 		if err := src.QueryRow(countSQL).Scan(&want); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -144,6 +148,13 @@ func compareClientRx(t *testing.T, lite, pg backend) {
 		t.Fatalf("clientrx leader rows: %d vs %d", len(la), len(lb))
 	}
 	t.Logf("client_receptions: %d coverage rows, %d leader rows identical on both", len(a), len(la))
+	for _, table := range []string{"client_rf_samples", "client_rx_observations"} {
+		ra, rb := allRows(t, lite.db, table), allRows(t, pg.db, table)
+		if !reflect.DeepEqual(ra, rb) {
+			t.Fatalf("%s rows differ: %d vs %d", table, len(ra), len(rb))
+		}
+		t.Logf("%s: %d rows identical on both", table, len(ra))
+	}
 }
 
 func compareMetrics(t *testing.T, lite, pg backend) {

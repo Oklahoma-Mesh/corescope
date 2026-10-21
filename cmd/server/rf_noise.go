@@ -5,17 +5,14 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
+
+	"github.com/meshcore-analyzer/store/clientrx"
 )
 
 // rfNoiseRow is one raw client_rf_samples reading: a companion's own noise
 // floor reading paired with its GPS fix.
-type rfNoiseRow struct {
-	Lat, Lon   float64
-	NoiseFloor int
-	Stationary bool
-}
+type rfNoiseRow = clientrx.NoiseRow
 
 // rfNoiseFeatureCap bounds the number of hex cells returned in one response,
 // mirroring coverageFeatureCap (#12) for the same reason: a wide bbox at high
@@ -146,31 +143,11 @@ func (s *Server) requireClientRfSamples(w http.ResponseWriter, r *http.Request) 
 // queryRfNoiseRows returns raw RF-environment samples within a bbox, over a
 // time window (days; 0 = all time). Read-only (server RO connection).
 func (s *Server) queryRfNoiseRows(days int, b bbox) ([]rfNoiseRow, error) {
-	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?", "noise_floor IS NOT NULL"}
-	args := []interface{}{b.MinLat, b.MaxLat, b.MinLon, b.MaxLon}
+	since := ""
 	if days > 0 {
-		since := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
-		where = append(where, "sampled_at >= ?")
-		args = append(args, since)
+		since = time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
 	}
-	rows, err := s.db.conn.Query(`
-		SELECT lat, lon, noise_floor, stationary
-		FROM client_rf_samples
-		WHERE `+strings.Join(where, " AND "), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []rfNoiseRow{}
-	for rows.Next() {
-		var lat, lon float64
-		var noiseFloor, stationary int
-		if err := rows.Scan(&lat, &lon, &noiseFloor, &stationary); err != nil {
-			return nil, err
-		}
-		out = append(out, rfNoiseRow{Lat: lat, Lon: lon, NoiseFloor: noiseFloor, Stationary: stationary != 0})
-	}
-	return out, rows.Err()
+	return s.db.clientRx().NoiseRows(since, clientrx.BBox(b))
 }
 
 // handleRfNoise serves the RF noise-floor map layer as GeoJSON hex cells,
