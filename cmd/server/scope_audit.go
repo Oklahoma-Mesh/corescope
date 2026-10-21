@@ -30,6 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/meshcore-analyzer/store/declregions"
+	"github.com/meshcore-analyzer/store/dialect"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -110,8 +112,7 @@ func (db *DB) declaredRegionsTablePresent() bool {
 	if db.hasDeclaredRegionsTable || db.declaredRegionsTableLate.Load() {
 		return true
 	}
-	var n int
-	if err := db.conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'node_declared_regions'`).Scan(&n); err != nil || n == 0 {
+	if !declregions.NewReader(db.conn, dialect.SQLite).Present() {
 		return false
 	}
 	db.declaredRegionsTableLate.Store(true)
@@ -187,34 +188,13 @@ func (db *DB) AllCurrentDeclaredRegions() ([]DeclaredRegionsRow, error) {
 	}
 
 	if db.declaredRegionsTablePresent() {
-		rows, err := db.conn.Query(`
-			WITH ranked AS (
-				SELECT target, observed_at, regions_csv, truncated,
-					ROW_NUMBER() OVER (PARTITION BY target ORDER BY observed_at DESC) AS rn
-				FROM node_declared_regions
-			)
-			SELECT target, observed_at, regions_csv, truncated
-			FROM ranked
-			WHERE rn = 1
-		`)
+		latest, err := declregions.NewReader(db.conn, dialect.SQLite).LatestPerTarget()
 		if err != nil {
 			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
 		}
-		for rows.Next() {
-			var d DeclaredRegionsRow
-			var truncated int
-			if err := rows.Scan(&d.Target, &d.ObservedAt, &d.RegionsCSV, &truncated); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("declared regions from node_declared_regions scan: %w", err)
-			}
-			d.Truncated = truncated == 1
-			keep(d)
+		for _, l := range latest {
+			keep(DeclaredRegionsRow{Target: l.Target, ObservedAt: l.ObservedAt, RegionsCSV: l.RegionsCSV, Truncated: l.Truncated})
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("declared regions from node_declared_regions rows: %w", err)
-		}
-		rows.Close()
 	}
 
 	if len(merged) == 0 {

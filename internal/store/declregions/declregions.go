@@ -1,0 +1,214 @@
+// Package declregions owns every SQL statement against node_declared_regions,
+// for both SQLite and Postgres (see docs/postgres-migration.md).
+//
+// The table stores repeaters' answers to a flood-allowed region list request,
+// relayed by mobile companions: observations, never state. "Current" for a
+// target is the greatest observed_at, not the greatest ingested_at, because a
+// drive buffered offline can arrive days late. Both cmd/server (scope audit)
+// and cmd/ingestor (region keys) read it; only the ingestor writes (#1283).
+package declregions
+
+import (
+	"database/sql"
+	"fmt"
+
+	"github.com/meshcore-analyzer/store/dialect"
+)
+
+// Declared is one declared-region observation.
+type Declared struct {
+	Target        string
+	RxPubkey      string
+	ObservedAt    string
+	IngestedAt    string
+	RegionsCSV    string
+	Truncated     bool
+	Lat, Lon      *float64
+	PosAccM       *float64
+	RepeaterClock *int64
+}
+
+// Latest is a target's most recent declaration.
+type Latest struct {
+	Target     string
+	ObservedAt string
+	RegionsCSV string
+	Truncated  bool
+}
+
+// Reader runs the read-only queries. It holds no state of its own.
+type Reader struct {
+	db *sql.DB
+	d  dialect.Dialect
+}
+
+func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+
+// Present reports whether the table exists. It is optional (#1975), so
+// callers re-probe while it is absent.
+func (r *Reader) Present() bool {
+	q := `SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_declared_regions'`
+	if r.d == dialect.Postgres {
+		q = `SELECT 1 WHERE to_regclass('node_declared_regions') IS NOT NULL`
+	}
+	var one int
+	return r.db.QueryRow(q).Scan(&one) == nil
+}
+
+// LatestPerTarget returns each target's most recent declaration. Two
+// declarations at the same observed_at resolve to the first-inserted one:
+// what SQLite returned before the tie was made explicit (checked), and now
+// the same on Postgres instead of depending on row order.
+func (r *Reader) LatestPerTarget() ([]Latest, error) {
+	rows, err := r.db.Query(`
+		WITH ranked AS (
+			SELECT target, observed_at, regions_csv, truncated,
+				ROW_NUMBER() OVER (PARTITION BY target ORDER BY observed_at DESC, id ASC) AS rn
+			FROM node_declared_regions
+		)
+		SELECT target, observed_at, regions_csv, truncated
+		FROM ranked
+		WHERE rn = 1
+		ORDER BY target`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Latest
+	for rows.Next() {
+		var l Latest
+		var truncated int
+		if err := rows.Scan(&l.Target, &l.ObservedAt, &l.RegionsCSV, &truncated); err != nil {
+			return nil, err
+		}
+		l.Truncated = truncated == 1
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// Current returns target's most recent declaration, or nil if it has none,
+// breaking an observed_at tie the same way as LatestPerTarget.
+func (r *Reader) Current(target string) (*Declared, error) {
+	var o Declared
+	var truncated int
+	err := r.db.QueryRow(r.d.Rebind(`
+		SELECT target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock
+		FROM node_declared_regions
+		WHERE target = ?
+		ORDER BY observed_at DESC, id ASC LIMIT 1`), target).
+		Scan(&o.Target, &o.RxPubkey, &o.ObservedAt, &o.IngestedAt, &o.RegionsCSV, &truncated, &o.Lat, &o.Lon, &o.PosAccM, &o.RepeaterClock)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	o.Truncated = truncated == 1
+	return &o, nil
+}
+
+// Writer runs the ingestor's writes. Only cmd/ingestor builds one (#1283).
+type Writer struct {
+	db *sql.DB
+	d  dialect.Dialect
+}
+
+func NewWriter(db *sql.DB, d dialect.Dialect) *Writer { return &Writer{db: db, d: d} }
+
+// Insert stores one declaration. Idempotent on (target, rx_pubkey,
+// observed_at); inserted is false when the row existed.
+func (w *Writer) Insert(o *Declared) (inserted bool, err error) {
+	truncated := 0
+	if o.Truncated {
+		truncated = 1
+	}
+	res, err := w.db.Exec(w.d.Rebind(`
+		INSERT INTO node_declared_regions
+			(target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(target, rx_pubkey, observed_at) DO NOTHING`),
+		o.Target, o.RxPubkey, o.ObservedAt, o.IngestedAt, o.RegionsCSV, truncated, o.Lat, o.Lon, o.PosAccM, o.RepeaterClock)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// Prune deletes declarations observed before cutoff (millisecond layout, as
+// stored). Returns the rows deleted.
+func (w *Writer) Prune(cutoff string) (int64, error) {
+	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM node_declared_regions WHERE observed_at < ?`), cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune node_declared_regions: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// PostgresDDL creates node_declared_regions on Postgres with the columns, key
+// and indexes cmd/ingestor's SQLite schema has.
+const PostgresDDL = `
+CREATE TABLE IF NOT EXISTS node_declared_regions (
+	id             BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+	target         TEXT NOT NULL,
+	rx_pubkey      TEXT NOT NULL,
+	observed_at    TEXT NOT NULL,
+	ingested_at    TEXT NOT NULL,
+	regions_csv    TEXT NOT NULL,
+	truncated      INTEGER NOT NULL DEFAULT 0,
+	lat            DOUBLE PRECISION,
+	lon            DOUBLE PRECISION,
+	pos_acc_m      DOUBLE PRECISION,
+	repeater_clock BIGINT,
+	UNIQUE (target, rx_pubkey, observed_at)
+);
+CREATE INDEX IF NOT EXISTS idx_ndr_target ON node_declared_regions (target, observed_at);
+CREATE INDEX IF NOT EXISTS idx_ndr_prune  ON node_declared_regions (observed_at);
+`
+
+// CopyToPostgres copies every row from a SQLite analyzer DB into an empty
+// Postgres table created from PostgresDDL, keeping ids and moving the
+// sequence on. Returns the rows copied.
+func CopyToPostgres(src, dst *sql.DB) (int64, error) {
+	rows, err := src.Query(`SELECT id, target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated,
+		lat, lon, pos_acc_m, repeater_clock FROM node_declared_regions ORDER BY id`)
+	if err != nil {
+		return 0, fmt.Errorf("read sqlite: %w", err)
+	}
+	defer rows.Close()
+	tx, err := dst.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	ins, err := tx.Prepare(`INSERT INTO node_declared_regions (id, target, rx_pubkey, observed_at, ingested_at,
+		regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`)
+	if err != nil {
+		return 0, err
+	}
+	defer ins.Close()
+	var n int64
+	for rows.Next() {
+		var id, truncated int64
+		var target, rx, observed, ingested, csv string
+		var lat, lon, acc sql.NullFloat64
+		var clock sql.NullInt64
+		if err := rows.Scan(&id, &target, &rx, &observed, &ingested, &csv, &truncated, &lat, &lon, &acc, &clock); err != nil {
+			return n, fmt.Errorf("read sqlite row: %w", err)
+		}
+		if _, err := ins.Exec(id, target, rx, observed, ingested, csv, truncated, lat, lon, acc, clock); err != nil {
+			return n, fmt.Errorf("insert id %d: %w", id, err)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return n, err
+	}
+	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('node_declared_regions', 'id'),
+		COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM node_declared_regions`); err != nil {
+		return n, fmt.Errorf("move id sequence: %w", err)
+	}
+	return n, tx.Commit()
+}

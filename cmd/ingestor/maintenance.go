@@ -9,6 +9,7 @@ import (
 
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
 )
 
@@ -204,12 +205,7 @@ func (s *Store) PruneOldClientDeclaredRegions(days int) (int64, error) {
 // specific side of it.
 func (s *Store) pruneOldClientDeclaredRegionsAt(cutoffInstant time.Time) (int64, error) {
 	cutoff := cutoffInstant.Format(rxTimeMillisLayout)
-	res, err := s.db.Exec(`DELETE FROM node_declared_regions WHERE observed_at < ?`, cutoff)
-	if err != nil {
-		return 0, fmt.Errorf("prune node_declared_regions: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	return declregions.NewWriter(s.db, dialect.SQLite).Prune(cutoff)
 }
 
 // SoftDeleteBlacklistedObservers marks observers in the blacklist as
