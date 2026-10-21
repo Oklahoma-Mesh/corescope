@@ -19,6 +19,7 @@ import (
 	"github.com/meshcore-analyzer/geofilter"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"golang.org/x/sync/singleflight"
 )
@@ -3057,49 +3058,26 @@ func (db *DB) GetDroppedPackets(limit int, observerID, nodePubkey string) ([]map
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	query := `SELECT id, hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name, dropped_at FROM dropped_packets`
-	var conditions []string
-	var args []interface{}
-	if observerID != "" {
-		conditions = append(conditions, "observer_id = ?")
-		args = append(args, observerID)
-	}
-	if nodePubkey != "" {
-		conditions = append(conditions, "node_pubkey = ?")
-		args = append(args, nodePubkey)
-	}
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
-	}
-	query += " ORDER BY dropped_at DESC LIMIT ?"
-	args = append(args, limit)
-
-	rows, err := db.conn.Query(query, args...)
+	packets, err := dropped.NewReader(db.conn, dialect.SQLite).List(limit, observerID, nodePubkey)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var results []map[string]interface{}
-	for rows.Next() {
-		var id int
-		var hash, rawHex, reason, obsID, obsName, pubkey, name, droppedAt sql.NullString
-		if err := rows.Scan(&id, &hash, &rawHex, &reason, &obsID, &obsName, &pubkey, &name, &droppedAt); err != nil {
-			continue
-		}
+	for _, p := range packets {
 		row := map[string]interface{}{
-			"id":            id,
-			"hash":          nullStr(hash),
-			"reason":        nullStr(reason),
-			"observer_id":   nullStr(obsID),
-			"observer_name": nullStr(obsName),
-			"node_pubkey":   nullStr(pubkey),
-			"node_name":     nullStr(name),
-			"dropped_at":    nullStr(droppedAt),
+			"id":            p.ID,
+			"hash":          nullStr(p.Hash),
+			"reason":        nullStr(p.Reason),
+			"observer_id":   nullStr(p.ObserverID),
+			"observer_name": nullStr(p.ObserverName),
+			"node_pubkey":   nullStr(p.NodePubKey),
+			"node_name":     nullStr(p.NodeName),
+			"dropped_at":    nullStr(p.DroppedAt),
 		}
 		// Only include raw_hex if explicitly requested (it's large)
-		if rawHex.Valid {
-			row["raw_hex"] = rawHex.String
+		if p.RawHex.Valid {
+			row["raw_hex"] = p.RawHex.String
 		}
 		results = append(results, row)
 	}
@@ -3149,9 +3127,8 @@ func (db *DB) GetNodePubkeysInArea(entry AreaEntry) ([]string, error) {
 
 // GetSignatureDropCount returns the total number of dropped packets.
 func (db *DB) GetSignatureDropCount() int64 {
-	var count int64
 	// Table may not exist yet if ingestor hasn't run the migration
-	err := db.conn.QueryRow("SELECT COUNT(*) FROM dropped_packets").Scan(&count)
+	count, err := dropped.NewReader(db.conn, dialect.SQLite).Count()
 	if err != nil {
 		return 0
 	}

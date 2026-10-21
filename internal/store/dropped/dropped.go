@@ -1,0 +1,160 @@
+// Package dropped owns every SQL statement against the dropped_packets table
+// (packets the ingestor rejected, e.g. on a bad signature, #793), for both
+// SQLite and Postgres (see docs/postgres-migration.md).
+//
+// dropped_at is stored in SQLite's CURRENT_TIMESTAMP text form,
+// "YYYY-MM-DD HH:MM:SS" in UTC, on both databases, so comparisons in SQL (the
+// prune) behave the same. It is read back as RFC 3339: the SQLite driver
+// parses columns declared DATETIME into time.Time, which database/sql then
+// formats that way, and that is what /api has always returned. Readers
+// normalise Postgres to match.
+package dropped
+
+import (
+	"database/sql"
+	"strings"
+	"time"
+
+	"github.com/meshcore-analyzer/store/dialect"
+)
+
+// sqliteTimestamp is the layout of SQLite's CURRENT_TIMESTAMP.
+const sqliteTimestamp = "2006-01-02 15:04:05"
+
+// asRFC3339 rewrites a "YYYY-MM-DD HH:MM:SS" value to the RFC 3339 form the
+// SQLite driver returns for DATETIME columns; anything else passes through.
+func asRFC3339(s sql.NullString) sql.NullString {
+	if !s.Valid {
+		return s
+	}
+	if t, err := time.Parse(sqliteTimestamp, s.String); err == nil {
+		s.String = t.UTC().Format(time.RFC3339Nano)
+	}
+	return s
+}
+
+// Packet is one dropped packet as recorded by the ingestor.
+type Packet struct {
+	Hash         string
+	RawHex       string
+	Reason       string
+	ObserverID   string
+	ObserverName string
+	NodePubKey   string
+	NodeName     string
+}
+
+// Row is a stored dropped packet. Text columns are nullable in the schema.
+type Row struct {
+	ID           int
+	Hash         sql.NullString
+	RawHex       sql.NullString
+	Reason       sql.NullString
+	ObserverID   sql.NullString
+	ObserverName sql.NullString
+	NodePubKey   sql.NullString
+	NodeName     sql.NullString
+	DroppedAt    sql.NullString
+}
+
+// Reader runs the read-only queries. It holds no state of its own.
+type Reader struct {
+	db *sql.DB
+	d  dialect.Dialect
+}
+
+func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+
+// List returns up to limit dropped packets, newest first, optionally only
+// those seen by observerID and/or attributed to nodePubkey. Packets dropped in
+// the same second come back newest-inserted first.
+func (r *Reader) List(limit int, observerID, nodePubkey string) ([]Row, error) {
+	q := `SELECT id, hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name, dropped_at FROM dropped_packets`
+	var conds []string
+	var args []interface{}
+	if observerID != "" {
+		conds = append(conds, "observer_id = ?")
+		args = append(args, observerID)
+	}
+	if nodePubkey != "" {
+		conds = append(conds, "node_pubkey = ?")
+		args = append(args, nodePubkey)
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY dropped_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := r.db.Query(r.d.Rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Row
+	for rows.Next() {
+		var p Row
+		if err := rows.Scan(&p.ID, &p.Hash, &p.RawHex, &p.Reason, &p.ObserverID, &p.ObserverName, &p.NodePubKey, &p.NodeName, &p.DroppedAt); err != nil {
+			return nil, err
+		}
+		p.DroppedAt = asRFC3339(p.DroppedAt)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// Count returns how many dropped packets are stored.
+func (r *Reader) Count() (int64, error) {
+	var n int64
+	err := r.db.QueryRow(`SELECT COUNT(*) FROM dropped_packets`).Scan(&n)
+	return n, err
+}
+
+// Writer runs the writes. Only cmd/ingestor builds one (#1283).
+type Writer struct {
+	db *sql.DB
+	d  dialect.Dialect
+}
+
+func NewWriter(db *sql.DB, d dialect.Dialect) *Writer { return &Writer{db: db, d: d} }
+
+// Insert records a dropped packet; dropped_at takes the database's default.
+func (w *Writer) Insert(p Packet) error {
+	_, err := w.db.Exec(w.d.Rebind(
+		`INSERT INTO dropped_packets (hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+		p.Hash, p.RawHex, p.Reason, p.ObserverID, p.ObserverName, p.NodePubKey, p.NodeName)
+	return err
+}
+
+// Prune deletes dropped packets older than cutoff and returns how many went.
+//
+// cutoff is RFC 3339 ("2026-10-13T12:00:00Z") but dropped_at is
+// "2026-10-13 12:00:00", and the comparison is textual on both databases.
+// The dates line up, but on the cutoff day ' ' sorts before 'T', so every row
+// from that day goes regardless of its time: up to a day early. Kept as is;
+// see docs/postgres-migration.md.
+func (w *Writer) Prune(cutoff string) (int64, error) {
+	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM dropped_packets WHERE dropped_at < ?`), cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// PostgresDDL creates dropped_packets on Postgres with the columns and indexes
+// the ingestor's SQLite migration (dropped_packets_v1) produces.
+const PostgresDDL = `
+CREATE TABLE IF NOT EXISTS dropped_packets (
+	id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+	hash          TEXT,
+	raw_hex       TEXT,
+	reason        TEXT NOT NULL,
+	observer_id   TEXT,
+	observer_name TEXT,
+	node_pubkey   TEXT,
+	node_name     TEXT,
+	dropped_at    TEXT DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+CREATE INDEX IF NOT EXISTS idx_dropped_observer ON dropped_packets (observer_id);
+CREATE INDEX IF NOT EXISTS idx_dropped_node ON dropped_packets (node_pubkey);
+`
