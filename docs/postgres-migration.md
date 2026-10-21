@@ -162,6 +162,31 @@ Where the statements are:
 Test-first throughout: each slice lands with its conformance cases, and the
 full existing suites must stay green.
 
+## Data migration
+
+Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies
+its tables unchanged (IDs included), moves identity sequences past the copied
+IDs, and has a conformance case that compares every reader across the two
+databases after the copy. The migration tool (phase 4) runs them in foreign-key
+order: parents (`observers`, `transmissions`) before children
+(`observations`, `tx_rewrite_feed`, ...).
+
+Measured on a production database (v3.14.0 release schema, nightly backup
+copy, opened read-only, 2026-10-21):
+
+- 18 tables, about 260,000 rows: 128k observations, 70k observer_metrics
+  rows, 50k transmissions, 10k advert_route_evidence rows, the rest small.
+  Even a row-at-a-time copy takes well under a minute.
+- `PRAGMA foreign_key_check`: **0 violations**. Foreign keys were not always
+  enforced (the earlier modernc driver ignored `_foreign_keys=on` in that DSN
+  form), so this needed checking; Postgres would refuse orphaned rows. The
+  tool still runs the check first and stops with a report if it finds any.
+
+The production schema lags the fork's: it runs a release, the fork follows
+upstream `master`, which adds tables (e.g. `tx_rewrite_feed`). Cutover order
+is therefore: back up the SQLite file, let the fork's ingestor migrate that
+copy to the fork's SQLite schema, then copy it into Postgres.
+
 ## Polling (D7)
 
 The server's `Poller` (`websocket.go`) remembers the highest transmission and

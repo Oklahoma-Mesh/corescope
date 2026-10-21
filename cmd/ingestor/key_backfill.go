@@ -10,6 +10,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/rewritefeed"
 )
 
 // Key-set backfill (#2107).
@@ -159,7 +162,7 @@ func (b *keyBackfiller) pass(ctx context.Context) {
 
 // pruneFeed drops feed rows older than txRewriteFeedRetention.
 func (b *keyBackfiller) pruneFeed(ctx context.Context) {
-	if _, err := b.store.db.ExecContext(ctx, `DELETE FROM tx_rewrite_feed WHERE created_at < ?`,
+	if err := rewritefeed.NewWriter(dialect.SQLite).Prune(ctx, b.store.db,
 		time.Now().Add(-txRewriteFeedRetention).Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[key-backfill] pruning tx_rewrite_feed: %v", err)
 	}
@@ -593,7 +596,7 @@ func (b *keyBackfiller) commit(ctx context.Context, kind, runFP string, next int
 			continue // resolved meanwhile by someone else; theirs stands
 		}
 		n++
-		if _, err := tx.ExecContext(ctx, `INSERT INTO tx_rewrite_feed(tx_id) VALUES(?)`, r.id); err != nil {
+		if err := rewritefeed.NewWriter(dialect.SQLite).Append(ctx, tx, int64(r.id)); err != nil {
 			return 0, fmt.Errorf("feed tx %d: %w", r.id, err)
 		}
 		// A node whose default_scope is still unknown gets the region its own
