@@ -17,6 +17,8 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
 // DBStats tracks operational metrics for the ingestor database.
@@ -97,7 +99,7 @@ type Store struct {
 	stmtUpdateObserverLastSeen *sql.Stmt
 	stmtUpdateNodeTelemetry    *sql.Stmt
 	stmtTouchNodeLastSeen      *sql.Stmt
-	stmtUpsertMetrics          *sql.Stmt
+	metricsWriter              *obsmetrics.Writer
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
@@ -1063,10 +1065,7 @@ func (s *Store) prepareStatements() error {
 		return err
 	}
 
-	s.stmtUpsertMetrics, err = s.db.Prepare(`
-		INSERT OR REPLACE INTO observer_metrics (observer_id, timestamp, noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
+	s.metricsWriter, err = obsmetrics.NewWriter(s.db, dialect.SQLite)
 	if err != nil {
 		return err
 	}
@@ -1466,30 +1465,11 @@ func (s *Store) InsertMetrics(data *MetricsData) error {
 	ts := RoundToInterval(time.Now().UTC(), s.sampleIntervalSec)
 	tsStr := ts.Format(time.RFC3339)
 
-	var nf, txAir, rxAir, recvErr, batt, pktSent, pktRecv interface{}
-	if data.NoiseFloor != nil {
-		nf = *data.NoiseFloor
-	}
-	if data.TxAirSecs != nil {
-		txAir = *data.TxAirSecs
-	}
-	if data.RxAirSecs != nil {
-		rxAir = *data.RxAirSecs
-	}
-	if data.RecvErrors != nil {
-		recvErr = *data.RecvErrors
-	}
-	if data.BatteryMv != nil {
-		batt = *data.BatteryMv
-	}
-	if data.PacketsSent != nil {
-		pktSent = *data.PacketsSent
-	}
-	if data.PacketsRecv != nil {
-		pktRecv = *data.PacketsRecv
-	}
-
-	_, err := s.stmtUpsertMetrics.Exec(data.ObserverID, tsStr, nf, txAir, rxAir, recvErr, batt, pktSent, pktRecv)
+	err := s.metricsWriter.Upsert(data.ObserverID, tsStr, obsmetrics.Values{
+		NoiseFloor: data.NoiseFloor, TxAirSecs: data.TxAirSecs, RxAirSecs: data.RxAirSecs,
+		RecvErrors: data.RecvErrors, BatteryMv: data.BatteryMv,
+		PacketsSent: data.PacketsSent, PacketsRecv: data.PacketsRecv,
+	})
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		return fmt.Errorf("insert metrics: %w", err)
@@ -1501,11 +1481,12 @@ func (s *Store) InsertMetrics(data *MetricsData) error {
 func (s *Store) PruneOldMetrics(retentionDays int) (int64, error) {
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
 	// Tagged for /api/perf writer-lock visibility (#1340).
-	result, err := s.instrumentedExec("prune_metrics", `DELETE FROM observer_metrics WHERE timestamp < ?`, cutoff)
+	n, err := s.metricsWriter.Prune(obsmetrics.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
+		return s.instrumentedExec("prune_metrics", q, args...)
+	}), cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune metrics: %w", err)
 	}
-	n, _ := result.RowsAffected()
 	if n > 0 {
 		log.Printf("[metrics] Pruned %d rows older than %d days", n, retentionDays)
 	}

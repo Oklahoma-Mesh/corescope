@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
 // TestGetNodeBatteryHistory_FromObserverMetrics validates that the DB layer
@@ -178,7 +180,7 @@ func TestNodeBatteryQueryUsesObserverIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows, err := db.conn.Query("EXPLAIN QUERY PLAN "+nodeBatteryHistorySQL, "ab", "AB", "2026-01-01T00:00:00Z")
+	rows, err := db.conn.Query("EXPLAIN QUERY PLAN "+obsmetrics.BatteryHistoryQuery(dialect.SQLite), "ab", "AB", "2026-01-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)
 	}
