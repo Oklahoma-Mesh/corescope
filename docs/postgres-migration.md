@@ -1,8 +1,12 @@
 # Postgres support: design and migration plan
 
-Status: **spike done** (one table, `observer_metrics`, on both databases). This
-document records the approach, the decisions taken, what the spike found, and
-the plan for the rest. It is meant to be read before touching storage code.
+Status (2026-10-21): **8 of ~41 tables** run on both databases
+(`observer_metrics`, `dropped_packets`, `tx_rewrite_feed`, the four
+`client_*` tables, `node_declared_regions`), each with its SQLite-to-Postgres
+copy, rehearsed on a production backup copy. The core tables wait on the
+proposals at the end (D9-D14). This document records the approach, the
+decisions taken, what each slice found, and the plan for the rest. It is
+meant to be read before touching storage code.
 
 ## Goal
 
@@ -25,8 +29,9 @@ Postgres DDL must accept the stored SQLite rows as they are: the same IDs, the
 same text formats (D3), and the implicit `observers.rowid` values that
 observations reference (D8). Each slice adds a copy step for its tables
 (SQLite to Postgres, identity sequences moved past the copied IDs), with a
-conformance case, and the whole copy is rehearsed on `test-fixtures/` before
-it touches a real database.
+conformance case, and the whole copy is rehearsed on a backup copy of real
+data (`TestRehearsalCopyRealDatabase`, see "Data migration") before it
+touches a live database.
 
 ## Approach: one storage package per table group, two dialects each
 
