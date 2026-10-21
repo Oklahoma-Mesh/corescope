@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -10,32 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-)
 
-// scanCoverageRows reads (lat,lon,snr,rssi,heard_key,rx_at) rows into coverageRow values.
-func scanCoverageRows(rows *sql.Rows) ([]coverageRow, error) {
-	out := []coverageRow{}
-	for rows.Next() {
-		var lat, lon float64
-		var snr sql.NullFloat64
-		var rssi sql.NullInt64
-		var heardKey, rxAt sql.NullString
-		if err := rows.Scan(&lat, &lon, &snr, &rssi, &heardKey, &rxAt); err != nil {
-			return nil, err
-		}
-		cr := coverageRow{Lat: lat, Lon: lon, HeardKey: strings.ToLower(heardKey.String), RxAt: rxAt.String}
-		if snr.Valid {
-			v := snr.Float64
-			cr.SNR = &v
-		}
-		if rssi.Valid {
-			v := int(rssi.Int64)
-			cr.RSSI = &v
-		}
-		out = append(out, cr)
-	}
-	return out, rows.Err()
-}
+	"github.com/meshcore-analyzer/store/clientrx"
+)
 
 // heardKeyResolverFor builds a nodeResolver for exactly the distinct heard_keys
 // present in rows, resolving them all in one batched query instead of one query
@@ -160,41 +136,16 @@ func (s *Server) resolveHeardKey(heardKey string) (string, string) {
 // rxIn, when non-nil, keeps only receptions by those companions (rx_pubkey,
 // lowercase); an empty non-nil rxIn matches nothing.
 func (s *Server) queryCoverageFiltered(node, rx string, rxIn []string, days int, b bbox) ([]coverageRow, error) {
-	if rxIn != nil && len(rxIn) == 0 {
-		return nil, nil
-	}
-	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?"}
-	args := []interface{}{b.MinLat, b.MaxLat, b.MinLon, b.MaxLon}
+	f := clientrx.Filter{BBox: clientrx.BBox(b), Rx: strings.ToLower(rx), RxIn: rxIn}
 	if node != "" {
 		// Sargable heard_key IN-list (see coverageHeardKeyCandidates) so the
 		// (heard_key, …) composite index is used instead of a substr() scan (#5).
-		cands := coverageHeardKeyCandidates(node)
-		where = append(where, "heard_key IN ("+sqlPlaceholders(len(cands))+")")
-		for _, c := range cands {
-			args = append(args, c)
-		}
-	}
-	if rx != "" {
-		where = append(where, "rx_pubkey = ?")
-		args = append(args, strings.ToLower(rx))
-	}
-	if len(rxIn) > 0 {
-		where = append(where, "rx_pubkey IN ("+sqlPlaceholders(len(rxIn))+")")
-		for _, pk := range rxIn {
-			args = append(args, pk)
-		}
+		f.HeardKeys = coverageHeardKeyCandidates(node)
 	}
 	if days > 0 {
-		since := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
-		where = append(where, "rx_at >= ?")
-		args = append(args, since)
+		f.Since = time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
 	}
-	rows, err := s.db.conn.Query("SELECT lat, lon, snr, rssi, heard_key, rx_at FROM client_receptions WHERE "+strings.Join(where, " AND "), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanCoverageRows(rows)
+	return s.db.clientRx().Coverage(f)
 }
 
 // handleRxCoverage serves global (or per-observer via ?rx=) coverage as GeoJSON
@@ -331,20 +282,6 @@ func (s *Server) rxLeaderboard(ctx context.Context, days, limit int) ([]LeaderOb
 	// self-reported name (client_observers), else empty (UI shows the prefix).
 	// Hard LIMIT bounds memory; ORDER BY rx_at DESC so a truncated window keeps
 	// the most recent receptions.
-	rows, err := s.db.conn.QueryContext(ctx, `
-		SELECT cr.rx_pubkey, COALESCE(NULLIF(n.name,''), NULLIF(co.name,''), ''),
-		       cr.lat, cr.lon, cr.heard_key
-		FROM client_receptions cr
-		LEFT JOIN nodes n ON n.public_key = cr.rx_pubkey
-		LEFT JOIN client_observers co ON co.pubkey = cr.rx_pubkey
-		WHERE cr.rx_at >= ?
-		ORDER BY cr.rx_at DESC
-		LIMIT ?`, since, leaderboardScanCap)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	type agg struct {
 		name       string
 		receptions int
@@ -355,17 +292,13 @@ func (s *Server) rxLeaderboard(ctx context.Context, days, limit int) ([]LeaderOb
 	cellObservers := map[string]map[string]struct{}{} // cell -> set of rx_pubkey
 
 	scanned := 0
-	for rows.Next() {
+	err := s.db.clientRx().ForEachLeaderRow(ctx, since, leaderboardScanCap, func(lr clientrx.LeaderRow) error {
 		// Honour client cancellation/timeout on the long scan (checked in batches
 		// to avoid a per-row context mutex on up to 500k rows).
 		if scanned&2047 == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		var pk, name, heardKey string
-		var lat, lon float64
-		if err := rows.Scan(&pk, &name, &lat, &lon, &heardKey); err != nil {
-			return nil, err
-		}
+		pk, name, lat, lon, heardKey := lr.RxPubkey, lr.Name, lr.Lat, lr.Lon, lr.HeardKey
 		scanned++
 		a := obsAgg[pk]
 		if a == nil {
@@ -382,8 +315,9 @@ func (s *Server) rxLeaderboard(ctx context.Context, days, limit int) ([]LeaderOb
 			cellObservers[cell] = set
 		}
 		set[pk] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if scanned >= leaderboardScanCap {

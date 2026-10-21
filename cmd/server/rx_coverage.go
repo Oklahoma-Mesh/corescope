@@ -8,16 +8,12 @@ import (
 	"strings"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // coverageRow is one raw reception read from client_receptions.
-type coverageRow struct {
-	Lat, Lon float64
-	SNR      *float64
-	RSSI     *int
-	HeardKey string // directly-heard node key (2-3 byte prefix or full pubkey), lowercase
-	RxAt     string // reception time (RFC3339); used to pick the latest SNR per node
-}
+type coverageRow = clientrx.CoverageRow
 
 // coverageFeatureCap bounds the number of hex cells returned in one response.
 // A wide bbox at high zoom over the 30-day window could otherwise emit multi-MB
@@ -269,26 +265,20 @@ func sqlPlaceholders(n int) string {
 	return strings.Repeat("?,", n-1) + "?"
 }
 
+// clientRx returns the mobile-client query layer over this read-only
+// connection. It holds no state, so building one per call costs nothing.
+func (db *DB) clientRx() *clientrx.Reader {
+	return clientrx.NewReader(db.conn, dialect.SQLite)
+}
+
 // queryCoverageRows returns raw coverage rows where the directly-heard node
 // matches the target pubkey by its 2-3 byte prefix (or full pubkey), within the
 // bbox. Read-only (server RO connection).
 func (s *Server) queryCoverageRows(pubkey string, b bbox) ([]coverageRow, error) {
-	cands := coverageHeardKeyCandidates(pubkey)
-	args := make([]interface{}, 0, len(cands)+4)
-	for _, c := range cands {
-		args = append(args, c)
-	}
-	args = append(args, b.MinLat, b.MaxLat, b.MinLon, b.MaxLon)
-	rows, err := s.db.conn.Query(`
-		SELECT lat, lon, snr, rssi, heard_key, rx_at
-		FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`)
-		  AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanCoverageRows(rows)
+	return s.db.clientRx().Coverage(clientrx.Filter{
+		BBox:      clientrx.BBox(b),
+		HeardKeys: coverageHeardKeyCandidates(pubkey),
+	})
 }
 
 // mobileRxStats returns the total mobile-client receptions of a node (by its
@@ -297,14 +287,7 @@ func (s *Server) mobileRxStats(pubkey string) (count, clients int) {
 	if s.db == nil || s.db.conn == nil {
 		return 0, 0
 	}
-	cands := coverageHeardKeyCandidates(pubkey)
-	args := make([]interface{}, len(cands))
-	for i, c := range cands {
-		args[i] = c
-	}
-	s.db.conn.QueryRow(`
-		SELECT COUNT(*), COUNT(DISTINCT rx_pubkey) FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`)`, args...).Scan(&count, &clients)
+	count, clients, _ = s.db.clientRx().Stats(coverageHeardKeyCandidates(pubkey))
 	return count, clients
 }
 
