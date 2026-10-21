@@ -10,11 +10,13 @@ package conformance
 //	CORESCOPE_REHEARSAL_DB=/path/meshcore.db go test -run Rehearsal -v .
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"reflect"
 	"testing"
 
+	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/obsmetrics"
@@ -35,7 +37,8 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 
 	// transmissions moves in its own slice; until then the feed's foreign key
 	// and join get a stand-in with the joined columns, filled from the source.
-	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL)
+	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
+		clientrx.PostgresReceptionsDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
 	copyStandIns(t, src, pg.db)
 
 	for _, c := range []struct {
@@ -45,21 +48,27 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		{"observer_metrics", obsmetrics.CopyToPostgres},
 		{"dropped_packets", dropped.CopyToPostgres},
 		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
+		{"client_receptions + client_observers", clientrx.CopyReceptionsToPostgres},
 	} {
 		var want int64
-		if err := src.QueryRow(`SELECT COUNT(*) FROM ` + c.name).Scan(&want); err != nil {
+		countSQL := `SELECT COUNT(*) FROM ` + c.name
+		if c.name == "client_receptions + client_observers" {
+			countSQL = `SELECT (SELECT COUNT(*) FROM client_receptions) + (SELECT COUNT(*) FROM client_observers)`
+		}
+		if err := src.QueryRow(countSQL).Scan(&want); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		n, err := c.copy(src, pg.db)
 		if err != nil || n != want {
 			t.Fatalf("%s: copied %d of %d: %v", c.name, n, want, err)
 		}
-		t.Logf("%-17s %7d rows copied", c.name, n)
+		t.Logf("%-37s %7d rows copied", c.name, n)
 	}
 
 	compareMetrics(t, lite, pg)
 	compareDropped(t, lite, pg)
 	compareFeed(t, lite, pg)
+	compareClientRx(t, lite, pg)
 }
 
 // copyStandIns fills the observers and transmissions stand-ins the readers
@@ -101,9 +110,40 @@ func copyStandIns(t *testing.T, src, dst *sql.DB) {
 		}
 	}
 	rows.Close()
+	rows, err = src.Query(`SELECT public_key, name FROM nodes`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var pk string
+		var name sql.NullString
+		if err := rows.Scan(&pk, &name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO nodes (public_key, name) VALUES ($1, $2)`, pk, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows.Close()
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func compareClientRx(t *testing.T, lite, pg backend) {
+	world := clientrx.Filter{BBox: clientrx.BBox{MinLat: -90, MinLon: -180, MaxLat: 90, MaxLon: 180}}
+	a, errA := clientrx.NewReader(lite.db, lite.d).Coverage(world)
+	b, errB := clientrx.NewReader(pg.db, pg.d).Coverage(world)
+	if errA != nil || errB != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("clientrx Coverage: %d vs %d (%v / %v)", len(a), len(b), errA, errB)
+	}
+	var la, lb []clientrx.LeaderRow
+	clientrx.NewReader(lite.db, lite.d).ForEachLeaderRow(context.Background(), "", 1_000_000, func(x clientrx.LeaderRow) error { la = append(la, x); return nil })
+	clientrx.NewReader(pg.db, pg.d).ForEachLeaderRow(context.Background(), "", 1_000_000, func(x clientrx.LeaderRow) error { lb = append(lb, x); return nil })
+	if !reflect.DeepEqual(la, lb) {
+		t.Fatalf("clientrx leader rows: %d vs %d", len(la), len(lb))
+	}
+	t.Logf("client_receptions: %d coverage rows, %d leader rows identical on both", len(a), len(la))
 }
 
 func compareMetrics(t *testing.T, lite, pg backend) {

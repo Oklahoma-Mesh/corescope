@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // clientPubkeyRe validates the companion pubkey taken from the MQTT topic
@@ -127,11 +129,7 @@ func (s *Store) UpsertClientObserver(pubkey, name, ts string) error {
 	if pubkey == "" || name == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`
-		INSERT INTO client_observers (pubkey, name, last_seen) VALUES (?,?,?)
-		ON CONFLICT(pubkey) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen`,
-		strings.ToLower(pubkey), name, ts)
-	return err
+	return clientrx.NewWriter(s.db, dialect.SQLite).UpsertObserver(strings.ToLower(pubkey), name, ts)
 }
 
 // firstPresent returns the first present value among the given keys.
@@ -155,19 +153,7 @@ func stringField(msg map[string]interface{}, key string) string {
 // ClientReception is one mobile RX coverage point: a companion (RxPubkey)
 // directly heard a node (HeardKey) at a GPS position. Hex binning is done
 // server-side from Lat/Lon at query time, so no cell id is stored here.
-type ClientReception struct {
-	RxPubkey    string
-	HeardKey    string
-	HeardKeyLen int
-	RSSI        *int
-	SNR         *float64
-	Lat         float64
-	Lon         float64
-	PosAccM     *float64
-	RxAt        string
-	IngestedAt  string
-	Src         string
-}
+type ClientReception = clientrx.Reception
 
 // deriveHeardKey applies the RX capture HARD RULE: record only what the
 // companion heard itself and directly.
@@ -255,17 +241,7 @@ func buildClientReception(
 // UNIQUE(rx_pubkey, heard_key, rx_at) constraint; returns ins=false when the
 // row already existed. All writes live in the ingestor (read/write invariant #1283).
 func (s *Store) InsertClientReception(r *ClientReception) (bool, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO client_receptions
-			(rx_pubkey, heard_key, heard_keylen, rssi, snr, lat, lon, pos_acc_m, rx_at, ingested_at, src)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, heard_key, rx_at) DO NOTHING`,
-		r.RxPubkey, r.HeardKey, r.HeardKeyLen, r.RSSI, r.SNR, r.Lat, r.Lon, r.PosAccM, r.RxAt, r.IngestedAt, r.Src)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return clientrx.NewWriter(s.db, dialect.SQLite).InsertReception(r)
 }
 
 // ClientRfSample is one RF environment sample from a mobile client: the

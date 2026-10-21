@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/dbschema"
+	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // pruneBatchTransmissions bounds how many transmissions (and their child
@@ -117,16 +119,10 @@ func (s *Store) PruneOldClientReceptions(days int) (int64, error) {
 
 	var n int64
 	err := s.WriterTx("prune_client_receptions", func(tx *sql.Tx) error {
-		res, err := tx.Exec(`DELETE FROM client_receptions WHERE rx_at < ?`, cutoff)
-		if err != nil {
-			return fmt.Errorf("prune client_receptions: %w", err)
-		}
-		n, _ = res.RowsAffected()
-		// Drop companion name rows not refreshed within the window.
-		if _, err := tx.Exec(`DELETE FROM client_observers WHERE last_seen < ?`, cutoff); err != nil {
-			return fmt.Errorf("prune client_observers: %w", err)
-		}
-		return nil
+		// Also drops companion name rows not refreshed within the window.
+		var err error
+		n, err = clientrx.NewWriter(s.db, dialect.SQLite).PruneReceptions(tx, cutoff)
+		return err
 	})
 	if err != nil {
 		return 0, err
