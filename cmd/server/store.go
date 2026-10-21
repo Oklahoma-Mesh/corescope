@@ -854,7 +854,7 @@ func NewPacketStore(db *DB, cfg *PacketStoreConfig, cacheTTLs ...map[string]inte
 	// Same watermark rule for the rewrite feed: rows loaded below already
 	// carry every rewrite committed before this point.
 	if db.txRewriteFeedPresent() {
-		_ = db.conn.QueryRow(`SELECT COALESCE(MAX(id),0) FROM tx_rewrite_feed`).Scan(&ps.txRewriteCursor)
+		ps.txRewriteCursor, _ = db.rewriteFeed().MaxID()
 	}
 	return ps
 }

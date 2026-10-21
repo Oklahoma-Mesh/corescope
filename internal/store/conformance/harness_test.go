@@ -48,7 +48,8 @@ func bothBackends(t *testing.T, sqliteDDL, postgresDDL string, fn func(t *testin
 
 func openSQLite(t *testing.T, ddl string) backend {
 	t.Helper()
-	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "t.db"))
+	// Foreign keys on, as the ingestor opens the analyzer DB (dbschema.WriterDSN).
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "t.db")+"?_foreign_keys=on")
 	if err != nil {
 		t.Fatal(err)
 	}

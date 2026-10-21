@@ -1,9 +1,11 @@
 package main
 
 import (
-	"database/sql"
 	"log"
 	"sync"
+
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/rewritefeed"
 )
 
 // tx_rewrite_feed (#2107) is the ingestor's change feed for transmissions it
@@ -26,12 +28,17 @@ func (db *DB) txRewriteFeedPresent() bool {
 	if db.txRewriteFeedTable.Load() {
 		return true
 	}
-	var exists int
-	if err := db.conn.QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='tx_rewrite_feed'`).Scan(&exists); err != nil {
+	if !db.rewriteFeed().Present() {
 		return false
 	}
 	db.txRewriteFeedTable.Store(true)
 	return true
+}
+
+// rewriteFeed returns the tx_rewrite_feed query layer over this read-only
+// connection. It holds no state, so building one per call costs nothing.
+func (db *DB) rewriteFeed() *rewritefeed.Reader {
+	return rewritefeed.NewReader(db.conn, dialect.SQLite)
 }
 
 // pollTxRewrites applies up to limit feed rows to the in-memory store. A
@@ -47,34 +54,7 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	scopeCol := "NULL"
-	if s.db.hasScopeName {
-		scopeCol = "t.scope_name"
-	}
-	rows, err := s.db.conn.Query(`
-		SELECT f.id, f.tx_id, t.decoded_json, `+scopeCol+`
-		FROM tx_rewrite_feed f LEFT JOIN transmissions t ON t.id = f.tx_id
-		WHERE f.id > ? ORDER BY f.id LIMIT ?`, s.txRewriteCursor, limit)
-	if err != nil {
-		return err
-	}
-	type rewrite struct {
-		id      int64
-		txID    int
-		decoded sql.NullString
-		scope   sql.NullString
-	}
-	var batch []rewrite
-	for rows.Next() {
-		var r rewrite
-		if err := rows.Scan(&r.id, &r.txID, &r.decoded, &r.scope); err != nil {
-			rows.Close()
-			return err
-		}
-		batch = append(batch, r)
-	}
-	err = rows.Err()
-	rows.Close()
+	batch, err := s.db.rewriteFeed().Tail(s.txRewriteCursor, limit, s.db.hasScopeName)
 	if err != nil || len(batch) == 0 {
 		return err
 	}
@@ -82,13 +62,13 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 	channelChanged := false
 	s.mu.Lock()
 	for _, r := range batch {
-		s.txRewriteCursor = r.id
-		tx := s.byTxID[r.txID]
+		s.txRewriteCursor = r.ID
+		tx := s.byTxID[r.TxID]
 		if tx == nil {
 			continue
 		}
-		if r.decoded.Valid && r.decoded.String != tx.DecodedJSON {
-			tx.DecodedJSON = r.decoded.String
+		if r.Decoded.Valid && r.Decoded.String != tx.DecodedJSON {
+			tx.DecodedJSON = r.Decoded.String
 			// ParsedDecoded caches behind a sync.Once; reset both under the
 			// write lock so the next reader parses the new JSON.
 			tx.decodedOnce = sync.Once{}
@@ -98,8 +78,8 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 				channelChanged = true
 			}
 		}
-		if s.db.hasScopeName && r.scope.Valid && (tx.ScopeName == nil || *tx.ScopeName != r.scope.String) {
-			v := r.scope.String
+		if s.db.hasScopeName && r.Scope.Valid && (tx.ScopeName == nil || *tx.ScopeName != r.Scope.String) {
+			v := r.Scope.String
 			tx.ScopeName = &v
 		}
 	}
