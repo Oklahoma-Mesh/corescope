@@ -145,11 +145,10 @@ func (s *Store) PruneOldClientRxObservations(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	res, err := s.db.Exec(`DELETE FROM client_rx_observations WHERE rx_at < ?`, cutoff)
+	n, err := clientrx.NewWriter(s.db, dialect.SQLite).PruneRxObservations(cutoff)
 	if err != nil {
-		return 0, fmt.Errorf("prune client_rx_observations: %w", err)
+		return 0, err
 	}
-	n, _ := res.RowsAffected()
 	if n > 0 {
 		log.Printf("[prune] deleted %d client_rx_observations older than %d days", n, days)
 	}
@@ -168,11 +167,10 @@ func (s *Store) PruneOldClientRfSamples(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	res, err := s.db.Exec(`DELETE FROM client_rf_samples WHERE sampled_at < ?`, cutoff)
+	n, err := clientrx.NewWriter(s.db, dialect.SQLite).PruneRfSamples(cutoff)
 	if err != nil {
-		return 0, fmt.Errorf("prune client_rf_samples: %w", err)
+		return 0, err
 	}
-	n, _ := res.RowsAffected()
 	if n > 0 {
 		log.Printf("[prune] deleted %d client_rf_samples older than %d days", n, days)
 	}

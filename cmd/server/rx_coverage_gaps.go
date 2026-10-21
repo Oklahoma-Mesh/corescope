@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/meshcore-analyzer/store/clientrx"
 )
 
 // "Nothing received" cells for the coverage map: hex cells a companion drove
@@ -35,10 +37,7 @@ type CoverageGapProperties struct {
 
 // trackPoint is one client_rf_samples GPS fix: the companion was connected
 // to the app at that place and time.
-type trackPoint struct {
-	Lat, Lon   float64
-	Stationary bool
-}
+type trackPoint = clientrx.TrackPoint
 
 // aggregateGaps returns the cells with moving track samples and no reception,
 // sorted by cell. When more than coverageGapCap qualify, the most-sampled are
@@ -87,28 +86,9 @@ func aggregateGaps(track []trackPoint, receptions []coverageRow, res int) (gaps 
 // layer it keeps rows without a noise_floor reading: any sample proves the
 // companion was connected there. Read-only.
 func (s *Server) queryTrackPoints(rx string, days int, b bbox) ([]trackPoint, error) {
-	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?", "stationary = 0"}
-	args := []interface{}{b.MinLat, b.MaxLat, b.MinLon, b.MaxLon}
-	if rx != "" {
-		where = append(where, "rx_pubkey = ?")
-		args = append(args, strings.ToLower(rx))
-	}
+	since := ""
 	if days > 0 {
-		where = append(where, "sampled_at >= ?")
-		args = append(args, time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339))
+		since = time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
 	}
-	rows, err := s.db.conn.Query("SELECT lat, lon FROM client_rf_samples WHERE "+strings.Join(where, " AND "), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []trackPoint{}
-	for rows.Next() {
-		var p trackPoint
-		if err := rows.Scan(&p.Lat, &p.Lon); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return s.db.clientRx().TrackPoints(strings.ToLower(rx), since, clientrx.BBox(b))
 }

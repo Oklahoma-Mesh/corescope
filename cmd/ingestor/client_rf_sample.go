@@ -4,6 +4,9 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // handleClientRfSample processes one RF environment sample from
@@ -124,57 +127,34 @@ type ClientRfDelta struct {
 // spike. Absolutes stay in the table; only this view does arithmetic.
 func (s *Store) ClientRfDeltas(rxPubkey, from, to string) ([]ClientRfDelta, error) {
 	rxPubkey = strings.ToLower(strings.TrimSpace(rxPubkey))
-	rows, err := s.db.Query(`
-		SELECT sampled_at, lat, lon, stationary, uptime_secs,
-		       rx_air_secs, tx_air_secs, recv, recv_errors,
-		       LAG(sampled_at)  OVER w AS prev_at,
-		       LAG(uptime_secs) OVER w AS prev_uptime,
-		       LAG(rx_air_secs) OVER w AS prev_rx,
-		       LAG(tx_air_secs) OVER w AS prev_tx,
-		       LAG(recv)        OVER w AS prev_recv,
-		       LAG(recv_errors) OVER w AS prev_errs
-		FROM client_rf_samples
-		WHERE rx_pubkey = ? AND sampled_at >= ? AND sampled_at < ?
-		WINDOW w AS (ORDER BY sampled_at)
-		ORDER BY sampled_at`, rxPubkey, from, to)
+	rows, err := clientrx.NewReader(s.db, dialect.SQLite).RfWindow(rxPubkey, from, to, func(err error) {
+		log.Printf("client_rf_samples delta scan: %v", err)
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var out []ClientRfDelta
-	for rows.Next() {
-		var at string
-		var lat, lon float64
-		var stationary int
-		var uptime int64
-		var rx, tx, recv, errs *int64
-		var prevAt *string
-		var prevUptime, prevRx, prevTx, prevRecv, prevErrs *int64
-		if err := rows.Scan(&at, &lat, &lon, &stationary, &uptime, &rx, &tx, &recv, &errs,
-			&prevAt, &prevUptime, &prevRx, &prevTx, &prevRecv, &prevErrs); err != nil {
-			log.Printf("client_rf_samples delta scan: %v", err)
-			continue
-		}
-		if prevAt == nil || prevUptime == nil || uptime <= *prevUptime {
+	for _, w := range rows {
+		if w.PrevAt == nil || w.PrevUptime == nil || w.Uptime <= *w.PrevUptime {
 			continue // first row of the window, or a reboot/wrap — no delta
 		}
-		t1, err1 := time.Parse(time.RFC3339, *prevAt)
-		t2, err2 := time.Parse(time.RFC3339, at)
+		t1, err1 := time.Parse(time.RFC3339, *w.PrevAt)
+		t2, err2 := time.Parse(time.RFC3339, w.At)
 		if err1 != nil || err2 != nil {
 			continue
 		}
 		d := ClientRfDelta{
-			At: at, Lat: lat, Lon: lon, Stationary: stationary == 1,
+			At: w.At, Lat: w.Lat, Lon: w.Lon, Stationary: w.Stationary == 1,
 			WallMillis: t2.Sub(t1).Milliseconds(),
 		}
-		d.RxAirDelta = deltaOf(rx, prevRx)
-		d.TxAirDelta = deltaOf(tx, prevTx)
-		d.RecvDelta = deltaOf(recv, prevRecv)
-		d.RecvErrDelta = deltaOf(errs, prevErrs)
+		d.RxAirDelta = deltaOf(w.Rx, w.PrevRx)
+		d.TxAirDelta = deltaOf(w.Tx, w.PrevTx)
+		d.RecvDelta = deltaOf(w.Recv, w.PrevRecv)
+		d.RecvErrDelta = deltaOf(w.Errs, w.PrevRecvErrs)
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func deltaOf(cur, prev *int64) *int64 {

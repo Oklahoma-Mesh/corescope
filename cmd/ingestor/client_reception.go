@@ -252,65 +252,20 @@ func (s *Store) InsertClientReception(r *ClientReception) (bool, error) {
 // CRC errors — never storing 0, which would read as a perfectly clean channel.
 // Errors is the exception: per the firmware stats frame, it is an error-flags
 // bitmask, not a counter, so it is deliberately excluded from ClientRfDeltas.
-type ClientRfSample struct {
-	RxPubkey, SampledAt, IngestedAt                                                    string
-	Lat, Lon                                                                           float64
-	PosAccM                                                                            *float64
-	Stationary                                                                         bool
-	UptimeSecs                                                                         int64
-	BatteryMV, QueueLen, Errors                                                        *int
-	NoiseFloor, LastRSSI                                                               *int
-	LastSNR                                                                            *float64
-	TxAirSecs, RxAirSecs, Recv, Sent, FloodRx, DirectRx, FloodTx, DirectTx, RecvErrors *int64
-}
+type ClientRfSample = clientrx.RfSample
 
 // InsertClientRfSample writes one RF environment sample. Idempotent via
 // UNIQUE(rx_pubkey, sampled_at). Every counter is stored as an absolute; the
 // server derives deltas, so a lost or reordered sample costs one interval
 // rather than corrupting a running total.
 func (s *Store) InsertClientRfSample(o *ClientRfSample) (bool, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO client_rf_samples
-			(rx_pubkey, sampled_at, ingested_at, lat, lon, pos_acc_m, stationary,
-			 uptime_secs, battery_mv, queue_len, errors, noise_floor, last_rssi,
-			 last_snr, tx_air_secs, rx_air_secs, recv, sent, flood_rx, direct_rx,
-			 flood_tx, direct_tx, recv_errors)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, sampled_at) DO NOTHING`,
-		o.RxPubkey, o.SampledAt, o.IngestedAt, o.Lat, o.Lon, o.PosAccM, boolToInt(o.Stationary),
-		o.UptimeSecs, o.BatteryMV, o.QueueLen, o.Errors, o.NoiseFloor, o.LastRSSI,
-		o.LastSNR, o.TxAirSecs, o.RxAirSecs, o.Recv, o.Sent, o.FloodRx, o.DirectRx,
-		o.FloodTx, o.DirectTx, o.RecvErrors)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return clientrx.NewWriter(s.db, dialect.SQLite).InsertRfSample(o)
 }
 
 // ClientRxObservation is one decodable packet a mobile client heard, whether or
 // not it was attributable to a directly-heard node. Diagnostic only: this table
 // is never a coverage source (see client_receptions for that).
-type ClientRxObservation struct {
-	RxPubkey    string
-	RxAt        string
-	IngestedAt  string
-	PktHash     string
-	RouteType   int
-	PayloadType int
-	HashSize    int
-	HopCount    int
-	Code1       *string
-	Code2       *string
-	ScopeName   *string
-	PathJSON    *string
-	Forwarder   *string
-	SNR         *float64
-	RSSI        *int
-	Lat         float64
-	Lon         float64
-	PosAccM     *float64
-}
+type ClientRxObservation = clientrx.RxObservation
 
 // buildClientRxObservation assembles a ClientRxObservation from a decoded
 // client packet, regardless of whether it is attributable to a directly-heard
@@ -389,21 +344,7 @@ func buildClientRxObservation(
 // Several rows per pkt_hash are EXPECTED — each is one forwarder's copy of the
 // same flood, and that multiplicity is the flood-amplification signal.
 func (s *Store) InsertClientRxObservation(o *ClientRxObservation) (bool, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO client_rx_observations
-			(rx_pubkey, rx_at, ingested_at, pkt_hash, route_type, payload_type,
-			 code1, code2, scope_name, hash_size, hop_count, path_json, forwarder,
-			 snr, rssi, lat, lon, pos_acc_m)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, pkt_hash, rx_at) DO NOTHING`,
-		o.RxPubkey, o.RxAt, o.IngestedAt, o.PktHash, o.RouteType, o.PayloadType,
-		o.Code1, o.Code2, o.ScopeName, o.HashSize, o.HopCount, o.PathJSON, o.Forwarder,
-		o.SNR, o.RSSI, o.Lat, o.Lon, o.PosAccM)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return clientrx.NewWriter(s.db, dialect.SQLite).InsertRxObservation(o)
 }
 
 // ClientDeclaredRegions is one repeater's answer to a flood-allowed region
