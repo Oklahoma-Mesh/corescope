@@ -1,0 +1,169 @@
+# Postgres support: design and migration plan
+
+Status: **spike done** (one table, `observer_metrics`, on both databases). This
+document records the approach, the decisions taken, what the spike found, and
+the plan for the rest. It is meant to be read before touching storage code.
+
+## Goal
+
+Run CoreScope on Postgres, so it can run as ordinary stateless deployments
+next to a managed Postgres (e.g. CloudNativePG on Kubernetes) and stop
+serialising every write through one SQLite writer.
+
+**End state: Postgres only** (decided 2026-10-20; this fork does not aim to
+go upstream). SQLite stays supported *during* the migration, because that is
+what keeps every slice shippable: the app cannot run on Postgres until nearly
+every statement is ported, and the existing test suites (all SQLite-based)
+are the regression net for each slice meanwhile. After cutover the SQLite
+branches, the pre-v3 schema paths and the SQLite maintenance code are
+deleted, and Postgres-native types (`timestamptz`, `jsonb`, partitioned
+retention) become available without a parity constraint. `users.db` moves to
+Postgres too.
+
+## Approach: one storage package per table group, two dialects each
+
+Each group of tables gets a package under `internal/` that owns **every** SQL
+statement against those tables, for both databases. Callers pass a `*sql.DB`
+and a `Dialect` and never see SQL.
+
+- **Reader / Writer split.** The read side is used by `cmd/server`, which opens
+  the analyzer DB read-only; the write side only by `cmd/ingestor`, which owns
+  every write (#1283). `TestServerSourceHasNoCachedRWCalls` fails if the
+  server ever builds a Writer.
+- **Conformance tests.** Every case runs against SQLite and against Postgres
+  and must give identical results. SQLite always runs; Postgres runs when
+  `CORESCOPE_TEST_PG_DSN` is set. The tests live in a nested module
+  (`internal/store/conformance`) so the database drivers stay out of the server and
+  ingestor builds until Postgres is actually wired in at runtime.
+- **No behaviour change on SQLite.** Each slice is a pure refactor for existing
+  installs. The existing suites must pass unchanged (only tests that read the
+  moved SQL text directly are repointed).
+
+Packages live in one module, `internal/store`: `store/dialect` renders the
+few pieces SQLite and Postgres spell differently, and each table group gets a
+subpackage (the first is `store/obsmetrics`). Conformance tests share one
+harness in the nested module `store/conformance`.
+
+## Decisions so far
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Driver: `github.com/jackc/pgx/v5/stdlib` behind `database/sql` | Keeps every existing `*sql.DB` / `*sql.Rows` call shape; pgx is the maintained default. |
+| D2 | One SQL text per statement where possible, `?` placeholders, rewritten to `$n` by `Dialect.Rebind` | Most statements are portable; only genuinely different ones fork per dialect. |
+| D3 | Timestamps stay ISO-8601 `TEXT` on Postgres for now | Range filters compare strings and the ingestor writes RFC 3339 UTC, so nothing changes meaning. Moving to `timestamptz` is a later, separate step. |
+| D4 | `REAL` maps to `DOUBLE PRECISION` | SQLite `REAL` is an 8-byte float; `real` in Postgres is 4 bytes. |
+| D5 | `INSERT OR REPLACE` becomes `ON CONFLICT (...) DO UPDATE SET` every column from `EXCLUDED` | `OR REPLACE` replaces the whole row, NULLs included; a merge would keep stale values. |
+| D6 | Postgres DDL lives next to the package's queries for now (`PostgresDDL`) | A real migration runner for Postgres comes with the runtime wiring (phase 3), not before. |
+
+## What the spike found
+
+Three real incompatibilities in one table's worth of queries, none of which a
+search for SQLite-only functions would catch. Each has a conformance test, and
+each test was checked by putting the SQLite form back and watching only the
+Postgres run fail.
+
+1. **Bare columns in `GROUP BY`.** The fleet summary grouped by `observer_id`
+   while selecting `o.name` and the latest values. SQLite allows that; Postgres
+   rejects it (`must appear in the GROUP BY clause`). Fixed by listing the
+   columns, which are all one-per-observer, so results are unchanged.
+2. **NULL ordering.** `ORDER BY max_nf DESC` puts NULLs last in SQLite and
+   *first* in Postgres. Observers with no noise floor would have jumped to the
+   top of the RF dashboard. Fixed with `NULLS LAST` on Postgres.
+3. **Upsert semantics** (D5). An `ON CONFLICT DO UPDATE` that merges would
+   silently keep an old battery reading the new sample did not report.
+
+Smaller notes:
+- `timestamp` is a type keyword in Postgres. It works as a bare column name in
+  comparisons but is quoted where a cast follows it.
+- Time bucketing (`strftime`) becomes `to_char(ts::timestamptz AT TIME ZONE 'UTC', ...)`.
+- A test-only `pgx` import in a package's own `go.mod` would raise the `go`
+  directive and several `golang.org/x/*` versions in the server and ingestor
+  builds. Hence the nested conformance module.
+
+## SQL inventory
+
+636 SQL statements in non-test Go code, graded by an automated scan
+(statement-level; queries assembled from fragments are counted by their first
+fragment, so feature counts are lower bounds):
+
+| Grade | Count | Meaning |
+|---|---|---|
+| portable | 305 | runs on Postgres as written, apart from placeholders |
+| mechanical | 220 | syntax-only rewrite (placeholders, upsert form, functions) |
+| needs a decision | 82 | time functions, `rowid`, 0/1 booleans, `LIKE` case rules, JSON, type affinity |
+| drop | 29 | SQLite maintenance (`PRAGMA`, `VACUUM`, `ANALYZE`) with no Postgres equivalent |
+
+The spike shows the scan misses whole classes (GROUP BY strictness, NULL
+ordering), so every slice needs conformance tests, not just a rewrite.
+
+Where the statements are:
+
+| Area | Statements | Notes |
+|---|---|---|
+| `cmd/ingestor/db.go` | 144 | hot insert path, migrations, maintenance |
+| `cmd/server/db.go` | 96 | read queries, caches |
+| `internal/dbschema` | 79 | shared schema + backfills |
+| `internal/users` | ~120 | separate `users.db`, its own driver (modernc) |
+| `cmd/server/store.go` | 22 | startup load + polling |
+| everything else | ~175 | spread over ~40 files |
+
+## Plan
+
+1. **Storage slices (SQLite only, behaviour unchanged).** Move each table group
+   behind a package like `obsmetrics`, with conformance tests. Rough order:
+   small leaf tables first, then `nodes` / `observers`, then
+   `transmissions` / `observations` (the hot path) last.
+2. **Hard design items**, each with its own decision record:
+   - New-packet polling: see "Polling" below. Settled for a single ingestor.
+   - `rowid` used as a foreign key: see "rowid" below. Must be solved before
+     `observers` / `observations` can move.
+   - Startup load (`chunked_load.go`) against a network database.
+   - Schema migrations: a versioned runner for Postgres instead of the
+     `_migrations` name checks.
+   - `users.db`: moves to Postgres (its own schema), per the end state above.
+3. **Postgres runtime.** Config to choose the backend, connection setup,
+   migration runner, the server's read-only role.
+4. **Data migration tool** (SQLite file to Postgres) and a **shadow run**: the
+   same feed into both backends, API responses compared automatically.
+5. **Cutover**, per deployment, when the shadow run is clean.
+6. **Remove SQLite**: delete the SQLite dialect branches, pre-v3 paths and
+   maintenance code, and move the remaining tests onto Postgres.
+
+Test-first throughout: each slice lands with its conformance cases, and the
+full existing suites must stay green.
+
+## Polling (D7)
+
+The server's `Poller` (`websocket.go`) remembers the highest transmission and
+observation IDs it has seen and asks for `id > last` every tick. On Postgres a
+sequence hands out IDs when a row is inserted, not when its transaction
+commits, so with concurrent writers a lower ID can commit after a higher one
+and a reader that has already moved past it skips that row forever.
+
+That needs concurrent writers. The ingestor writes through one connection
+(`max_open_conns=1`), one transaction at a time, so IDs commit in order.
+**Decision: on Postgres, keep exactly one ingestor writing** (failover by
+restart, not by replicas) and keep the ID watermark unchanged.
+
+If several ingestors ever write at once, the watermark query must only accept
+rows whose inserting transaction is older than every transaction still in
+flight (the `xmin` / `pg_snapshot_xmin(pg_current_snapshot())` guard), or the
+ingestor must write a commit-ordered outbox. `LISTEN/NOTIFY` can cut poll
+latency either way but is not needed for correctness.
+
+## rowid (D8)
+
+In the v3 schema `observations.observer_idx` holds `observers.rowid`, and the
+read paths join `obs.rowid = o.observer_idx`. Postgres has no `rowid`.
+`observers` needs an explicit integer key (an identity column) that takes over
+that role, and the SQLite-to-Postgres copy must carry the existing `rowid`
+values across unchanged, or every observation points at the wrong observer.
+(SQLite's documentation reserves the right for `VACUUM` to renumber such
+implicit rowids. Checked on 3.45: both `VACUUM` and `VACUUM INTO`, which
+`/api/backup` uses, keep them. An explicit key removes the question for good.)
+Observation timestamps in v3 are Unix epoch integers (read back with
+`strftime(..., 'unixepoch')`), unlike the RFC 3339 text elsewhere; both forms
+stay as they are (D3), each with its own bucketing expression.
+
+Postgres only needs the v3 schema: a new Postgres database starts at v3, and
+the pre-v3 code paths (`isV3 == false`) stay SQLite-only.

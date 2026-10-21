@@ -39,44 +39,19 @@ type NodeBatterySample struct {
 	BatteryMv int    `json:"battery_mv"`
 }
 
-// nodeBatteryHistorySQL matches the observer ID in lowercase and in
-// uppercase instead of LOWER(observer_id) = ?, so SQLite can use the
-// (observer_id, timestamp) primary-key index (#2146). Arguments: the pubkey
-// lowercased, uppercased, and the window start.
-const nodeBatteryHistorySQL = `
-		SELECT timestamp, battery_mv
-		FROM observer_metrics
-		WHERE observer_id IN (?, ?)
-		  AND battery_mv IS NOT NULL
-		  AND timestamp >= ?
-		ORDER BY timestamp ASC`
-
 // GetNodeBatteryHistory returns time-ordered battery_mv samples for a node,
 // pulled from observer_metrics by joining observers.id (uppercase pubkey)
 // against the node's public_key (lowercase). Rows with NULL battery are skipped.
-//
-// observer_id is matched in lowercase and in uppercase to tolerate historical
-// variation in pubkey casing.
 func (db *DB) GetNodeBatteryHistory(pubkey, since string) ([]NodeBatterySample, error) {
-	if pubkey == "" {
-		return nil, nil
-	}
-	rows, err := db.conn.Query(nodeBatteryHistorySQL, strings.ToLower(pubkey), strings.ToUpper(pubkey), since)
-	if err != nil {
+	samples, err := db.metrics().BatteryHistory(pubkey, since)
+	if err != nil || samples == nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []NodeBatterySample
-	for rows.Next() {
-		var ts string
-		var mv int
-		if err := rows.Scan(&ts, &mv); err != nil {
-			return nil, err
-		}
-		out = append(out, NodeBatterySample{Timestamp: ts, BatteryMv: mv})
+	out := make([]NodeBatterySample, len(samples))
+	for i, s := range samples {
+		out[i] = NodeBatterySample{Timestamp: s.Timestamp, BatteryMv: s.BatteryMv}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // handleNodeBattery serves GET /api/nodes/{pubkey}/battery?days=N (#663).

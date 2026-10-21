@@ -18,6 +18,8 @@ import (
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/geofilter"
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/obsmetrics"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -2816,15 +2818,13 @@ type MetricsSample struct {
 }
 
 // rawMetricsSample is the raw DB row before delta computation.
-type rawMetricsSample struct {
-	Timestamp   string
-	NoiseFloor  *float64
-	TxAirSecs   *int
-	RxAirSecs   *int
-	RecvErrors  *int
-	BatteryMv   *int
-	PacketsSent *int
-	PacketsRecv *int
+type rawMetricsSample = obsmetrics.Sample
+
+// metrics returns the observer_metrics query layer over this read-only
+// connection. It holds no state, so building one per call costs nothing and
+// test DBs built without OpenDB get one too.
+func (db *DB) metrics() *obsmetrics.Reader {
+	return obsmetrics.NewReader(db.conn, dialect.SQLite)
 }
 
 // GetObserverMetrics returns time-series metrics with server-side delta computation.
@@ -2835,10 +2835,6 @@ func (db *DB) GetObserverMetrics(observerID, since, until, resolution string, sa
 		sampleIntervalSec = 300
 	}
 
-	// Build query based on resolution
-	var query string
-	args := []interface{}{observerID}
-
 	// Determine the effective bucket size for gap threshold scaling.
 	// For raw data (5m), use sampleIntervalSec. For aggregated resolutions,
 	// use the bucket duration so consecutive buckets aren't treated as gaps.
@@ -2846,59 +2842,12 @@ func (db *DB) GetObserverMetrics(observerID, since, until, resolution string, sa
 	switch resolution {
 	case "1h":
 		bucketSizeSec = 3600
-		// Use LAST value per bucket (latest timestamp) instead of MAX to preserve
-		// reboot semantics: if a device reboots mid-bucket, the last sample is the
-		// post-reboot baseline, not the pre-reboot high-water mark.
-		query = `SELECT ts, noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv FROM (
-			SELECT
-				strftime('%Y-%m-%dT%H:00:00Z', timestamp) as ts,
-				noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv,
-				ROW_NUMBER() OVER (PARTITION BY observer_id, strftime('%Y-%m-%dT%H:00:00Z', timestamp) ORDER BY timestamp DESC) as rn
-			FROM observer_metrics WHERE observer_id = ?`
 	case "1d":
 		bucketSizeSec = 86400
-		query = `SELECT ts, noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv FROM (
-			SELECT
-				strftime('%Y-%m-%dT00:00:00Z', timestamp) as ts,
-				noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv,
-				ROW_NUMBER() OVER (PARTITION BY observer_id, strftime('%Y-%m-%dT00:00:00Z', timestamp) ORDER BY timestamp DESC) as rn
-			FROM observer_metrics WHERE observer_id = ?`
-	default: // "5m" or raw
-		query = `SELECT timestamp, noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv
-			FROM observer_metrics WHERE observer_id = ?`
 	}
 
-	if since != "" {
-		query += " AND timestamp >= ?"
-		args = append(args, since)
-	}
-	if until != "" {
-		query += " AND timestamp <= ?"
-		args = append(args, until)
-	}
-
-	switch resolution {
-	case "1h", "1d":
-		query += ") WHERE rn = 1 ORDER BY ts ASC"
-	default:
-		query += " ORDER BY timestamp ASC"
-	}
-
-	rows, err := db.conn.Query(query, args...)
+	raw, err := db.metrics().Series(observerID, since, until, resolution)
 	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-
-	var raw []rawMetricsSample
-	for rows.Next() {
-		var s rawMetricsSample
-		if err := rows.Scan(&s.Timestamp, &s.NoiseFloor, &s.TxAirSecs, &s.RxAirSecs, &s.RecvErrors, &s.BatteryMv, &s.PacketsSent, &s.PacketsRecv); err != nil {
-			return nil, nil, err
-		}
-		raw = append(raw, s)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
 
@@ -3043,114 +2992,55 @@ type MetricsSummaryRow struct {
 	RxAirtimePct1h *float64 `json:"rx_airtime_pct_1h"`
 }
 
-// GetMetricsSummary returns a fleet summary of observer metrics within a time window.
-// Uses a CTE with ROW_NUMBER to get latest values in a single pass (no correlated subqueries).
-// Also returns sparkline data (noise_floor time series) per observer, and the
-// TX/RX airtime share over the hour before now.
+// GetMetricsSummary returns a fleet summary of observer metrics within a time window,
+// highest max noise floor first. Also returns sparkline data (noise_floor time series)
+// per observer, and the TX/RX airtime share over the hour before now.
 func (db *DB) GetMetricsSummary(since string, now time.Time) ([]MetricsSummaryRow, error) {
-	query := `
-		WITH ranked AS (
-			SELECT observer_id, noise_floor, battery_mv,
-				ROW_NUMBER() OVER (PARTITION BY observer_id ORDER BY timestamp DESC) as rn
-			FROM observer_metrics
-			WHERE timestamp >= ?
-		)
-		SELECT m.observer_id, o.name, COALESCE(o.iata, '') as iata,
-			r.noise_floor as current_nf,
-			AVG(m.noise_floor) as avg_nf,
-			MAX(m.noise_floor) as max_nf,
-			r.battery_mv as current_batt,
-			COUNT(*) as sample_count
-		FROM observer_metrics m
-		LEFT JOIN observers o ON o.id = m.observer_id
-		LEFT JOIN ranked r ON r.observer_id = m.observer_id AND r.rn = 1
-		WHERE m.timestamp >= ?
-		GROUP BY m.observer_id
-		ORDER BY max_nf DESC
-	`
-	rows, err := db.conn.Query(query, since, since)
+	m := db.metrics()
+	rows, err := m.Summary(since)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	result := make([]MetricsSummaryRow, len(rows))
+	for i, r := range rows {
+		result[i] = MetricsSummaryRow{
+			ObserverID: r.ObserverID, ObserverName: r.ObserverName, IATA: r.IATA,
+			CurrentNF: r.CurrentNF, AvgNF: r.AvgNF, MaxNF: r.MaxNF,
+			CurrentBattMv: r.CurrentBattMv, SampleCount: r.SampleCount,
+		}
+	}
+
+	// Sparkline data (noise_floor series) for all observers in one query.
+	spark, err := m.NoiseFloorSeries(since)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var result []MetricsSummaryRow
-	for rows.Next() {
-		var s MetricsSummaryRow
-		if err := rows.Scan(&s.ObserverID, &s.ObserverName, &s.IATA, &s.CurrentNF, &s.AvgNF, &s.MaxNF, &s.CurrentBattMv, &s.SampleCount); err != nil {
-			return nil, err
-		}
-		result = append(result, s)
+	for i := range result {
+		result[i].Sparkline = spark[result[i].ObserverID]
 	}
-	if err := rows.Err(); err != nil {
+
+	if err := db.fillAirtime1h(result, now); err != nil {
 		return nil, err
 	}
-
-	// Fetch sparkline data (noise_floor series) for all observers in one query
-	if len(result) > 0 {
-		sparkQuery := `SELECT observer_id, noise_floor FROM observer_metrics
-			WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`
-		sparkRows, err := db.conn.Query(sparkQuery, since)
-		if err != nil {
-			return nil, err
-		}
-		defer sparkRows.Close()
-
-		sparkMap := make(map[string][]*float64)
-		for sparkRows.Next() {
-			var oid string
-			var nf *float64
-			if err := sparkRows.Scan(&oid, &nf); err != nil {
-				return nil, err
-			}
-			sparkMap[oid] = append(sparkMap[oid], nf)
-		}
-		if err := sparkRows.Err(); err != nil {
-			return nil, err
-		}
-
-		for i := range result {
-			if s, ok := sparkMap[result[i].ObserverID]; ok {
-				result[i].Sparkline = s
-			}
-		}
-
-		if err := db.fillAirtime1h(result, now); err != nil {
-			return nil, err
-		}
-	}
-
 	return result, nil
 }
 
 // fillAirtime1h sets the rolling 1 h TX/RX airtime share on each row from
 // the cumulative counters sampled in the hour before now, in one query.
 func (db *DB) fillAirtime1h(rows []MetricsSummaryRow, now time.Time) error {
-	since := now.Add(-airtimeWindow).Format(time.RFC3339)
-	q, err := db.conn.Query(`SELECT observer_id, timestamp, tx_air_secs, rx_air_secs
-		FROM observer_metrics WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`, since)
+	samples, err := db.metrics().AirtimeSamples(now.Add(-airtimeWindow).Format(time.RFC3339))
 	if err != nil {
 		return err
 	}
-	defer q.Close()
-
 	tx := make(map[string][]airtimePoint)
 	rx := make(map[string][]airtimePoint)
-	for q.Next() {
-		var oid, ts string
-		var txSecs, rxSecs *int
-		if err := q.Scan(&oid, &ts, &txSecs, &rxSecs); err != nil {
-			return err
-		}
-		at, err := time.Parse(time.RFC3339, ts)
+	for _, s := range samples {
+		at, err := time.Parse(time.RFC3339, s.Timestamp)
 		if err != nil {
 			continue
 		}
-		tx[oid] = append(tx[oid], airtimePoint{At: at, Secs: txSecs})
-		rx[oid] = append(rx[oid], airtimePoint{At: at, Secs: rxSecs})
-	}
-	if err := q.Err(); err != nil {
-		return err
+		tx[s.ObserverID] = append(tx[s.ObserverID], airtimePoint{At: at, Secs: s.TxAirSecs})
+		rx[s.ObserverID] = append(rx[s.ObserverID], airtimePoint{At: at, Secs: s.RxAirSecs})
 	}
 	for i := range rows {
 		rows[i].TxAirtimePct1h = rollingAirtimePct(tx[rows[i].ObserverID], now)
