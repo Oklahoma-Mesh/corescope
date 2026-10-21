@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/meshcore-analyzer/store/declregions"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // declaredRegionStat is one region name as reported over RF, with the two
@@ -128,29 +131,13 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 	}
 	rows.Close()
 
-	var present string
-	if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='node_declared_regions'`).Scan(&present); err == nil && present != "" {
-		ndr, err := s.db.Query(`
-			WITH ranked AS (
-				SELECT target, observed_at, regions_csv,
-					ROW_NUMBER() OVER (PARTITION BY target ORDER BY observed_at DESC) AS rn
-				FROM node_declared_regions
-			)
-			SELECT observed_at, regions_csv FROM ranked WHERE rn = 1
-		`)
+	if ndr := declregions.NewReader(s.db, dialect.SQLite); ndr.Present() {
+		latest, err := ndr.LatestPerTarget()
 		if err != nil {
 			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
 		}
-		defer ndr.Close()
-		for ndr.Next() {
-			var at, csv string
-			if err := ndr.Scan(&at, &csv); err != nil {
-				return nil, fmt.Errorf("declared regions from node_declared_regions scan: %w", err)
-			}
-			count(csv, at)
-		}
-		if err := ndr.Err(); err != nil {
-			return nil, fmt.Errorf("declared regions from node_declared_regions rows: %w", err)
+		for _, l := range latest {
+			count(l.RegionsCSV, l.ObservedAt)
 		}
 	}
 

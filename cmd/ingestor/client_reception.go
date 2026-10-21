@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"log"
 	"regexp"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
 )
 
@@ -356,33 +356,13 @@ func (s *Store) InsertClientRxObservation(o *ClientRxObservation) (bool, error) 
 // the firmware's exportNamesTo skips names that do not fit and continues, so
 // an overflowing reply has holes rather than a truncated prefix, with no
 // marker distinguishing the two.
-type ClientDeclaredRegions struct {
-	Target        string
-	RxPubkey      string
-	ObservedAt    string
-	IngestedAt    string
-	RegionsCSV    string
-	Truncated     bool
-	Lat, Lon      *float64
-	PosAccM       *float64
-	RepeaterClock *int64
-}
+type ClientDeclaredRegions = declregions.Declared
 
 // InsertClientDeclaredRegions writes one declared-region observation.
 // Idempotent via UNIQUE(target, rx_pubkey, observed_at); returns ins=false
 // when the row already existed.
 func (s *Store) InsertClientDeclaredRegions(o *ClientDeclaredRegions) (bool, error) {
-	res, err := s.db.Exec(`
-		INSERT INTO node_declared_regions
-			(target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock)
-		VALUES (?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(target, rx_pubkey, observed_at) DO NOTHING`,
-		o.Target, o.RxPubkey, o.ObservedAt, o.IngestedAt, o.RegionsCSV, boolToInt(o.Truncated), o.Lat, o.Lon, o.PosAccM, o.RepeaterClock)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return declregions.NewWriter(s.db, dialect.SQLite).Insert(o)
 }
 
 // CurrentDeclaredRegions returns the most recent declared-region observation
@@ -392,19 +372,5 @@ func (s *Store) InsertClientDeclaredRegions(o *ClientDeclaredRegions) (bool, err
 // overwrite a fresher one.
 func (s *Store) CurrentDeclaredRegions(target string) (*ClientDeclaredRegions, error) {
 	target = strings.ToLower(strings.TrimSpace(target))
-	row := s.db.QueryRow(`
-		SELECT target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock
-		FROM node_declared_regions
-		WHERE target = ?
-		ORDER BY observed_at DESC LIMIT 1`, target)
-	var o ClientDeclaredRegions
-	var truncated int
-	if err := row.Scan(&o.Target, &o.RxPubkey, &o.ObservedAt, &o.IngestedAt, &o.RegionsCSV, &truncated, &o.Lat, &o.Lon, &o.PosAccM, &o.RepeaterClock); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-	o.Truncated = truncated == 1
-	return &o, nil
+	return declregions.NewReader(s.db, dialect.SQLite).Current(target)
 }

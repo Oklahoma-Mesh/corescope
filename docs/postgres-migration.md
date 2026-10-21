@@ -91,6 +91,13 @@ text altogether:
    returns the stored text as is. The reader normalises, and the conformance
    case checks both the read-back form and the stored form. Every column
    declared with a date type needs the same check.
+5. **Implicit row order.** Where an `ORDER BY` leaves ties (several dropped
+   packets in one second; two region declarations at the same `observed_at`),
+   the row returned is whatever the engine happens to produce, and the two
+   engines need not agree. Each such query now breaks the tie on `id`, in the
+   direction SQLite already produced in practice (checked by removing the
+   tiebreak and watching which row came back), so SQLite behaves as before and
+   Postgres matches it.
 
 It also found an existing quirk, kept as is and pinned by a test: the
 dropped-packet prune compares an RFC 3339 cutoff with that stored text, so on

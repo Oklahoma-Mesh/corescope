@@ -2272,14 +2272,6 @@ func nilIfEmpty(s string) interface{} {
 	return s
 }
 
-// boolToInt converts a bool to SQLite's 0/1 INTEGER representation.
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 // scopeNameForDB encodes PacketData scope semantics for DB storage:
 // non-transport-scoped → nil (SQL NULL); transport-scoped → pointer to ScopeName
 // (may be "" for unknown region, "#name" for matched region).

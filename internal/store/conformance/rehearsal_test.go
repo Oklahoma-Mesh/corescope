@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/obsmetrics"
@@ -38,7 +39,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	// transmissions moves in its own slice; until then the feed's foreign key
 	// and join get a stand-in with the joined columns, filled from the source.
 	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
-		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
+		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+declregions.PostgresDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
 	copyStandIns(t, src, pg.db)
 
 	for _, c := range []struct {
@@ -50,6 +51,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
 		{"client_receptions + client_observers", clientrx.CopyReceptionsToPostgres},
 		{"client_rf_samples + client_rx_observations", clientrx.CopyRfToPostgres},
+		{"node_declared_regions", declregions.CopyToPostgres},
 	} {
 		var want int64
 		countSQL := `SELECT COUNT(*) FROM ` + c.name
@@ -66,7 +68,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		if err != nil || n != want {
 			t.Fatalf("%s: copied %d of %d: %v", c.name, n, want, err)
 		}
-		t.Logf("%-37s %7d rows copied", c.name, n)
+		t.Logf("%-43s %7d rows copied", c.name, n)
 	}
 
 	compareMetrics(t, lite, pg)
@@ -148,7 +150,7 @@ func compareClientRx(t *testing.T, lite, pg backend) {
 		t.Fatalf("clientrx leader rows: %d vs %d", len(la), len(lb))
 	}
 	t.Logf("client_receptions: %d coverage rows, %d leader rows identical on both", len(a), len(la))
-	for _, table := range []string{"client_rf_samples", "client_rx_observations"} {
+	for _, table := range []string{"client_rf_samples", "client_rx_observations", "node_declared_regions"} {
 		ra, rb := allRows(t, lite.db, table), allRows(t, pg.db, table)
 		if !reflect.DeepEqual(ra, rb) {
 			t.Fatalf("%s rows differ: %d vs %d", table, len(ra), len(rb))
