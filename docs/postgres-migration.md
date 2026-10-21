@@ -20,6 +20,14 @@ deleted, and Postgres-native types (`timestamptz`, `jsonb`, partitioned
 retention) become available without a parity constraint. `users.db` moves to
 Postgres too.
 
+**Existing data must come across** (required, 2026-10-20). Every slice's
+Postgres DDL must accept the stored SQLite rows as they are: the same IDs, the
+same text formats (D3), and the implicit `observers.rowid` values that
+observations reference (D8). Each slice adds a copy step for its tables
+(SQLite to Postgres, identity sequences moved past the copied IDs), with a
+conformance case, and the whole copy is rehearsed on `test-fixtures/` before
+it touches a real database.
+
 ## Approach: one storage package per table group, two dialects each
 
 Each group of tables gets a package under `internal/` that owns **every** SQL
@@ -72,7 +80,29 @@ Postgres run fail.
 3. **Upsert semantics** (D5). An `ON CONFLICT DO UPDATE` that merges would
    silently keep an old battery reading the new sample did not report.
 
+The second slice (`dropped_packets`) found a fourth kind, invisible in the SQL
+text altogether:
+
+4. **Driver type conversion.** `dropped_at` is declared `DATETIME` and stored
+   as `2026-10-21 03:13:21`, but the SQLite driver (mattn/go-sqlite3) parses
+   columns *declared* DATETIME/TIMESTAMP/DATE into `time.Time`, and
+   `database/sql` formats that as `2026-10-21T03:13:21Z`. So `/api` has always
+   returned RFC 3339 while SQL comparisons see the stored text. Postgres
+   returns the stored text as is. The reader normalises, and the conformance
+   case checks both the read-back form and the stored form. Every column
+   declared with a date type needs the same check.
+
+It also found an existing quirk, kept as is and pinned by a test: the
+dropped-packet prune compares an RFC 3339 cutoff with that stored text, so on
+the cutoff day `' '` sorts before `'T'` and every row from that day is pruned
+whatever its time (up to a day early). Fixing it is a behaviour change for a
+separate commit, once Postgres-native timestamps arrive.
+
 Smaller notes:
+- SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
+  `WHERE +t.payload_type = ?`) stops SQLite using an index. Postgres accepts
+  unary `+` on numbers (a no-op) but not on text, so the scope-statistics
+  queries need a Postgres form without them.
 - `timestamp` is a type keyword in Postgres. It works as a bare column name in
   comparisons but is quoted where a cast follows it.
 - Time bucketing (`strftime`) becomes `to_char(ts::timestamptz AT TIME ZONE 'UTC', ...)`.
