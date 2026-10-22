@@ -311,7 +311,7 @@ test('renderVersionCard: shows the version tag and short commit as plain text', 
   const card = sb.ctx.renderVersionCard({ version: '3.8.2', commit: 'deadbeef1234' });
   assert.ok(card.includes('v3.8.2'), 'version tag shown');
   assert.ok(card.includes('deadbee') && !card.includes('deadbeef1'), 'commit shortened to 7');
-  assert.ok(!card.includes('href='), 'no links: the fork's tags and commits are not upstream');
+  assert.ok(!card.includes('href='), "no links: the fork's tags and commits are not upstream");
 });
 
 test('renderVersionCard: returns empty string for null health', () => {
