@@ -87,7 +87,7 @@ func checkKinds(tx *sql.Tx, table, cols, kinds string) error {
 		return err
 	}
 	for i, c := range strings.Split(cols, ",") {
-		c = strings.TrimSpace(c)
+		c = strings.Trim(strings.TrimSpace(c), `"`) // a quoted identifier names the same column
 		k, ok := want[c]
 		if !ok {
 			return fmt.Errorf("%s: no Postgres column %q", table, c)

@@ -1,10 +1,12 @@
 # Postgres support: design and migration plan
 
-Status (2026-10-21): **8 of ~41 tables** run on both databases
-(`observer_metrics`, `dropped_packets`, `tx_rewrite_feed`, the four
-`client_*` tables, `node_declared_regions`), each with its SQLite-to-Postgres
-copy, rehearsed on a production backup copy. The core tables are next,
-under decisions D9-D14 (approved). This document records the approach, the
+Status (2026-10-22): **13 of ~41 tables** have their writes and Postgres
+schema in `internal/store`, each with its SQLite-to-Postgres copy, rehearsed
+on a production backup copy: the four core tables (`nodes`,
+`inactive_nodes`, `observers`, `transmissions` + `observations`), plus
+`observer_metrics`, `dropped_packets`, `tx_rewrite_feed`, the four
+`client_*` tables and `node_declared_regions`. The server's reads of the core
+tables are next, then the Postgres runtime. This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
 
@@ -71,6 +73,7 @@ harness in the nested module `store/conformance`.
 | D16 | One-time SQLite migrations and backfills (lowercasing keys, recounting adverts, adding columns, ...) get no Postgres version | A Postgres database starts at the final schema and receives already-migrated data (the cutover runs the fork's SQLite migrations first); on a fresh install they would have nothing to do. Only steady-state statements are ported. |
 | D17 | Placeholder-only statements stay where they are: on Postgres the connection rewrites `?` to `$n` (a thin wrapper around the pgx driver, aware of quoted strings), and only statements that differ in substance move into `internal/store` | Most of the 636 statements differ only in placeholder style. Moving each into a package would be churn without a test benefit. Substance means: `LIKE`, `ORDER BY` over nullable columns or with ties, `GROUP BY`, date/time functions, `rowid`, upserts, SQLite-only syntax or functions, declared date types (driver conversion). Each slice reviews the statements it leaves behind against that list; the shadow run (phase 4) checks them end to end. |
 | D18 | Lists ordered by a column that can tie break the tie on the primary key (e.g. `ORDER BY last_seen DESC, public_key`) | Without it the order of tied rows is whatever each engine produces, so a page could differ between SQLite and Postgres or between two requests. On SQLite this can change the order of rows that tie exactly (and only those): a deliberate, visible-only-in-ties change. Where an existing order must be kept exactly, the tiebreak follows what SQLite did instead (as for `dropped_packets`). |
+| D19 | The opt-in hop index (`observation_hops`, `retention.hopIndexDays`, kept current by SQLite triggers) moves in a slice of its own, after the core tables; until then the Postgres runtime refuses `hopIndexDays > 0` | It is off by default and absent from the production database, and its triggers need a PL/pgSQL rewrite with their own tests. Refusing the setting at startup keeps a Postgres instance from silently running without an index it was configured to have. |
 
 ## What the spike found
 
@@ -134,6 +137,30 @@ The `observers` slice added (each checked against a real Postgres 17):
 - `observers.idx` takes SQLite's rowid in the copy (`pgcopy.TableAs` selects
   `rowid` into `idx`), gaps included, and the identity sequence moves past
   the highest one. The rehearsal checks that every observer keeps its key.
+
+The `transmissions` + `observations` slice (`txstore`) added:
+- The new transmission's id comes from `INSERT ... RETURNING id` on both
+  databases (SQLite has had `RETURNING` since 3.35), so the ingestor has one
+  code path and `LastInsertId` is gone from it (D10).
+- The observation upsert's conflict target
+  `(transmission_id, observer_idx, COALESCE(path_json, ''))` works on
+  Postgres as written: a function call needs no extra parentheses there, as
+  in `CREATE INDEX`. (Checked by adding them and taking them away again: the
+  Postgres case passes both ways.) In `DO UPDATE` the existing row's columns
+  are qualified (`observations.snr`); unqualified, Postgres rejects them as
+  ambiguous.
+- A conflicting insert consumes a Postgres sequence value and not a SQLite
+  one, so observation ids can have gaps on Postgres that SQLite would not
+  have. Nothing relies on ids being dense (the poller compares `MAX(id)`,
+  D7).
+- `created_at` keeps SQLite's `datetime('now')` text form
+  (`to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`).
+- The `packets_v` view is not created on Postgres: no code reads it (D16's
+  reasoning: it is legacy schema, not steady-state behaviour). This narrows
+  D13, which listed it.
+- `observations.score` is declared `INTEGER` but bound from a `*float64`.
+  Every stored score is a whole number (checked on the production copy); the
+  conformance case binds 3.0 and reads back 3 on both databases.
 
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
