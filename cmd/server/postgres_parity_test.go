@@ -15,12 +15,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/migrate"
 )
@@ -283,6 +285,20 @@ func TestPostgresParity(t *testing.T) {
 		}},
 	}
 	compareParity(t, lite, lite2, pg, storeCases)
+
+	// Startup on the copy: the server's schema check passes, and the
+	// SQLite-only endpoints say so instead of failing.
+	if err := dbschema.AssertReadyDialect(pg.conn, pg.dialect); err != nil {
+		t.Errorf("AssertReadyDialect on the Postgres copy: %v", err)
+	}
+	if st := pg.GetDBSizeStatsTyped(); st.DbSizeMB <= 0 || st.Rows == nil || st.Rows.Transmissions == 0 {
+		t.Errorf("Postgres size stats: %+v", st)
+	}
+	rec := httptest.NewRecorder()
+	(&Server{db: pg}).handleBackup(rec, httptest.NewRequest("GET", "/api/backup", nil))
+	if rec.Code != 501 {
+		t.Errorf("backup on Postgres: status %d, want 501", rec.Code)
+	}
 }
 
 // compareParity runs each case on both databases and reports every

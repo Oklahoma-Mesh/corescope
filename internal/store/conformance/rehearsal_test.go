@@ -18,8 +18,8 @@ import (
 
 	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/dialect"
-	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/migrate"
+	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
@@ -36,22 +36,11 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	defer src.Close()
 	lite := backend{dialect.SQLite, src}
 
-	pg := openPostgres(t, migrate.PostgresSchema)
-
-	for _, step := range migrate.Steps {
-		var want int64
-		for _, table := range step.Tables {
-			var n int64
-			if err := src.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
-				t.Fatalf("%s: %v", table, err)
-			}
-			want += n
-		}
-		n, err := step.Copy(src, pg.db)
-		if err != nil || n != want {
-			t.Fatalf("%s: copied %d of %d: %v", step.Name, n, want, err)
-		}
-		t.Logf("%-43s %7d rows copied", step.Name, n)
+	// The copy as the migration tool runs it: checks, schema, every step,
+	// row counts on both sides.
+	pg := openPostgres(t, ``)
+	if err := migrate.Run(src, pg.db, t.Logf); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, table := range []string{"transmissions", "observations"} {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/declregions"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
@@ -110,7 +109,7 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		}
 	}
 
-	reports, err := nodestore.NewReader(s.db, dialect.SQLite).ConfiguredScopes()
+	reports, err := nodestore.NewReader(s.db, s.dialect).ConfiguredScopes()
 	if err != nil {
 		return nil, fmt.Errorf("declared regions from configured_scope: %w", err)
 	}
@@ -118,7 +117,7 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		count(r.Scope, r.ReportedAt)
 	}
 
-	if ndr := declregions.NewReader(s.db, dialect.SQLite); ndr.Present() {
+	if ndr := declregions.NewReader(s.db, s.dialect); ndr.Present() {
 		latest, err := ndr.LatestPerTarget()
 		if err != nil {
 			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)

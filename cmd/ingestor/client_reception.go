@@ -10,7 +10,6 @@ import (
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/declregions"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // clientPubkeyRe validates the companion pubkey taken from the MQTT topic
@@ -129,7 +128,7 @@ func (s *Store) UpsertClientObserver(pubkey, name, ts string) error {
 	if pubkey == "" || name == "" {
 		return nil
 	}
-	return clientrx.NewWriter(s.db, dialect.SQLite).UpsertObserver(strings.ToLower(pubkey), name, ts)
+	return clientrx.NewWriter(s.db, s.dialect).UpsertObserver(strings.ToLower(pubkey), name, ts)
 }
 
 // firstPresent returns the first present value among the given keys.
@@ -241,7 +240,7 @@ func buildClientReception(
 // UNIQUE(rx_pubkey, heard_key, rx_at) constraint; returns ins=false when the
 // row already existed. All writes live in the ingestor (read/write invariant #1283).
 func (s *Store) InsertClientReception(r *ClientReception) (bool, error) {
-	return clientrx.NewWriter(s.db, dialect.SQLite).InsertReception(r)
+	return clientrx.NewWriter(s.db, s.dialect).InsertReception(r)
 }
 
 // ClientRfSample is one RF environment sample from a mobile client: the
@@ -259,7 +258,7 @@ type ClientRfSample = clientrx.RfSample
 // server derives deltas, so a lost or reordered sample costs one interval
 // rather than corrupting a running total.
 func (s *Store) InsertClientRfSample(o *ClientRfSample) (bool, error) {
-	return clientrx.NewWriter(s.db, dialect.SQLite).InsertRfSample(o)
+	return clientrx.NewWriter(s.db, s.dialect).InsertRfSample(o)
 }
 
 // ClientRxObservation is one decodable packet a mobile client heard, whether or
@@ -344,7 +343,7 @@ func buildClientRxObservation(
 // Several rows per pkt_hash are EXPECTED — each is one forwarder's copy of the
 // same flood, and that multiplicity is the flood-amplification signal.
 func (s *Store) InsertClientRxObservation(o *ClientRxObservation) (bool, error) {
-	return clientrx.NewWriter(s.db, dialect.SQLite).InsertRxObservation(o)
+	return clientrx.NewWriter(s.db, s.dialect).InsertRxObservation(o)
 }
 
 // ClientDeclaredRegions is one repeater's answer to a flood-allowed region
@@ -362,7 +361,7 @@ type ClientDeclaredRegions = declregions.Declared
 // Idempotent via UNIQUE(target, rx_pubkey, observed_at); returns ins=false
 // when the row already existed.
 func (s *Store) InsertClientDeclaredRegions(o *ClientDeclaredRegions) (bool, error) {
-	return declregions.NewWriter(s.db, dialect.SQLite).Insert(o)
+	return declregions.NewWriter(s.db, s.dialect).Insert(o)
 }
 
 // CurrentDeclaredRegions returns the most recent declared-region observation
@@ -372,5 +371,5 @@ func (s *Store) InsertClientDeclaredRegions(o *ClientDeclaredRegions) (bool, err
 // overwrite a fresher one.
 func (s *Store) CurrentDeclaredRegions(target string) (*ClientDeclaredRegions, error) {
 	target = strings.ToLower(strings.TrimSpace(target))
-	return declregions.NewReader(s.db, dialect.SQLite).Current(target)
+	return declregions.NewReader(s.db, s.dialect).Current(target)
 }

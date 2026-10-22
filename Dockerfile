@@ -127,6 +127,26 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -ldflags "-s -w -extldflags '-static -Wl,-s' -X main.version=${APP_VERSION}" \
     -o /corescope-decrypt .
 
+# Build topostgres (copies a SQLite analyzer database into Postgres)
+WORKDIR /build/topostgres
+COPY cmd/topostgres/go.mod cmd/topostgres/go.sum ./
+COPY internal/dbconfig/ ../../internal/dbconfig/
+COPY internal/dbschema/ ../../internal/dbschema/
+COPY internal/pgconn/ ../../internal/pgconn/
+COPY internal/store/ ../../internal/store/
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/tmp/zig-cache \
+    go mod download
+COPY cmd/topostgres/ ./
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/tmp/zig-cache \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -tags ${GO_BUILD_TAGS} \
+    -ldflags "-s -w -extldflags '-static -Wl,-s'" \
+    -o /corescope-topostgres .
+
 # Runtime image
 FROM alpine:3.20
 
@@ -152,7 +172,7 @@ ENV CORESCOPE_SERVICE_USER=root
 WORKDIR /app
 
 # Go binaries (statically linked; they do not use this image's libc)
-COPY --from=builder /corescope-server /corescope-ingestor /corescope-decrypt /app/
+COPY --from=builder /corescope-server /corescope-ingestor /corescope-decrypt /corescope-topostgres /app/
 
 # Frontend assets + config
 COPY public/ ./public/

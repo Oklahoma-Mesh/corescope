@@ -1,5 +1,6 @@
 // Package dbconfig provides the shared DBConfig struct used by both the server
-// and ingestor binaries for SQLite vacuum and maintenance settings (#919, #921).
+// and ingestor binaries: the backend (SQLite file or Postgres), SQLite vacuum
+// and maintenance settings (#919, #921) and startup loading.
 package dbconfig
 
 // DBConfig controls SQLite vacuum and maintenance behavior (#919).
@@ -10,6 +11,12 @@ type DBConfig struct {
 
 	// Load controls chunked startup loading (#1009).
 	Load *LoadConfig `json:"load,omitempty"`
+
+	// Postgres, when set, is the connection string of a Postgres analyzer
+	// database used instead of the SQLite file at dbPath, by both binaries.
+	// The CORESCOPE_POSTGRES_DSN environment variable overrides it; see
+	// PostgresDSN. The database must use the C collation (D15).
+	Postgres string `json:"postgres,omitempty"`
 }
 
 // LoadConfig controls the chunked startup-load behavior (#1009).

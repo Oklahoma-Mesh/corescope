@@ -170,7 +170,7 @@ func (s *Store) StartNeighborEdgesBuilder(interval time.Duration, trust *packetp
 // multiple candidates are skipped (matches the conservative
 // resolution rule in cmd/server/extractEdgesFromObs).
 func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int, error) {
-	prefixIdx, err := buildPrefixIndex(s.db)
+	prefixIdx, err := buildPrefixIndex(s.db, s.dialect)
 	if err != nil {
 		return 0, fmt.Errorf("build prefix index: %w", err)
 	}
@@ -199,9 +199,9 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 		o.timestamp
 	FROM observations o
 	JOIN transmissions t ON t.id = o.transmission_id
-	LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+	LEFT JOIN observers obs ON `+s.dialect.ObserverKey("obs")+` = o.observer_idx
 	WHERE o.timestamp > ?
-	ORDER BY o.timestamp
+	ORDER BY o.timestamp, o.id
 	LIMIT ?`, watermarkEpoch, neighborBuilderMaxBatch)
 	if err != nil {
 		return 0, fmt.Errorf("scan observations: %w", err)
@@ -262,7 +262,7 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 	// show up on /api/perf under component=neighbor_builder.
 	var inserted int
 	err = s.WriterTx("neighbor_builder", func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(neighborstore.UpsertEdgeSQL(dialect.SQLite))
+		stmt, err := tx.Prepare(neighborstore.UpsertEdgeSQL(s.dialect))
 		if err != nil {
 			return fmt.Errorf("prepare: %w", err)
 		}
@@ -315,8 +315,8 @@ type prefixIndex map[string][]string
 // buildPrefixIndex reads nodes.public_key and builds the prefix → pubkey
 // map. We index every 1-byte (2 hex char) prefix length the firmware
 // uses (1, 2, 3, 4, 6, 8). Memory cost is O(nodes × len(prefixLens)).
-func buildPrefixIndex(db *sql.DB) (prefixIndex, error) {
-	keys, err := nodestore.NewReader(db, dialect.SQLite).PublicKeys()
+func buildPrefixIndex(db *sql.DB, d dialect.Dialect) (prefixIndex, error) {
+	keys, err := nodestore.NewReader(db, d).PublicKeys()
 	if err != nil {
 		return nil, err
 	}

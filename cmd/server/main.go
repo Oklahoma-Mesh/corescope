@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/dbconfig"
 	"github.com/meshcore-analyzer/dbschema"
 )
 
@@ -169,9 +170,15 @@ func main() {
 		}
 	}
 
-	// Open database
-	database, err := OpenDB(resolvedDB)
-	if err != nil {
+	// Open database: Postgres when configured (db.postgres or
+	// CORESCOPE_POSTGRES_DSN), else the SQLite file.
+	var database *DB
+	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
+		if database, err = OpenPostgres(dsn); err != nil {
+			log.Fatalf("[db] failed to open Postgres: %v", err)
+		}
+		log.Printf("[db] Postgres opened (read-only sessions)")
+	} else if database, err = OpenDB(resolvedDB); err != nil {
 		log.Fatalf("[db] failed to open %s: %v", resolvedDB, err)
 	}
 	var dbCloseOnce sync.Once
@@ -204,7 +211,7 @@ func main() {
 	// (#1287). The server NEVER migrates — it only reads. If a required
 	// column/index/table is missing, the operator must restart the
 	// ingestor (which owns dbschema.Apply) before this server can start.
-	if err := dbschema.AssertReady(database.conn); err != nil {
+	if err := dbschema.AssertReadyDialect(database.conn, database.dialect); err != nil {
 		log.Fatalf("[db] schema not ready (ingestor must run migrations first): %v", err)
 	}
 

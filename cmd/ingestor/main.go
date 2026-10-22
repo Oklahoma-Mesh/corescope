@@ -25,6 +25,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/meshcore-analyzer/dbconfig"
 )
 
 func main() {
@@ -74,12 +75,21 @@ func main() {
 
 	sources := cfg.ResolvedSources()
 
-	store, err := OpenStoreWithInterval(cfg.DBPath, cfg.MetricsSampleInterval())
-	if err != nil {
-		log.Fatalf("db: %v", err)
+	var store *Store
+	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
+		store, err = OpenPostgresStore(dsn, cfg.MetricsSampleInterval())
+		if err != nil {
+			log.Fatalf("db: %v", err)
+		}
+		log.Printf("Postgres opened")
+	} else {
+		store, err = OpenStoreWithInterval(cfg.DBPath, cfg.MetricsSampleInterval())
+		if err != nil {
+			log.Fatalf("db: %v", err)
+		}
+		log.Printf("SQLite opened: %s", cfg.DBPath)
 	}
 	defer store.Close()
-	log.Printf("SQLite opened: %s", cfg.DBPath)
 
 	// Async backfill: path_json from raw_hex (#888) — must not block MQTT startup
 	store.BackfillPathJSONAsync()

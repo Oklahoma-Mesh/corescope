@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // handleBackup streams a consistent SQLite snapshot of the analyzer DB.
@@ -33,6 +35,11 @@ import (
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil || s.db.conn == nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	if s.db.dialect == dialect.Postgres {
+		writeError(w, http.StatusNotImplemented,
+			"this server runs on Postgres: back it up with pg_dump or the database's own backups")
 		return
 	}
 

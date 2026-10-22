@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -181,6 +182,10 @@ func OpenPostgres(dsn string) (*DB, error) {
 	}
 	conn.SetMaxOpenConns(8)
 	conn.SetMaxIdleConns(4)
+	if err := pgconn.CheckCollation(conn); err != nil { // D15
+		conn.Close()
+		return nil, err
+	}
 	return openWith(conn, dialect.Postgres, "")
 }
 
@@ -631,16 +636,26 @@ func (db *DB) GetDBSizeStats() map[string]interface{} {
 	}
 	result["walSizeMB"] = walSizeMB
 
+	if db.dialect == dialect.Postgres {
+		// No file, WAL or freelist: the database's size is what carries over.
+		result["dbSizeMB"] = db.postgresSizeMB()
+	}
+
 	// Freelist size via PRAGMA (matches Node.js: page_size * freelist_count)
 	var pageSize, freelistCount int64
-	db.conn.QueryRow("PRAGMA page_size").Scan(&pageSize)
-	db.conn.QueryRow("PRAGMA freelist_count").Scan(&freelistCount)
+	if db.dialect == dialect.SQLite {
+		db.conn.QueryRow("PRAGMA page_size").Scan(&pageSize)
+		db.conn.QueryRow("PRAGMA freelist_count").Scan(&freelistCount)
+	}
 	freelistMB := math.Round(float64(pageSize*freelistCount)/1048576*10) / 10
 	result["freelistMB"] = freelistMB
 
 	// WAL checkpoint info (matches Node.js: PRAGMA wal_checkpoint(PASSIVE))
 	var walBusy, walLog, walCheckpointed int
-	err := db.conn.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&walBusy, &walLog, &walCheckpointed)
+	err := errNotSQLite
+	if db.dialect == dialect.SQLite {
+		err = db.conn.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&walBusy, &walLog, &walCheckpointed)
+	}
 	if err == nil {
 		result["walPages"] = map[string]interface{}{
 			"total":        walLog,
@@ -683,13 +698,22 @@ func (db *DB) GetDBSizeStatsTyped() SqliteStats {
 		}
 	}
 
+	if db.dialect == dialect.Postgres {
+		result.DbSizeMB = db.postgresSizeMB()
+	}
+
 	var pageSize, freelistCount int64
-	db.conn.QueryRow("PRAGMA page_size").Scan(&pageSize)
-	db.conn.QueryRow("PRAGMA freelist_count").Scan(&freelistCount)
+	if db.dialect == dialect.SQLite {
+		db.conn.QueryRow("PRAGMA page_size").Scan(&pageSize)
+		db.conn.QueryRow("PRAGMA freelist_count").Scan(&freelistCount)
+	}
 	result.FreelistMB = math.Round(float64(pageSize*freelistCount)/1048576*10) / 10
 
 	var walBusy, walLog, walCheckpointed int
-	err := db.conn.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&walBusy, &walLog, &walCheckpointed)
+	err := errNotSQLite
+	if db.dialect == dialect.SQLite {
+		err = db.conn.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&walBusy, &walLog, &walCheckpointed)
+	}
 	if err == nil {
 		result.WalPages = &WalPages{
 			Total:        walLog,
@@ -703,6 +727,16 @@ func (db *DB) GetDBSizeStatsTyped() SqliteStats {
 	result.Rows = db.cachedRowCounts()
 
 	return result
+}
+
+// errNotSQLite stands in for a SQLite-only probe skipped on Postgres.
+var errNotSQLite = errors.New("not a SQLite database")
+
+// postgresSizeMB is the Postgres database's on-disk size, in MB to one decimal.
+func (db *DB) postgresSizeMB() float64 {
+	var bytes int64
+	db.conn.QueryRow(`SELECT pg_database_size(current_database())`).Scan(&bytes)
+	return math.Round(float64(bytes)/1048576*10) / 10
 }
 
 // perfRowCountsTTL is how long /api/perf serves its table row counts before

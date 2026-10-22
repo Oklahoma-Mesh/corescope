@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Logger is the minimal logging surface used by Apply. Both cmd/server
@@ -127,22 +129,45 @@ func Apply(rw *sql.DB, logf Logger) error {
 // calls this at startup against a read-only connection; if it returns
 // non-nil, the server MUST fatal-log and exit so the operator restarts
 // the ingestor (which owns migrations).
-func AssertReady(ro *sql.DB) error {
+func AssertReady(ro *sql.DB) error { return AssertReadyDialect(ro, dialect.SQLite) }
+
+// AssertReadyDialect is AssertReady on either database. On Postgres the
+// ingestor creates the whole schema at once (D16), so a miss there means the
+// ingestor has not run against this database yet.
+func AssertReadyDialect(ro *sql.DB, d dialect.Dialect) error {
 	var missing []string
 
+	columns := map[string]map[string]bool{}
 	mustCol := func(table, col string) {
-		has, err := TableHasColumn(ro, table, col)
-		if err != nil {
-			missing = append(missing, fmt.Sprintf("%s.%s (probe error: %v)", table, col, err))
-			return
+		cols, ok := columns[table]
+		if !ok {
+			rows, err := ro.Query(d.ColumnNames(), table)
+			if err != nil {
+				missing = append(missing, fmt.Sprintf("%s.%s (probe error: %v)", table, col, err))
+				return
+			}
+			cols = map[string]bool{}
+			for rows.Next() {
+				var name string
+				if err := rows.Scan(&name); err == nil {
+					cols[name] = true
+				}
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				missing = append(missing, fmt.Sprintf("%s.%s (probe error: %v)", table, col, err))
+				return
+			}
+			columns[table] = cols
 		}
-		if !has {
+		if !cols[col] {
 			missing = append(missing, fmt.Sprintf("%s.%s", table, col))
 		}
 	}
 	mustTable := func(name string) {
 		var n int
-		err := ro.QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n)
+		err := ro.QueryRow(d.TableExists(), name).Scan(&n)
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = append(missing, "table:"+name)
 		} else if err != nil {
