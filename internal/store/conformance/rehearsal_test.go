@@ -17,14 +17,11 @@ import (
 	"testing"
 
 	"github.com/meshcore-analyzer/store/clientrx"
-	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
-	"github.com/meshcore-analyzer/store/nodestore"
-	"github.com/meshcore-analyzer/store/observerstore"
+	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"github.com/meshcore-analyzer/store/rewritefeed"
-	"github.com/meshcore-analyzer/store/txstore"
 )
 
 func TestRehearsalCopyRealDatabase(t *testing.T) {
@@ -39,43 +36,22 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	defer src.Close()
 	lite := backend{dialect.SQLite, src}
 
-	pg := openPostgres(t, txstore.PostgresDDL+obsmetrics.PostgresDDL+observerstore.PostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
-		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+declregions.PostgresDDL+nodestore.PostgresDDL)
+	pg := openPostgres(t, migrate.PostgresSchema)
 
-	for _, c := range []struct {
-		name string
-		copy func(src, dst *sql.DB) (int64, error)
-	}{
-		{"transmissions + observations", txstore.CopyToPostgres},
-		{"nodes + inactive_nodes", nodestore.CopyToPostgres},
-		{"observers", observerstore.CopyToPostgres},
-		{"observer_metrics", obsmetrics.CopyToPostgres},
-		{"dropped_packets", dropped.CopyToPostgres},
-		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
-		{"client_receptions + client_observers", clientrx.CopyReceptionsToPostgres},
-		{"client_rf_samples + client_rx_observations", clientrx.CopyRfToPostgres},
-		{"node_declared_regions", declregions.CopyToPostgres},
-	} {
+	for _, step := range migrate.Steps {
 		var want int64
-		countSQL := `SELECT COUNT(*) FROM ` + c.name
-		switch c.name {
-		case "transmissions + observations":
-			countSQL = `SELECT (SELECT COUNT(*) FROM transmissions) + (SELECT COUNT(*) FROM observations)`
-		case "nodes + inactive_nodes":
-			countSQL = `SELECT (SELECT COUNT(*) FROM nodes) + (SELECT COUNT(*) FROM inactive_nodes)`
-		case "client_receptions + client_observers":
-			countSQL = `SELECT (SELECT COUNT(*) FROM client_receptions) + (SELECT COUNT(*) FROM client_observers)`
-		case "client_rf_samples + client_rx_observations":
-			countSQL = `SELECT (SELECT COUNT(*) FROM client_rf_samples) + (SELECT COUNT(*) FROM client_rx_observations)`
+		for _, table := range step.Tables {
+			var n int64
+			if err := src.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
+				t.Fatalf("%s: %v", table, err)
+			}
+			want += n
 		}
-		if err := src.QueryRow(countSQL).Scan(&want); err != nil {
-			t.Fatalf("%s: %v", c.name, err)
-		}
-		n, err := c.copy(src, pg.db)
+		n, err := step.Copy(src, pg.db)
 		if err != nil || n != want {
-			t.Fatalf("%s: copied %d of %d: %v", c.name, n, want, err)
+			t.Fatalf("%s: copied %d of %d: %v", step.Name, n, want, err)
 		}
-		t.Logf("%-43s %7d rows copied", c.name, n)
+		t.Logf("%-43s %7d rows copied", step.Name, n)
 	}
 
 	for _, table := range []string{"transmissions", "observations"} {
