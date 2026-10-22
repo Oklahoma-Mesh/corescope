@@ -75,7 +75,7 @@ await test('cache hit below 90% is flagged, 90% is not', async () => {
   assert.ok(!ctx.renderDatabaseSection({ ...pgDB, cacheHitRate: 0.9 }, NOW).includes('#ph-warning'));
 });
 
-await test('a table past autovacuum's trigger (50 + 20% of live rows dead) is flagged in its row', async () => {
+await test('a table past the autovacuum trigger (50 + 20% of live rows dead) is flagged in its row', async () => {
   const db = { ...pgDB, tables: [
     { name: 'nodes', sizeMB: 1, liveRows: 1000, deadRows: 251 },
     { name: 'observers', sizeMB: 1, liveRows: 1000, deadRows: 250 },
