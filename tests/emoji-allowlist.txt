@@ -32,7 +32,7 @@
 
 # --- documentation pages (geofilter docs, ICONS readme etc) ---
 public/geofilter-docs.html              # prose docs describe historical button glyphs
-public/icons/README.md                  # describes the sprite — emoji in prose
+docs/icons.md                           # describes the sprite — emoji in prose
 public/CHANGELOG.md
 README.md
 
