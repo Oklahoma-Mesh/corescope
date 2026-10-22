@@ -11,6 +11,7 @@ import (
 
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/neighborstore"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
@@ -261,11 +262,7 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 	// show up on /api/perf under component=neighbor_builder.
 	var inserted int
 	err = s.WriterTx("neighbor_builder", func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(`INSERT INTO neighbor_edges (node_a, node_b, count, last_seen)
-			VALUES (?, ?, 1, ?)
-			ON CONFLICT(node_a, node_b) DO UPDATE SET
-			  count = count + 1,
-			  last_seen = MAX(last_seen, excluded.last_seen)`)
+		stmt, err := tx.Prepare(neighborstore.UpsertEdgeSQL(dialect.SQLite))
 		if err != nil {
 			return fmt.Errorf("prepare: %w", err)
 		}

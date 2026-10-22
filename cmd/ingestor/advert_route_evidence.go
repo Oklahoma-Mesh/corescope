@@ -7,11 +7,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/advertevidence"
 )
-
-// Unlike INSERT OR IGNORE, a duplicate must not write sqlite_sequence.
-const insertAdvertEvidenceSQL = `INSERT INTO advert_route_evidence(tx_id,bit)
-	SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM advert_route_evidence WHERE tx_id=? AND bit=?)`
 
 // Match the UPSERT's exact expression-index key. NULL observer_idx cannot
 // conflict, so the caller skips it. Only an uncheckpointed old row needs work.
@@ -107,7 +104,7 @@ func (s *Store) backfillAdvertEvidence(ctx context.Context, db *sql.DB) error {
 				}
 				defer tx.Rollback()
 				for _, item := range batch {
-					if _, err := tx.ExecContext(ctx, insertAdvertEvidenceSQL+` AND EXISTS(SELECT 1 FROM transmissions WHERE id=?)`, item.txID, item.bit, item.txID, item.bit, item.txID); err != nil {
+					if _, err := tx.ExecContext(ctx, advertevidence.InsertSQL+` AND EXISTS(SELECT 1 FROM transmissions WHERE id=?)`, item.txID, item.bit, item.txID, item.bit, item.txID); err != nil {
 						return err
 					}
 				}
