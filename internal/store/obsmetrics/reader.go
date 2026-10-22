@@ -1,13 +1,13 @@
 // Package obsmetrics owns every SQL statement against the observer_metrics
-// table, for both SQLite and Postgres (see docs/postgres-migration.md).
+// table (see docs/postgres-migration.md).
 //
 // The read side (Reader) is for cmd/server, which opens the analyzer DB
 // read-only; the write side (Writer) is for cmd/ingestor, which owns every
 // write (#1283). Keeping them as separate types keeps that split visible.
 //
-// Timestamps stay ISO-8601 TEXT on both databases, exactly as the ingestor
-// writes them (time.RFC3339, UTC). Range filters compare them as strings,
-// which orders correctly for that format, so no query changes meaning.
+// Timestamps are ISO-8601 TEXT, exactly as the ingestor writes them
+// (time.RFC3339, UTC). Range filters compare them as strings, which orders
+// correctly for that format.
 package obsmetrics
 
 import (
@@ -104,9 +104,9 @@ type SummaryRow struct {
 // values come from a ROW_NUMBER CTE in the same pass, not correlated
 // subqueries.
 //
-// The non-aggregated columns are all listed in GROUP BY: SQLite accepted them
-// bare, Postgres rejects that. Each is functionally dependent on observer_id
-// (one observers row, one rn = 1 row), so the grouping is unchanged.
+// The non-aggregated columns are all listed in GROUP BY, as Postgres
+// requires. Each is functionally dependent on observer_id (one observers
+// row, one rn = 1 row), so they do not change the grouping.
 func (r *Reader) Summary(since string) ([]SummaryRow, error) {
 	q := `
 		WITH ranked AS (

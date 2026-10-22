@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 )
@@ -135,7 +134,7 @@ type MqttStatusResponse struct {
 }
 
 // ingestorMqttStatusEnvelope is the partial shape the server decodes from
-// the ingestor stats file (additive — older ingestors omit the field).
+// the ingestor stats document (additive — older ingestors omit the field).
 type ingestorMqttStatusEnvelope struct {
 	SampledAt            string             `json:"sampledAt"`
 	SourceStatuses       []MqttSourceStatus `json:"source_statuses"`
@@ -145,12 +144,12 @@ type ingestorMqttStatusEnvelope struct {
 }
 
 // handleMqttStatus serves GET /api/mqtt/status. Reads the ingestor stats
-// file, masks broker-URL passwords, and returns the per-source status
-// list. Returns an empty list (200 OK) when the stats file is missing
+// document, masks broker-URL passwords, and returns the per-source status
+// list. Returns an empty list (200 OK) when the document is missing
 // or unparseable — the UI panel renders a "no data yet" state.
 func (s *Server) handleMqttStatus(w http.ResponseWriter, r *http.Request) {
 	resp := MqttStatusResponse{Sources: []MqttSourceStatus{}, SampleAt: ""}
-	data, err := readIngestorStats(IngestorStatsPath(), os.ReadFile)
+	data, err := readIngestorStats()
 	if err != nil {
 		writeJSON(w, resp)
 		return

@@ -39,17 +39,6 @@ require (
 	golang.org/x/text v0.29.0 // indirect
 )
 
-require github.com/meshcore-analyzer/prunequeue v0.0.0
-
-replace github.com/meshcore-analyzer/prunequeue => ../../internal/prunequeue
-
-require (
-	github.com/mattn/go-sqlite3 v1.14.52
-	github.com/meshcore-analyzer/mbcapqueue v0.0.0
-)
-
-replace github.com/meshcore-analyzer/mbcapqueue => ../../internal/mbcapqueue
-
 require github.com/meshcore-analyzer/channel v0.0.0
 
 replace github.com/meshcore-analyzer/channel => ../../internal/channel

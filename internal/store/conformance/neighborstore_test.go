@@ -8,12 +8,8 @@ import (
 	"github.com/meshcore-analyzer/store/neighborstore"
 )
 
-const neighborSQLiteDDL = `CREATE TABLE neighbor_edges (
-	node_a TEXT NOT NULL, node_b TEXT NOT NULL, count INTEGER DEFAULT 1, last_seen TEXT,
-	PRIMARY KEY (node_a, node_b));`
-
 func TestNeighborEdgeUpsert(t *testing.T) {
-	eachBackend(t, neighborSQLiteDDL, neighborstore.PostgresDDL, func(t *testing.T, b backend) {
+	eachBackend(t, neighborstore.PostgresDDL, func(t *testing.T, b backend) {
 		stmt, err := b.db.Prepare(b.d.Rebind(neighborstore.UpsertEdgeSQL(b.d)))
 		if err != nil {
 			t.Fatal(err)
@@ -36,22 +32,6 @@ func TestNeighborEdgeUpsert(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("edges:\n got %v\nwant %v", got, want)
-		}
-	})
-}
-
-func TestCopyNeighborEdges(t *testing.T) {
-	bothBackends(t, neighborSQLiteDDL, neighborstore.PostgresDDL, func(t *testing.T, lite, pg backend) {
-		if _, err := lite.db.Exec(`INSERT INTO neighbor_edges VALUES
-			('aa', 'bb', 7, '2026-10-22T03:00:00Z'), ('aa', 'cc', NULL, NULL), ('bb', 'cc', 1, '2026-10-01T00:00:00Z')`); err != nil {
-			t.Fatal(err)
-		}
-		n, err := neighborstore.CopyToPostgres(lite.db, pg.db)
-		if err != nil || n != 3 {
-			t.Fatalf("copied %d (%v), want 3", n, err)
-		}
-		if a, b := edgeRows(t, lite), edgeRows(t, pg); !reflect.DeepEqual(a, b) {
-			t.Fatalf("edges differ:\nsqlite   %v\npostgres %v", a, b)
 		}
 	})
 }

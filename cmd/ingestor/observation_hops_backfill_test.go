@@ -171,7 +171,7 @@ func restart(t *testing.T, s *Store, days int) {
 		t.Fatal(err)
 	}
 	s.ScheduleObservationHopsBackfill()
-	s.WaitForAsyncMigrations()
+	s.WaitForBackfills()
 }
 
 // The default install and an upgrade that never sets the key: no table, no
@@ -479,18 +479,18 @@ func TestTrimWaitsForRunningBackfill(t *testing.T) {
 }
 
 // Scheduling the backfill inside OpenStore keeps live ingest dark for its whole
-// duration: main gates ingest on WaitForAsyncMigrations(). It must be started
+// duration: main gates ingest on WaitForBackfills(). It must be started
 // explicitly, after the gate.
 func TestOpenStoreDoesNotScheduleHopBackfill(t *testing.T) {
 	fastHopBackfill(t, 900)
 	now := time.Now().Unix()
 	s := legacyStore(t, 14, ob{`["AA"]`, now - day})
-	s.WaitForAsyncMigrations()
+	s.WaitForBackfills()
 	if hopRows(s) != 0 {
 		t.Fatal("hop rows indexed before ScheduleObservationHopsBackfill; it would block the ingest gate")
 	}
 	s.ScheduleObservationHopsBackfill()
-	s.WaitForAsyncMigrations()
+	s.WaitForBackfills()
 	if hopRows(s) != 1 {
 		t.Fatalf("explicit schedule: %d hop rows, want 1", hopRows(s))
 	}

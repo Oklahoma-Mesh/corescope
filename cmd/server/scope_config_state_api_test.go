@@ -13,16 +13,10 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// setupScopeConfigStateServer is setupTestServer with the declared-regions
-// column checked. Without configured_scope the DB reports hasConfiguredScope
-// == false and every node would classify as "never asked" — the fixture would
-// agree with a broken implementation.
+// setupScopeConfigStateServer is setupTestServer for the scope-config tests.
 func setupScopeConfigStateServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	srv, router := setupTestServer(t)
-	if !srv.db.hasConfiguredScope {
-		t.Fatal("hasConfiguredScope is false: the fixture would test nothing")
-	}
 	return srv, router
 }
 

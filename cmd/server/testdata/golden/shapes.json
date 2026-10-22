@@ -1430,9 +1430,6 @@
           "inMemory": {
             "type": "number"
           },
-          "sqliteOnly": {
-            "type": "boolean"
-          },
           "maxPackets": {
             "type": "number"
           },

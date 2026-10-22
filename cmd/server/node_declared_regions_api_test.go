@@ -194,7 +194,6 @@ func TestOpenAPINodeSchemaDocumentsDeclaredRegions(t *testing.T) {
 // (or "no named region") as the whole answer (#2022 review).
 func TestNodesCarryDeclaredRegionsTruncated(t *testing.T) {
 	srv, router := setupScopeConfigStateServer(t)
-	createDeclaredRegionsTable(t, srv)
 
 	if _, err := srv.db.conn.Exec(`INSERT INTO nodes
 		(public_key, name, role, lat, lon, last_seen, first_seen, advert_count, configured_scope, configured_scope_at)

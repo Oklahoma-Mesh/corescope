@@ -2,11 +2,7 @@ package main
 
 import (
 	"database/sql"
-	"errors"
-	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,9 +12,9 @@ import (
 )
 
 // Approved hashtag channels (docs/specs/2026-10-07-channel-proposals-design.md).
-// The server owns users.db; the ingestor only reads it, read-only, with raw
-// SQL, once per approvedChannelsRefresh, and never writes it (AGENTS.md,
-// read/write separation).
+// The server owns the users schema; the ingestor only reads it, in read-only
+// sessions, with raw SQL, once per approvedChannelsRefresh, and never writes
+// it (AGENTS.md, read/write separation).
 
 const approvedChannelsRefresh = time.Minute
 
@@ -26,15 +22,12 @@ const approvedChannelsRefresh = time.Minute
 // (ingestorApprovedQuery), which checks it against ApprovedSubjects.
 const approvedChannelsQuery = `SELECT subject FROM proposals WHERE kind = 'hashtag_channel' AND status = 'approved' ORDER BY decided_at, id LIMIT ?`
 
-var errUsersDBMissing = errors.New("users.db not found")
-
 // channelKeySet hands each message the current channel key map. Snapshots
 // are never mutated after they are stored, so decoders read them without a
 // lock. refresh is called from one goroutine only (startup, then the ticker).
 type channelKeySet struct {
 	configured map[string]string
-	path       string
-	pgDSN      string // when set: read the server's users schema in this Postgres database instead of path
+	pgDSN      string // the Postgres database whose users schema is read
 	max        int
 	cur        atomic.Pointer[map[string]string]
 
@@ -45,8 +38,8 @@ type channelKeySet struct {
 
 // newChannelKeySet starts with the configured keys (the very map
 // loadChannelKeys built, so the feature off changes nothing).
-func newChannelKeySet(configured map[string]string, usersDBPath string, max int) *channelKeySet {
-	s := &channelKeySet{configured: configured, path: usersDBPath, max: max}
+func newChannelKeySet(configured map[string]string, pgDSN string, max int) *channelKeySet {
+	s := &channelKeySet{configured: configured, pgDSN: pgDSN, max: max}
 	s.cur.Store(&configured)
 	return s
 }
@@ -61,7 +54,7 @@ func (s *channelKeySet) current() *map[string]string { return s.cur.Load() }
 
 // refresh re-reads the approved names and swaps in configured + approved.
 // A failed read keeps the current snapshot: only a successful read changes
-// the set, so a locked or missing users.db never drops a key.
+// the set, so an unreachable database never drops a key.
 func (s *channelKeySet) refresh() {
 	names, err := s.readApproved()
 	if err != nil {
@@ -72,7 +65,7 @@ func (s *channelKeySet) refresh() {
 		return
 	}
 	if s.failing {
-		log.Printf("[channels] approved channels readable again from %s", s.path)
+		log.Printf("[channels] approved channels readable again")
 		s.failing = false
 	}
 	next, added := mergeApprovedKeys(s.configured, names)
@@ -85,7 +78,7 @@ func (s *channelKeySet) refresh() {
 
 func (s *channelKeySet) readApproved() ([]string, error) {
 	if s.db == nil {
-		db, err := openUsersReadOnly(s.path, s.pgDSN)
+		db, err := openUsersReadOnly(s.pgDSN)
 		if err != nil {
 			return nil, err
 		}
@@ -107,44 +100,24 @@ func (s *channelKeySet) readApproved() ([]string, error) {
 	return out, rows.Err()
 }
 
-// usersDBReadOnlyDSN opens users.db read-only: this process must never
-// take a write lock on the server's file.
-func usersDBReadOnlyDSN(path string) string {
-	return "file:" + path + "?mode=ro&_busy_timeout=5000"
-}
-
-// usersPostgresSchema is the schema the server keeps accounts in on Postgres
+// usersPostgresSchema is the schema the server keeps accounts in
 // (internal/users.PostgresSchema; this process reads it with raw SQL and does
 // not import that package). A variable only so tests can use a schema of
 // their own.
 var usersPostgresSchema = "users"
 
-// openUsersReadOnly opens the server's account data for reading: the
-// users.db file at path, or with pgDSN set the users schema of that Postgres
-// database, in read-only sessions. Either way this process cannot write it.
-func openUsersReadOnly(path, pgDSN string) (*sql.DB, error) {
-	if pgDSN != "" {
-		dsn, err := pgconn.WithParam(pgDSN, "search_path", usersPostgresSchema)
-		if err == nil {
-			dsn, err = pgconn.WithParam(dsn, "default_transaction_read_only", "on")
-		}
-		if err != nil {
-			return nil, err
-		}
-		db, err := pgconn.Open(dsn)
-		if err != nil {
-			return nil, err
-		}
-		db.SetMaxOpenConns(1)
-		return db, nil
+// openUsersReadOnly opens the server's account data for reading: the users
+// schema of the Postgres database at pgDSN, in read-only sessions, so this
+// process cannot write it.
+func openUsersReadOnly(pgDSN string) (*sql.DB, error) {
+	dsn, err := pgconn.WithParam(pgDSN, "search_path", usersPostgresSchema)
+	if err == nil {
+		dsn, err = pgconn.WithParam(dsn, "default_transaction_read_only", "on")
 	}
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w at %s", errUsersDBMissing, path)
-		}
+	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite3", usersDBReadOnlyDSN(path))
+	db, err := pgconn.Open(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -152,10 +125,10 @@ func openUsersReadOnly(path, pgDSN string) (*sql.DB, error) {
 	return db, nil
 }
 
-// isMissingTable reports a query against a table that does not exist yet:
-// SQLite's message, or Postgres's undefined_table code as pgx reports it.
+// isMissingTable reports a query against a table that does not exist yet
+// (Postgres's undefined_table code as pgx reports it).
 func isMissingTable(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "SQLSTATE 42P01"))
+	return err != nil && strings.Contains(err.Error(), "SQLSTATE 42P01")
 }
 
 // mergeApprovedKeys returns a new map: the configured keys plus a derived key
@@ -187,14 +160,4 @@ func (s *channelKeySet) Close() {
 	if s.db != nil {
 		s.db.Close()
 	}
-}
-
-// logApprovedChannelsSource logs the users.db file the approved channels are
-// read from, resolved to an absolute path so a relative one shows which file
-// it means; the path as given when it cannot be resolved.
-func logApprovedChannelsSource(path string) {
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
-	}
-	log.Printf("[proposals] reading approved channels from %s", path)
 }

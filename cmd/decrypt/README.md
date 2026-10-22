@@ -1,6 +1,6 @@
 # corescope-decrypt
 
-Standalone CLI tool to decrypt and export MeshCore hashtag channel messages from a CoreScope database (Postgres, or a SQLite file).
+Standalone CLI tool to decrypt and export MeshCore hashtag channel messages from a CoreScope Postgres database.
 
 ## Why
 
@@ -19,7 +19,7 @@ This tool enables:
 The binary is included in the CoreScope Docker image at `/app/corescope-decrypt`:
 
 ```bash
-docker exec corescope-prod /app/corescope-decrypt --channel "#wardriving" --db /app/data/meshcore.db
+docker exec corescope-prod /app/corescope-decrypt --channel "#wardriving"
 ```
 
 ### From GitHub release
@@ -37,7 +37,7 @@ chmod +x corescope-decrypt-linux-amd64
 
 ```bash
 cd cmd/decrypt
-go build -ldflags="-s -w" -o corescope-decrypt .   # cgo: the SQLite driver needs it
+CGO_ENABLED=0 go build -ldflags="-s -w" -o corescope-decrypt .
 ```
 
 The binary is statically linked — no dependencies, runs on any Linux.
@@ -46,11 +46,10 @@ The binary is statically linked — no dependencies, runs on any Linux.
 
 ```
 corescope-decrypt --channel NAME --postgres DSN [--format FORMAT] [--output FILE]
-corescope-decrypt --channel NAME --db PATH [--format FORMAT] [--output FILE]
 ```
 
 `--postgres` defaults to `$CORESCOPE_POSTGRES_DSN`, so inside the CoreScope container, which
-has it set, `--channel` is enough. The session is read-only. `--db` reads a SQLite file instead.
+has it set, `--channel` is enough. The session is read-only.
 
 Run `corescope-decrypt --help` for full flag documentation.
 
@@ -59,7 +58,7 @@ Run `corescope-decrypt --help` for full flag documentation.
 Machine-readable, includes all metadata (observers, path hops, raw hex):
 
 ```bash
-corescope-decrypt --channel "#wardriving" --db meshcore.db
+corescope-decrypt --channel "#wardriving"
 ```
 
 ```json
@@ -84,7 +83,7 @@ corescope-decrypt --channel "#wardriving" --db meshcore.db
 Self-contained interactive viewer — search, sortable columns, expandable detail rows:
 
 ```bash
-corescope-decrypt --channel "#wardriving" --db meshcore.db --format html --output wardriving.html
+corescope-decrypt --channel "#wardriving" --format html --output wardriving.html
 open wardriving.html
 ```
 
@@ -95,7 +94,7 @@ No external dependencies. The JSON data is embedded directly in the HTML file.
 Plain-text, one line per message — ideal for `grep`, `awk`, and piping:
 
 ```bash
-corescope-decrypt --channel "#wardriving" --db meshcore.db --format irc
+corescope-decrypt --channel "#wardriving" --format irc
 ```
 
 ```
@@ -106,7 +105,7 @@ corescope-decrypt --channel "#wardriving" --db meshcore.db --format irc
 
 ```bash
 # Find all messages from a specific sender
-corescope-decrypt --channel "#wardriving" --db meshcore.db --format irc | grep "KE6QR"
+corescope-decrypt --channel "#wardriving" --format irc | grep "KE6QR"
 ```
 
 ## How channel encryption works
@@ -121,14 +120,14 @@ MeshCore hashtag channels derive their encryption key from the channel name:
 
 See the firmware source at `firmware/src/helpers/BaseChatMesh.cpp` for the canonical implementation.
 
-## Testing against the fixture DB
+## Testing
 
 ```bash
 cd cmd/decrypt
-go test ./...
+CORESCOPE_TEST_PG_DSN=postgres://... go test ./...
 
-# Manual test with the real fixture:
-go run . --channel "#wardriving" --db ../../test-fixtures/e2e-fixture.db --format irc
+# Manual test against a database built from the E2E fixture (scripts/e2e-db.sh):
+go run . --channel "#wardriving" --postgres "$DSN" --format irc
 ```
 
 The shared crypto library also has independent tests:

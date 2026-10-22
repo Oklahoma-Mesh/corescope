@@ -58,7 +58,7 @@ func countFloodAdverts(entries []floodAdvertEntry, now time.Time, windowHours fl
 const floodAdvertRowCap = 50000
 
 func (db *DB) CountFloodAdvertsForNode(pubkey string, windowHours float64, rowCap int) (int, error) {
-	if !db.advertEvidencePresent() {
+	if db == nil || db.conn == nil {
 		return 0, errors.New("advert route evidence unavailable")
 	}
 	floor := time.Now().UTC().Add(-time.Duration(windowHours*float64(time.Hour))).AddDate(0, 0, -1).Format("2006-01-02")

@@ -1,21 +1,16 @@
 // Package users is CoreScope's optional account store (user management,
-// docs/specs/2026-10-06-user-management-design.md). It owns users.db, a
-// SQLite file separate from the measurement database. cmd/server never
-// writes measurement data (#1283); this package is the single, opt-in
-// exception, and Open refuses to touch the measurement database by path.
+// docs/specs/2026-10-06-user-management-design.md). It keeps the accounts
+// in a schema of their own in the analyzer's Postgres database. cmd/server
+// never writes measurement data (#1283); this package is the single, opt-in
+// exception, and its connections cannot name the analyzer's tables (see
+// OpenPostgres).
 package users
 
 import (
 	"database/sql"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -41,17 +36,16 @@ var (
 // noLimit asks a list for every row (the account export); see limitArg.
 const noLimit = -1
 
-// Store is the users.db handle. Safe for concurrent use.
+// Store is the account store handle. Safe for concurrent use.
 type Store struct {
 	db  *sql.DB
-	d   dialect.Dialect // SQLite (the zero value) or Postgres (OpenPostgres)
 	now func() time.Time
 }
 
-// limitArg is the LIMIT argument for limit: noLimit becomes SQLite's -1 or
-// Postgres's NULL, both meaning no limit (Postgres refuses a negative one).
+// limitArg is the LIMIT argument for limit: noLimit becomes NULL, which
+// means no limit (Postgres refuses a negative one).
 func (s *Store) limitArg(limit int) any {
-	if limit == noLimit && s.d == dialect.Postgres {
+	if limit == noLimit {
 		return nil
 	}
 	return limit
@@ -63,63 +57,6 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
-}
-
-// like is the case-insensitive LIKE operator: SQLite's LIKE ignores ASCII
-// case, Postgres's does not.
-func (s *Store) like() string {
-	if s.d == dialect.Postgres {
-		return "ILIKE"
-	}
-	return "LIKE"
-}
-
-// Open opens (creating if needed) the users database at path and applies
-// pending migrations. forbidden lists paths Open must refuse; the server
-// passes the measurement DB path so a misconfigured dbPath can never turn
-// this package into a writer of measurement data.
-func Open(path string, forbidden ...string) (*Store, error) {
-	if strings.ContainsAny(path, "?#") {
-		return nil, fmt.Errorf("users: database path %q must not contain '?' or '#'", path)
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, fmt.Errorf("users: resolve %s: %w", path, err)
-	}
-	for _, f := range forbidden {
-		if strings.TrimSpace(f) != "" && samePath(abs, f) {
-			return nil, fmt.Errorf("users: refusing to open %s: it is the measurement database", path)
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return nil, fmt.Errorf("users: create dir for %s: %w", path, err)
-	}
-	db, err := sql.Open("sqlite", abs+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
-	if err != nil {
-		return nil, fmt.Errorf("users: open %s: %w", path, err)
-	}
-	// Account traffic is tiny; one connection removes SQLITE_BUSY between
-	// our own writers and keeps the per-connection pragmas in force.
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db, now: time.Now}
-	if err := s.migrate(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func samePath(abs, other string) bool {
-	oa, err := filepath.Abs(other)
-	if err != nil {
-		return false
-	}
-	a, errA := os.Stat(abs)
-	b, errB := os.Stat(oa)
-	if errA == nil && errB == nil {
-		return os.SameFile(a, b)
-	}
-	return strings.EqualFold(filepath.Clean(abs), filepath.Clean(oa))
 }
 
 // Close closes the database.
@@ -163,7 +100,6 @@ func expectOne(res sql.Result, err error) error {
 }
 
 func isUniqueViolation(err error) bool {
-	// SQLite's message, or Postgres's unique_violation code as pgx reports it.
-	return err != nil && (strings.Contains(err.Error(), "UNIQUE constraint failed") ||
-		strings.Contains(err.Error(), "SQLSTATE 23505"))
+	// Postgres's unique_violation code as pgx reports it.
+	return err != nil && strings.Contains(err.Error(), "SQLSTATE 23505")
 }

@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/meshcore-analyzer/prunequeue"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
@@ -18,8 +17,8 @@ func TestRunPendingPruneRequests(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	// The server's request arrives through prune_requests on Postgres (D27).
-	id := prunequeue.NewID()
+	// The server's request arrives through prune_requests (D27).
+	id := "prune-test-1"
 	if err := handoff.EnqueuePrune(store.db, handoff.PruneRequest{
 		ID:          id,
 		RequestedAt: time.Now().UTC(),

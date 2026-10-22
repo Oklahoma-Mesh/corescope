@@ -15,7 +15,7 @@ import (
 // External node alerts (#2177): a JSON feed of per-node alerts that a job
 // outside CoreScope computes, e.g. coverage sectors where a repeater is
 // never heard. The notifier reads it for the node.external event; the
-// server never writes anything for it outside users.db.
+// server never writes anything for it outside the account store.
 
 const (
 	externalFeedMaxBytes = 1 << 20

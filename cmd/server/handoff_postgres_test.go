@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -19,8 +17,8 @@ import (
 const handoffTestKey = "a-very-strong-key-1234"
 
 // handoffServer serves the routes over an empty Postgres analyzer schema
-// with a geo_filter around (0..1, 0..1) and a config.json in configDir.
-func handoffServer(t *testing.T) (*Server, *mux.Router, *DB, string) {
+// with a geo_filter around (0..1, 0..1).
+func handoffServer(t *testing.T) (*Server, *mux.Router, *DB) {
 	t.Helper()
 	db, w := openPostgresTestDB(t)
 	for _, q := range []string{
@@ -30,17 +28,12 @@ func handoffServer(t *testing.T) (*Server, *mux.Router, *DB, string) {
 			t.Fatal(err)
 		}
 	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port": 3000}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	cfg := &Config{Port: 3000, APIKey: handoffTestKey,
 		GeoFilter: &GeoFilterConfig{Polygon: [][2]float64{{0, 0}, {0, 1}, {1, 1}, {1, 0}}}}
 	srv := NewServer(db, cfg, NewHub())
-	srv.configDir = dir
 	router := mux.NewRouter()
 	srv.RegisterRoutes(router)
-	return srv, router, db, dir
+	return srv, router, db
 }
 
 func apiCall(t *testing.T, router *mux.Router, method, path, body string) *httptest.ResponseRecorder {
@@ -53,9 +46,9 @@ func apiCall(t *testing.T, router *mux.Router, method, path, body string) *httpt
 }
 
 // A confirmed geo-prune goes to prune_requests, and its status comes from
-// there: pending until the ingestor records the result. No queue directory.
+// there: pending until the ingestor records the result.
 func TestGeoPruneThroughPostgres(t *testing.T) {
-	_, router, db, _ := handoffServer(t)
+	_, router, db := handoffServer(t)
 	rec := apiCall(t, router, "POST", "/api/admin/prune-geo-filter?confirm=true", `{"pubkeys":["out","in"]}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("enqueue: %d %s", rec.Code, rec.Body.String())
@@ -71,9 +64,6 @@ func TestGeoPruneThroughPostgres(t *testing.T) {
 	reqs, err := handoff.PendingPrunes(db.handoff.db)
 	if err != nil || len(reqs) != 1 || !reflect.DeepEqual(reqs[0].Pubkeys, []string{"out"}) {
 		t.Fatalf("pending = %+v, %v", reqs, err)
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(db.path), "prune-requests")); err == nil {
-		t.Error("a prune-requests directory was created on Postgres")
 	}
 
 	status := func() map[string]interface{} {
@@ -97,10 +87,9 @@ func TestGeoPruneThroughPostgres(t *testing.T) {
 	}
 }
 
-// A saved geo_filter becomes a setting every server reads, and config.json is
-// left alone (it is a read-only mount in a deployment).
+// A saved geo_filter becomes a setting every server reads.
 func TestGeoFilterSaveThroughPostgres(t *testing.T) {
-	srv, router, db, dir := handoffServer(t)
+	srv, router, db := handoffServer(t)
 	rec := apiCall(t, router, "PUT", "/api/config/geo-filter", `{"polygon":[[10,10],[10,11],[11,11]],"bufferKm":2}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save: %d %s", rec.Code, rec.Body.String())
@@ -108,9 +97,6 @@ func TestGeoFilterSaveThroughPostgres(t *testing.T) {
 	want := &GeoFilterConfig{Polygon: [][2]float64{{10, 10}, {10, 11}, {11, 11}}, BufferKm: 2}
 	if !reflect.DeepEqual(srv.getGeoFilter(), want) {
 		t.Errorf("this server's filter = %+v", srv.getGeoFilter())
-	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "config.json")); string(b) != `{"port": 3000}` {
-		t.Errorf("config.json was rewritten: %s", b)
 	}
 
 	other := NewServer(db, &Config{Port: 3000, GeoFilter: &GeoFilterConfig{Polygon: [][2]float64{{0, 0}, {0, 1}, {1, 1}}}}, NewHub())
@@ -138,14 +124,10 @@ func TestMbcapPublishThroughPostgres(t *testing.T) {
 	if err != nil || !ok || string(entries) != `[{"public_key":"aa","status":"confirmed","evidence":"advert"}]` {
 		t.Fatalf("snapshot = %s, %v, %v", entries, ok, err)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(db.path), "mbcap-snapshot")); err == nil {
-		t.Error("an mbcap-snapshot directory was created on Postgres")
-	}
 }
 
 func TestIngestorStatsFromPostgres(t *testing.T) {
-	_, router, db, _ := handoffServer(t)
-	t.Setenv("CORESCOPE_INGESTOR_STATS", filepath.Join(t.TempDir(), "absent.json"))
+	_, router, db := handoffServer(t)
 	useIngestorStatsDB(db.conn)
 	t.Cleanup(func() { useIngestorStatsDB(nil) })
 	stamp := time.Now().UTC().Format(time.RFC3339)

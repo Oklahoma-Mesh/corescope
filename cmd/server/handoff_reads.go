@@ -10,8 +10,7 @@ import (
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
-// pruneStatusFromDB is handlePruneGeoFilterStatus on Postgres, answered from
-// prune_requests with the same responses as the file queue.
+// pruneStatusFromDB answers handlePruneGeoFilterStatus from prune_requests.
 func (s *Server) pruneStatusFromDB(w http.ResponseWriter, id string) {
 	res, pending, err := handoff.PruneStatus(s.db.conn, id)
 	if err != nil {
@@ -29,7 +28,7 @@ func (s *Server) pruneStatusFromDB(w http.ResponseWriter, id string) {
 }
 
 // pruneStatusPending and pruneStatusDone are the status responses of a
-// geo-prune request, from either queue.
+// geo-prune request.
 type pruneStatusPending struct {
 	RequestID string `json:"requestId"`
 	Status    string `json:"status"`

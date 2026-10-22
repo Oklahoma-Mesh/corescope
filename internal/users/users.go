@@ -178,9 +178,8 @@ type ListFilter struct {
 	Bouncing bool   // only addresses whose mail bounces
 }
 
-// List returns at most 1000 users, newest first. SQLite lower()/LIKE fold
-// ASCII only, so a non-ASCII search is case-sensitive there; Postgres's
-// lower()/ILIKE fold all of Unicode.
+// List returns at most 1000 users, newest first. lower() and ILIKE fold all
+// of Unicode, so a search ignores case in any script.
 func (s *Store) List(f ListFilter) ([]User, error) {
 	q := `SELECT ` + userCols + ` FROM users WHERE 1=1`
 	var args []any
@@ -197,7 +196,7 @@ func (s *Store) List(f ListFilter) ([]User, error) {
 	}
 	if t := strings.TrimSpace(f.Query); t != "" {
 		like := "%" + escapeLike(strings.ToLower(t)) + "%"
-		q += ` AND (email ` + s.like() + ` ? ESCAPE '\' OR lower(display_name) ` + s.like() + ` ? ESCAPE '\')`
+		q += ` AND (email ILIKE ? ESCAPE '\' OR lower(display_name) ILIKE ? ESCAPE '\')`
 		args = append(args, like, like)
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT 1000`
@@ -297,10 +296,10 @@ func (s *Store) PruneStalePending(maxAge time.Duration) (int64, error) {
 // hashMailLogTx replaces the plaintext address of every mail_log row of the
 // user with HashedEmail of that row's own address (rows may predate an email
 // change). Rows already hashed are skipped. The cursor is closed before any
-// UPDATE because the store uses a single connection.
+// UPDATE because the transaction runs on a single connection.
 func hashMailLogTx(tx *sql.Tx, userID int64) error {
-	// HashedEmail writes the prefix in lower case, so LIKE's case folding
-	// (SQLite yes, Postgres no) makes no difference here.
+	// HashedEmail writes the prefix in lower case, so the case-sensitive
+	// LIKE matches it.
 	rows, err := tx.Query(`SELECT id, to_email FROM mail_log WHERE user_id = ? AND to_email NOT LIKE 'sha256:%'`, userID)
 	if err != nil {
 		return err

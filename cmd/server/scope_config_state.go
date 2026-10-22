@@ -149,16 +149,10 @@ type declaredAnswer struct {
 // not would classify the same repeater differently on two pages.
 //
 // The bool is false when the answer is unknown rather than absent, which
-// callers must not confuse with an empty map. Two things make it unknown: the
-// query failed, or this database carries neither source, in which case "no
-// repeater has answered" is a statement the schema cannot support. An empty map
-// with ok=true means the sources exist and nobody has answered yet, which IS a
+// callers must not confuse with an empty map: it is unknown when the query
+// failed. An empty map with ok=true means nobody has answered yet, which IS a
 // finding and is what ScopeConfigNone reports.
 func (s *Server) declaredRegionsCSV() (map[string]declaredAnswer, bool) {
-	if !s.db.hasConfiguredScope && !s.db.declaredRegionsTablePresent() {
-		return nil, false
-	}
-
 	s.declaredRegionsMu.Lock()
 	cached, at := s.declaredRegionsCache, s.declaredRegionsAt
 	s.declaredRegionsMu.Unlock()

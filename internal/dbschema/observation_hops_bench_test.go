@@ -1,8 +1,6 @@
 package dbschema
 
 import (
-	"database/sql"
-	"path/filepath"
 	"testing"
 
 	"github.com/meshcore-analyzer/store/dialect"
@@ -10,8 +8,7 @@ import (
 
 // BenchmarkObservationInsert measures what the observation_hops triggers add
 // to the ingest write path. Each iteration is one observation in its own
-// transaction on a file DB opened with WriterDSN (WAL, synchronous=FULL), the
-// way the ingestor commits, with a realistic path of 11 hops.
+// transaction, the way the ingestor commits, with a realistic path of 11 hops.
 //
 //	go test ./internal/dbschema -run xxx -bench ObservationInsert -benchtime 20000x
 func BenchmarkObservationInsert(b *testing.B) {
@@ -22,17 +19,11 @@ func BenchmarkObservationInsert(b *testing.B) {
 			name = "with_index"
 		}
 		b.Run(name, func(b *testing.B) {
-			db, err := sql.Open("sqlite3", WriterDSN(filepath.Join(b.TempDir(), "w.db")))
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer db.Close()
+			db := pgTestSchema(b)
 			db.SetMaxOpenConns(1)
-			if _, err := db.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, path_json TEXT, timestamp INTEGER NOT NULL)`); err != nil {
-				b.Fatal(err)
-			}
+			observationsTable(b, db)
 			if withIndex {
-				if err := EnsureObservationHopsSchema(db, dialect.SQLite, nil); err != nil {
+				if err := EnsureObservationHopsSchema(db, dialect.Postgres, nil); err != nil {
 					b.Fatal(err)
 				}
 				db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 0`)

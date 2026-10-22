@@ -19,7 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/meshcore-analyzer/mbcapqueue"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/nodestore"
 	"golang.org/x/sync/singleflight"
@@ -44,8 +43,7 @@ type StoreTx struct {
 	PayloadType *int
 	DecodedJSON string
 	// ScopeName is the transmission's region scope name (transmissions.scope_name,
-	// #899). nil means the row is not transport-scoped (SQL NULL), or the schema
-	// has no such column (db.hasScopeName=false); a pointer to "" means
+	// #899). nil means the row is not transport-scoped (SQL NULL); a pointer to "" means
 	// transport-scoped with an unmatched region. Used to surface the set of region
 	// scopes a repeater has transported (#1751) and the packet-detail Scope row.
 	ScopeName        *string
@@ -418,7 +416,7 @@ type PacketStore struct {
 	// Snapshot from the last analytics cycle + O(1) index, both under cacheMu.
 	// Populated by analytics + pre-populated from DB on Load (read-only path).
 	// Persistence to the DB is owned by the ingestor (#1289/#1324): the
-	// analytics cycle publishes a snapshot file via internal/mbcapqueue
+	// analytics cycle publishes a snapshot to mbcap_snapshot (D27)
 	// and the ingestor's RunMultibyteCapPersist applies it.
 	mbCapSnapshot []MultiByteCapEntry
 	mbCapIndex    map[string]MultiByteCapEntry
@@ -854,18 +852,16 @@ func NewPacketStore(db *DB, cfg *PacketStoreConfig, cacheTTLs ...map[string]inte
 	}
 	// Capture BEFORE loading any packets. Evidence arriving during startup
 	// remains above this watermark; each loaded tx also reads its full mask.
-	if db.advertEvidencePresent() {
+	if db != nil && db.conn != nil {
 		_ = db.conn.QueryRow(`SELECT COALESCE(MAX(id),0) FROM advert_route_evidence`).Scan(&ps.advertEvidenceCursor)
-	}
-	// Same watermark rule for the rewrite feed: rows loaded below already
-	// carry every rewrite committed before this point.
-	if db.txRewriteFeedPresent() {
+		// Same watermark rule for the rewrite feed: rows loaded below already
+		// carry every rewrite committed before this point.
 		ps.txRewriteCursor, _ = db.rewriteFeed().MaxID()
 	}
 	return ps
 }
 
-// Load reads transmissions + observations from SQLite into memory.
+// Load reads transmissions + observations from the database into memory.
 // When maxMemoryMB > 0, loads only the newest N transmissions that fit
 // within the memory budget, avoiding OOM on large databases.
 func (s *PacketStore) Load() error {
@@ -909,21 +905,8 @@ func (s *PacketStore) Load() error {
 	}
 	// maxPackets == 0 means unlimited
 
-	var loadSQL string
-	rpCol := ""
-	if s.db.hasResolvedPath {
-		rpCol = ",\n\t\t\t\to.resolved_path"
-	}
-	obsRawHexCol := ""
-	if s.db.hasObsRawHex {
-		obsRawHexCol = ", o.raw_hex"
-	}
-	// #1751: scope_name is on the transmission row; append as the last
-	// selected column so the observation fan-out doesn't affect its position.
-	scopeNameCol := ""
-	if s.db.hasScopeName {
-		scopeNameCol = ", t.scope_name"
-	}
+	// #1751: scope_name is on the transmission row; it is the last selected
+	// column so the observation fan-out doesn't affect its position.
 
 	// Build WHERE conditions: retention cutoff (mirrors Evict logic) + optional memory-cap limit.
 	// When hotStartupHours > 0, use it as the initial cutoff (smaller window = fast startup).
@@ -943,46 +926,27 @@ func (s *PacketStore) Load() error {
 		hotCutoffStr = hotCutoffT.Format(time.RFC3339)
 		// #1690: window on the denormalized last_seen so long-lived hashes
 		// with recent traffic load on cold start. See chunked_load.go for
-		// the full rationale + test-fixture fallback.
-		if s.db.hasLastSeen {
-			loadConditions = append(loadConditions, fmt.Sprintf("t.last_seen >= %d", hotCutoffT.Unix()))
-		} else {
-			loadConditions = append(loadConditions, fmt.Sprintf("t.first_seen >= '%s'", hotCutoffStr))
-		}
+		// the full rationale.
+		loadConditions = append(loadConditions, fmt.Sprintf("t.last_seen >= %d", hotCutoffT.Unix()))
 	}
 	if maxPackets > 0 {
-		if s.db.hasLastSeen {
-			loadConditions = append(loadConditions, fmt.Sprintf(
-				"t.id IN (SELECT id FROM transmissions ORDER BY last_seen DESC LIMIT %d)", maxPackets))
-		} else {
-			loadConditions = append(loadConditions, fmt.Sprintf(
-				"t.id IN (SELECT id FROM transmissions ORDER BY first_seen DESC LIMIT %d)", maxPackets))
-		}
+		loadConditions = append(loadConditions, fmt.Sprintf(
+			"t.id IN (SELECT id FROM transmissions ORDER BY last_seen DESC LIMIT %d)", maxPackets))
 	}
 	filterClause := ""
 	if len(loadConditions) > 0 {
 		filterClause = "\n\t\t\tWHERE " + strings.Join(loadConditions, "\n\t\t\t  AND ")
 	}
 
-	if s.db.isV3 {
-		loadSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + obsRawHexCol + rpCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx` + filterClause + `
-			ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
-	} else {
-		loadSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, o.observer_id, o.observer_name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, o.timestamp` + obsRawHexCol + rpCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON obs.id = o.observer_id` + filterClause + `
-			ORDER BY t.first_seen ASC, o.timestamp DESC`
-	}
+	loadSQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
+			t.payload_type, t.payload_version, t.decoded_json,
+			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
+			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex,
+				o.resolved_path, t.scope_name
+		FROM transmissions t
+		LEFT JOIN observations o ON o.transmission_id = t.id
+		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx` + filterClause + `
+		ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
 	// Relay-hop fallback inputs. When resolved_path is empty (always, on
 	// live, since #1287 the ingestor persists relay data as neighbor_edges
@@ -991,9 +955,8 @@ func (s *PacketStore) Load() error {
 	// is unique (no affinity tiebreak against ≤168h-old observations,
 	// which would silently mis-attribute hops). Fetched BEFORE opening
 	// the rows cursor below: getCachedNodesAndPM issues its own DB query,
-	// which would deadlock against the still-open cursor on a single-
-	// connection SQLite pool. Load holds s.mu.Lock(), so calling
-	// getCachedNodesAndPM directly is safe.
+	// which would hold a second pool connection while the cursor is open.
+	// Load holds s.mu.Lock(), so calling getCachedNodesAndPM directly is safe.
 	_, relayPM := s.getCachedNodesAndPM()
 	var coldLoadAmbiguousHopsSkipped int
 
@@ -1021,16 +984,7 @@ func (s *PacketStore) Load() error {
 	scanArgs := []interface{}{&txID, &rawHex, &hash, &firstSeen, &routeType, &payloadType,
 		&payloadVersion, &decodedJSON,
 		&obsID, &observerID, &observerName, &observerIATA, &direction,
-		&snr, &rssi, &score, &pathJSON, &obsTimestamp}
-	if s.db.hasObsRawHex {
-		scanArgs = append(scanArgs, &obsRawHex)
-	}
-	if s.db.hasResolvedPath {
-		scanArgs = append(scanArgs, &resolvedPathStr)
-	}
-	if s.db.hasScopeName {
-		scanArgs = append(scanArgs, &scopeName)
-	}
+		&snr, &rssi, &score, &pathJSON, &obsTimestamp, &obsRawHex, &resolvedPathStr, &scopeName}
 
 	for rows.Next() {
 		if err := rows.Scan(scanArgs...); err != nil {
@@ -1207,7 +1161,7 @@ func (s *PacketStore) Load() error {
 	return nil
 }
 
-// loadChunk queries a [from, to) time window from SQLite without holding the
+// loadChunk queries a [from, to) time window from the database without holding the
 // write lock, builds local data structures, then merges them into the store
 // under s.mu.Lock(). It is the building block for the background loader.
 //
@@ -1242,59 +1196,22 @@ func accumulateDedup(byTx map[int][]string, seenByTx map[int]map[string]bool, tx
 func (s *PacketStore) loadChunk(from, to time.Time) error {
 	fromStr := from.UTC().Format(time.RFC3339)
 	toStr := to.UTC().Format(time.RFC3339)
-	fromUnix := from.UTC().Unix()
-	toUnix := to.UTC().Unix()
-	_ = fromStr
-	_ = toStr
+	qArgs := []interface{}{from.UTC().Unix(), to.UTC().Unix()}
 
-	// Build the same SQL as Load() but with a [from, to) window.
-	rpCol := ""
-	if s.db.hasResolvedPath {
-		rpCol = ",\n\t\t\t\to.resolved_path"
-	}
-	obsRawHexCol := ""
-	if s.db.hasObsRawHex {
-		obsRawHexCol = ", o.raw_hex"
-	}
-	// #1751: scope_name is on the transmission row; append as the last column.
-	scopeNameCol := ""
-	if s.db.hasScopeName {
-		scopeNameCol = ", t.scope_name"
-	}
-
-	// #1690: window on the denormalized last_seen (effective recency)
-	// rather than first_seen. See chunked_load.go for the full rationale.
-	// Test/legacy DBs without the column fall back to first_seen.
-	var filterClause string
-	var qArgs []interface{}
-	if s.db.hasLastSeen {
-		filterClause = "\n\t\t\tWHERE t.last_seen >= ? AND t.last_seen < ?"
-		qArgs = []interface{}{fromUnix, toUnix}
-	} else {
-		filterClause = "\n\t\t\tWHERE t.first_seen >= ? AND t.first_seen < ?"
-		qArgs = []interface{}{fromStr, toStr}
-	}
-
-	var chunkSQL string
-	if s.db.isV3 {
-		chunkSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + obsRawHexCol + rpCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx` + filterClause + `
-			ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
-	} else {
-		chunkSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, o.observer_id, o.observer_name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, o.timestamp` + obsRawHexCol + rpCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON obs.id = o.observer_id` + filterClause + `
-			ORDER BY t.first_seen ASC, o.timestamp DESC`
-	}
+	// Build the same SQL as Load() but with a [from, to) window on the
+	// denormalized last_seen (effective recency) rather than first_seen
+	// (#1690; see chunked_load.go for the full rationale). scope_name is on
+	// the transmission row; it is the last column (#1751).
+	chunkSQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
+			t.payload_type, t.payload_version, t.decoded_json,
+			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
+			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex,
+				o.resolved_path, t.scope_name
+		FROM transmissions t
+		LEFT JOIN observations o ON o.transmission_id = t.id
+		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+			WHERE t.last_seen >= ? AND t.last_seen < ?
+		ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
 	// Relay-hop fallback inputs. observations.resolved_path is NULL on
 	// every live deployment (since #1287 the ingestor persists relay data
@@ -1305,8 +1222,7 @@ func (s *PacketStore) loadChunk(from, to time.Time) error {
 	// (affinity-tier resolution against ≤168h-old observations would
 	// silently mis-attribute hops). Fetched BEFORE opening the rows
 	// cursor below: getCachedNodesAndPM issues its own DB query, which
-	// would deadlock against the open cursor on a single-connection SQLite
-	// pool.
+	// would hold a second pool connection while the cursor is open.
 	s.mu.RLock()
 	_, relayPM := s.getCachedNodesAndPM()
 	s.mu.RUnlock()
@@ -1356,16 +1272,7 @@ func (s *PacketStore) loadChunk(from, to time.Time) error {
 	scanArgs := []interface{}{&txID, &rawHex, &hash, &firstSeen, &routeType, &payloadType,
 		&payloadVersion, &decodedJSON,
 		&obsID, &observerID, &observerName, &observerIATA, &direction,
-		&snr, &rssi, &score, &pathJSON, &obsTimestamp}
-	if s.db.hasObsRawHex {
-		scanArgs = append(scanArgs, &obsRawHex)
-	}
-	if s.db.hasResolvedPath {
-		scanArgs = append(scanArgs, &resolvedPathStr)
-	}
-	if s.db.hasScopeName {
-		scanArgs = append(scanArgs, &scopeName)
-	}
+		&snr, &rssi, &score, &pathJSON, &obsTimestamp, &obsRawHex, &resolvedPathStr, &scopeName}
 
 	for rows.Next() {
 		if err := rows.Scan(scanArgs...); err != nil {
@@ -1674,18 +1581,8 @@ func (s *PacketStore) loadBackgroundChunks() {
 	// coverage against actual rows in the retention window (see end of
 	// function).
 	retentionFloor := target.Unix()
-	retentionFloorStr := target.Format(time.RFC3339)
 	var totalInDB int64
-	var countQuery string
-	var countArg interface{}
-	if s.db.hasLastSeen {
-		countQuery = `SELECT COUNT(*) FROM transmissions WHERE last_seen >= ?`
-		countArg = retentionFloor
-	} else {
-		countQuery = `SELECT COUNT(*) FROM transmissions WHERE first_seen >= ?`
-		countArg = retentionFloorStr
-	}
-	if err := s.db.conn.QueryRow(countQuery, countArg).Scan(&totalInDB); err != nil {
+	if err := s.db.conn.QueryRow(`SELECT COUNT(*) FROM transmissions WHERE last_seen >= ?`, retentionFloor).Scan(&totalInDB); err != nil {
 		totalInDB = -1
 	}
 
@@ -2063,7 +1960,7 @@ func (s *PacketStore) untrackAdvertPubkey(tx *StoreTx) {
 // QueryPackets returns filtered, paginated packets from memory.
 func (s *PacketStore) QueryPackets(q PacketQuery) *PacketResult {
 	// SQL fallback: if the query window predates the in-memory window, delegate
-	// to the DB layer which covers the full SQLite retention period.
+	// to the DB layer which covers the full database retention period.
 	s.mu.RLock()
 	oldest := s.oldestLoaded
 	s.mu.RUnlock()
@@ -2508,13 +2405,13 @@ func (s *PacketStore) GetPerfStoreStats() map[string]interface{} {
 	evicted := atomic.LoadInt64(&s.evicted)
 
 	return map[string]interface{}{
-		"totalLoaded":            totalLoaded,
-		"totalObservations":      totalObs,
-		"evicted":                evicted,
-		"inserts":                atomic.LoadInt64(&s.insertCount),
-		"queries":                atomic.LoadInt64(&s.queryCount),
-		"inMemory":               totalLoaded,
-		"sqliteOnly":             false,
+		"totalLoaded":       totalLoaded,
+		"totalObservations": totalObs,
+		"evicted":           evicted,
+		"inserts":           atomic.LoadInt64(&s.insertCount),
+		"queries":           atomic.LoadInt64(&s.queryCount),
+		"inMemory":          totalLoaded,
+
 		"retentionHours":         retentionHours,
 		"maxMemoryMB":            maxMemoryMB,
 		"oldestLoaded":           oldestLoaded,
@@ -2708,7 +2605,7 @@ func (s *PacketStore) GetPerfStoreStatsTyped() PerfPacketStoreStats {
 		Inserts:           atomic.LoadInt64(&s.insertCount),
 		Queries:           atomic.LoadInt64(&s.queryCount),
 		InMemory:          totalLoaded,
-		SqliteOnly:        false,
+
 		MaxPackets:        2386092,
 		EstimatedMB:       estimatedMB,
 		TrackedMB:         trackedMB,
@@ -2968,7 +2865,7 @@ func (s *PacketStore) queryMultiNodePacketsLocked(resolved []string, limit, offs
 	return &PacketResult{Packets: packets, Total: total}, jobs
 }
 
-// IngestNewFromDB loads new transmissions from SQLite into memory and returns
+// IngestNewFromDB loads new transmissions from the database into memory and returns
 // broadcast-ready maps plus the new max transmission ID.
 func (s *PacketStore) IngestNewFromDB(sinceID, limit int) ([]map[string]interface{}, int) {
 	if limit <= 0 {
@@ -2978,37 +2875,16 @@ func (s *PacketStore) IngestNewFromDB(sinceID, limit int) ([]map[string]interfac
 	// NOTE: The SQL query intentionally does NOT select resolved_path from the DB.
 	// New ingests always resolve fresh using the current prefix map and neighbor graph.
 	// On restart, Load() handles reading persisted resolved_path values. (review item #7)
-	var querySQL string
-	obsRHCol := ""
-	if s.db.hasObsRawHex {
-		obsRHCol = ", o.raw_hex"
-	}
-	// #1751: scope_name is on the transmission row; append as the last column.
-	scopeNameCol := ""
-	if s.db.hasScopeName {
-		scopeNameCol = ", t.scope_name"
-	}
-	if s.db.isV3 {
-		querySQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + obsRHCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
-			WHERE t.id > ?
-			ORDER BY t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
-	} else {
-		querySQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-				t.payload_type, t.payload_version, t.decoded_json,
-				o.id, o.observer_id, o.observer_name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, o.timestamp` + obsRHCol + scopeNameCol + `
-			FROM transmissions t
-			LEFT JOIN observations o ON o.transmission_id = t.id
-			LEFT JOIN observers obs ON obs.id = o.observer_id
-			WHERE t.id > ?
-			ORDER BY t.id ASC, o.timestamp DESC`
-	}
+	// #1751: scope_name is on the transmission row; it is the last column.
+	querySQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
+			t.payload_type, t.payload_version, t.decoded_json,
+			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
+			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex, t.scope_name
+		FROM transmissions t
+		LEFT JOIN observations o ON o.transmission_id = t.id
+		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		WHERE t.id > ?
+		ORDER BY t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
 	rows, err := s.db.conn.Query(querySQL, sinceID)
 	if err != nil {
@@ -3048,13 +2924,7 @@ func (s *PacketStore) IngestNewFromDB(sinceID, limit int) ([]map[string]interfac
 		scanArgs2 := []interface{}{&txID, &rawHex, &hash, &firstSeen, &routeType, &payloadType,
 			&payloadVersion, &decodedJSON,
 			&obsIDVal, &observerID, &observerName, &observerIATA, &direction,
-			&snrVal, &rssiVal, &scoreVal, &pathJSON, &obsTimestamp}
-		if s.db.hasObsRawHex {
-			scanArgs2 = append(scanArgs2, &obsRawHex)
-		}
-		if s.db.hasScopeName {
-			scanArgs2 = append(scanArgs2, &scopeName)
-		}
+			&snrVal, &rssiVal, &scoreVal, &pathJSON, &obsTimestamp, &obsRawHex, &scopeName}
 		if err := rows.Scan(scanArgs2...); err != nil {
 			continue
 		}
@@ -3387,28 +3257,13 @@ func (s *PacketStore) IngestNewObservations(sinceObsID, limit int) []map[string]
 		limit = 500
 	}
 
-	var querySQL string
-	obsRHCol2 := ""
-	if s.db.hasObsRawHex {
-		obsRHCol2 = ", o.raw_hex"
-	}
-	if s.db.isV3 {
-		querySQL = `SELECT o.id, o.transmission_id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + obsRHCol2 + `
-			FROM observations o
-			LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
-			WHERE o.id > ?
-			ORDER BY o.id ASC
-			LIMIT ?`
-	} else {
-		querySQL = `SELECT o.id, o.transmission_id, o.observer_id, o.observer_name, COALESCE(obs.iata, ''), o.direction,
-				o.snr, o.rssi, o.score, o.path_json, o.timestamp` + obsRHCol2 + `
-			FROM observations o
-			LEFT JOIN observers obs ON obs.id = o.observer_id
-			WHERE o.id > ?
-			ORDER BY o.id ASC
-			LIMIT ?`
-	}
+	querySQL := `SELECT o.id, o.transmission_id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
+			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex
+		FROM observations o
+		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		WHERE o.id > ?
+		ORDER BY o.id ASC
+		LIMIT ?`
 
 	rows, err := s.db.conn.Query(querySQL, sinceObsID, limit)
 	if err != nil {
@@ -3440,10 +3295,7 @@ func (s *PacketStore) IngestNewObservations(sinceObsID, limit int) []map[string]
 		var obsRawHex sql.NullString
 
 		scanArgs3 := []interface{}{&oid, &txID, &observerID, &observerName, &observerIATA, &direction,
-			&snr, &rssi, &score, &pathJSON, &ts}
-		if s.db.hasObsRawHex {
-			scanArgs3 = append(scanArgs3, &obsRawHex)
-		}
+			&snr, &rssi, &score, &pathJSON, &ts, &obsRawHex}
 		if err := rows.Scan(scanArgs3...); err != nil {
 			continue
 		}
@@ -4014,7 +3866,7 @@ func (s *PacketStore) refreshRegionObs() {
 	s.regionObsMu.Unlock()
 }
 
-// queryRegionObs loads the observer IDs for a region from SQLite. It returns
+// queryRegionObs loads the observer IDs for a region from the database. It returns
 // nil when the region has no observers or the query fails.
 func (s *PacketStore) queryRegionObs(region string) map[string]bool {
 	s.beforeCacheLoad("regionObs")
@@ -4354,7 +4206,7 @@ func strOrNil(s string) interface{} {
 	return s
 }
 
-// normalizeTimestamp converts SQLite datetime format ("YYYY-MM-DD HH:MM:SS")
+// normalizeTimestamp converts the "YYYY-MM-DD HH:MM:SS" datetime format
 // to ISO 8601 ("YYYY-MM-DDTHH:MM:SSZ"). Already-ISO strings pass through.
 func normalizeTimestamp(s string) string {
 	if s == "" {
@@ -7210,34 +7062,13 @@ func (s *PacketStore) logSchemaDegradationOnce(msg string) {
 }
 
 func (s *PacketStore) getAllNodes() []nodeInfo {
-	// Schema probe: try richest → leanest. Logs a one-shot warning at each
-	// rung when we fall back to a thinner schema so operators see that a
-	// column is missing and the new tiebreak features are degraded. See
-	// #1197 (adversarial r1 #10). first_seen was added (#1627 r3) so callers
-	// like /api/nodes/{pk}/reach can avoid a per-request single-row SELECT;
-	// we fold it into the cached load (see getCachedNodesAndPM, 30s TTL) so
-	// the 4 buildNodeInfoMap call sites don't each pay for a fresh scan.
+	// first_seen was added (#1627 r3) so callers like /api/nodes/{pk}/reach
+	// can avoid a per-request single-row SELECT; we fold it into the cached
+	// load (see getCachedNodesAndPM, 30s TTL) so the 4 buildNodeInfoMap call
+	// sites don't each pay for a fresh scan.
 	rows, err := s.db.conn.Query("SELECT public_key, name, role, lat, lon, last_seen, COALESCE(advert_count, 0), COALESCE(first_seen, '') FROM nodes")
-	hasLastSeen := true
-	hasAdvertCount := true
-	hasFirstSeen := true
 	if err != nil {
-		s.logSchemaDegradationOnce("nodes.first_seen missing — buildNodeInfoMap will not populate FirstSeen for /api/nodes/{pk}/reach and friends")
-		hasFirstSeen = false
-		rows, err = s.db.conn.Query("SELECT public_key, name, role, lat, lon, last_seen, COALESCE(advert_count, 0) FROM nodes")
-		if err != nil {
-			s.logSchemaDegradationOnce("nodes.advert_count missing — tier-3/4 ObservationCount tiebreak degraded; resolveWithContext will fall back to lex-pubkey order")
-			rows, err = s.db.conn.Query("SELECT public_key, name, role, lat, lon, last_seen FROM nodes")
-			hasAdvertCount = false
-			if err != nil {
-				s.logSchemaDegradationOnce("nodes.last_seen missing — node freshness signal unavailable")
-				rows, err = s.db.conn.Query("SELECT public_key, name, role, lat, lon FROM nodes")
-				hasLastSeen = false
-				if err != nil {
-					return nil
-				}
-			}
-		}
+		return nil
 	}
 	defer rows.Close()
 	var nodes []nodeInfo
@@ -7248,17 +7079,9 @@ func (s *PacketStore) getAllNodes() []nodeInfo {
 		var lastSeen sql.NullString
 		var advertCount sql.NullInt64
 		var firstSeen sql.NullString
-		if hasFirstSeen {
-			rows.Scan(&pk, &name, &role, &lat, &lon, &lastSeen, &advertCount, &firstSeen)
-		} else if hasAdvertCount {
-			rows.Scan(&pk, &name, &role, &lat, &lon, &lastSeen, &advertCount)
-		} else if hasLastSeen {
-			rows.Scan(&pk, &name, &role, &lat, &lon, &lastSeen)
-		} else {
-			rows.Scan(&pk, &name, &role, &lat, &lon)
-		}
+		rows.Scan(&pk, &name, &role, &lat, &lon, &lastSeen, &advertCount, &firstSeen)
 		n := nodeInfo{PublicKey: pk, Name: nullStrVal(name), Role: nullStrVal(role)}
-		if hasFirstSeen && firstSeen.Valid {
+		if firstSeen.Valid {
 			n.FirstSeen = firstSeen.String
 		}
 		if lat.Valid && lon.Valid {
@@ -7266,14 +7089,14 @@ func (s *PacketStore) getAllNodes() []nodeInfo {
 			n.Lon = lon.Float64
 			n.HasGPS = !(n.Lat == 0 && n.Lon == 0)
 		}
-		if hasLastSeen && lastSeen.Valid && lastSeen.String != "" {
+		if lastSeen.Valid && lastSeen.String != "" {
 			if t, err := time.Parse(time.RFC3339, lastSeen.String); err == nil {
 				n.LastSeen = t
 			} else if t, err := time.Parse("2006-01-02 15:04:05", lastSeen.String); err == nil {
 				n.LastSeen = t
 			}
 		}
-		if hasAdvertCount && advertCount.Valid {
+		if advertCount.Valid {
 			n.ObservationCount = int(advertCount.Int64)
 		}
 		nodes = append(nodes, n)
@@ -7396,7 +7219,7 @@ func (s *PacketStore) getCachedNodesAndPM() ([]nodeInfo, *prefixMap) {
 	return nodes, pm
 }
 
-// rebuildNodeCache loads the node list and prefix map from SQLite and stores
+// rebuildNodeCache loads the node list and prefix map from the database and stores
 // them, unless InvalidateNodeCache ran while it was loading.
 func (s *PacketStore) rebuildNodeCache() ([]nodeInfo, *prefixMap) {
 	s.cacheMu.Lock()
@@ -7780,7 +7603,7 @@ func (s *PacketStore) GetAnalyticsTopologyWithWindow(region, area string, window
 }
 
 func (s *PacketStore) computeAnalyticsTopology(region, area string, window TimeWindow) map[string]interface{} {
-	// These may query SQLite, so they run before s.mu (#2146).
+	// These may query the database, so they run before s.mu (#2146).
 	var areaNodes map[string]bool
 	if area != "" {
 		areaNodes = s.resolveAreaNodes(area)
@@ -8743,7 +8566,7 @@ func (s *PacketStore) computeAnalyticsHashSizesWithCapability(region, area strin
 }
 
 func (s *PacketStore) computeAnalyticsHashSizes(region, area string) map[string]interface{} {
-	// These may query SQLite, so they run before s.mu (#2146).
+	// These may query the database, so they run before s.mu (#2146).
 	var regionObs map[string]bool
 	if region != "" {
 		regionObs = s.resolveRegionObservers(region)
@@ -9615,9 +9438,6 @@ func (s *PacketStore) GetMultibyteCapFor(pk string) (*MultiByteCapEntry, bool) {
 // table so cold starts serve the last-known capability without waiting for the first
 // analytics cycle (~15s).
 func (s *PacketStore) loadMultibyteCapFromDB() {
-	if !s.db.hasMultibyteSupCols {
-		return
-	}
 	rows, err := s.db.conn.Query(
 		`SELECT public_key, COALESCE(name,''), COALESCE(role,''), COALESCE(last_seen,''), multibyte_sup, COALESCE(multibyte_evidence,'')
 		 FROM nodes WHERE multibyte_sup > 0`)
@@ -9664,34 +9484,36 @@ func (s *PacketStore) loadMultibyteCapFromDB() {
 	log.Printf("[multibyte] loaded %d capability entries from DB", len(entries))
 }
 
+// mbcapSnapshotEntry is one entry of the mbcap_snapshot handoff, in the JSON
+// shape the ingestor reads.
+type mbcapSnapshotEntry struct {
+	PublicKey string `json:"public_key"`
+	Status    string `json:"status"`
+	Evidence  string `json:"evidence,omitempty"`
+}
+
 // publishMultibyteCapSnapshot writes the analytics-cycle output to the
-// on-disk handoff (internal/mbcapqueue). The ingestor's
-// RunMultibyteCapPersist consumes the file and writes confirmed /
+// mbcap_snapshot handoff table (D27). The ingestor's
+// RunMultibyteCapPersist consumes it and writes confirmed /
 // suspected entries to the DB.
 //
-// INVARIANT (#1289/#1324): the server is the read path and opens
-// SQLite mode=ro. It MUST NOT execute any UPDATE on
+// INVARIANT (#1289/#1324): the server is the read path and its analyzer
+// sessions are read-only (D20). It MUST NOT execute any UPDATE on
 // nodes.multibyte_* — see readonly_invariant_test.go. This helper is
 // the only side-effect path for capability data leaving the server.
 func (s *PacketStore) publishMultibyteCapSnapshot(entries []MultiByteCapEntry) {
-	if s.db == nil || (s.db.path == "" && s.db.handoff == nil) {
+	if s.db == nil || s.db.handoff == nil {
 		return
 	}
-	out := make([]mbcapqueue.Entry, 0, len(entries))
+	out := make([]mbcapSnapshotEntry, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, mbcapqueue.Entry{
+		out = append(out, mbcapSnapshotEntry{
 			PublicKey: e.PublicKey,
 			Status:    e.Status,
 			Evidence:  e.Evidence,
 		})
 	}
-	if s.db.handoff != nil {
-		if err := s.db.handoff.PublishMbcap(out); err != nil {
-			log.Printf("[multibyte] publish snapshot: %v", err)
-		}
-		return
-	}
-	if err := mbcapqueue.WriteSnapshot(s.db.path, mbcapqueue.Snapshot{Entries: out}); err != nil {
+	if err := s.db.handoff.PublishMbcap(out); err != nil {
 		log.Printf("[multibyte] publish snapshot: %v", err)
 	}
 }

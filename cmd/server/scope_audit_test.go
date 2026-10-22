@@ -177,15 +177,10 @@ func TestScopeAuditForwardingAmbiguousHopCreditsNeitherTarget(t *testing.T) {
 
 // setupScopeAuditServer builds a *Server over the ScopeConformance schema,
 // whose nodes table carries the confirmed-scope columns from #1865/#1971,
-// where this endpoint reads its declared side. Without hasConfiguredScope the
-// handler correctly serves an empty audit and every assertion below would pass
-// vacuously.
+// where this endpoint reads its declared side.
 func setupScopeAuditServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	db := setupScopeConformanceDB(t)
-	if !db.hasConfiguredScope {
-		t.Fatal("hasConfiguredScope is false: the fixture would test nothing")
-	}
 	cfg := &Config{Port: 3000}
 	hub := NewHub()
 	srv := NewServer(db, cfg, hub)
@@ -652,15 +647,6 @@ func TestHandleScopeAuditConfigStateAllFourShapes(t *testing.T) {
 
 // --- Merging confirmed-scope sources (#1975) ---
 
-// createDeclaredRegionsTable checks the second source is there, so the merge
-// reads it. Without it every assertion below would pass vacuously.
-func createDeclaredRegionsTable(t *testing.T, srv *Server) {
-	t.Helper()
-	if !srv.db.hasDeclaredRegionsTable {
-		t.Fatal("hasDeclaredRegionsTable is false: the fixture would test nothing")
-	}
-}
-
 func seedSecondSource(t *testing.T, srv *Server, target, observedAt, regionsCSV string, truncated int) {
 	t.Helper()
 	if _, err := srv.db.conn.Exec(
@@ -699,7 +685,6 @@ func TestDeclaredRegionsMergeUsesSecondSourceAlone(t *testing.T) {
 	// scopes by another route, with no configured_scope written yet. Reading
 	// only configured_scope would render an empty page on real data.
 	srv, _ := setupScopeAuditServer(t)
-	createDeclaredRegionsTable(t, srv)
 	seedSecondSource(t, srv, testFullPubkeyA, "2026-09-01T00:00:00Z", "be,eu", 0)
 	got, ok := declaredFor(t, srv, testFullPubkeyA)
 	if !ok || got.RegionsCSV != "be,eu" {
@@ -709,7 +694,6 @@ func TestDeclaredRegionsMergeUsesSecondSourceAlone(t *testing.T) {
 
 func TestDeclaredRegionsMergeNewestAnswerWins(t *testing.T) {
 	srv, _ := setupScopeAuditServer(t)
-	createDeclaredRegionsTable(t, srv)
 	insertDeclared(t, srv, testFullPubkeyA, "2026-09-01T00:00:00Z", "#old", 0)
 	seedSecondSource(t, srv, testFullPubkeyA, "2026-09-02T00:00:00Z", "newer", 0)
 	got, _ := declaredFor(t, srv, testFullPubkeyA)
@@ -732,7 +716,6 @@ func TestDeclaredRegionsMergeAnswerWithAnInstantBeatsOneWithout(t *testing.T) {
 	// not outrank a dated answer, but it must still be used when it is all we
 	// have.
 	srv, _ := setupScopeAuditServer(t)
-	createDeclaredRegionsTable(t, srv)
 	insertDeclared(t, srv, testFullPubkeyA, "", "#undated", 0)
 	seedSecondSource(t, srv, testFullPubkeyA, "2026-09-01T00:00:00Z", "dated", 0)
 	got, _ := declaredFor(t, srv, testFullPubkeyA)
@@ -749,7 +732,6 @@ func TestDeclaredRegionsMergeAnswerWithAnInstantBeatsOneWithout(t *testing.T) {
 
 func TestDeclaredRegionsMergeCarriesTruncatedFromTheSourceThatHasIt(t *testing.T) {
 	srv, _ := setupScopeAuditServer(t)
-	createDeclaredRegionsTable(t, srv)
 	seedSecondSource(t, srv, testFullPubkeyA, "2026-09-01T00:00:00Z", "be", 1)
 	got, _ := declaredFor(t, srv, testFullPubkeyA)
 	if !got.Truncated {

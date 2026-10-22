@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/geofilter"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
@@ -30,8 +29,8 @@ const geoFilterRefresh = 60 * time.Second
 // the admin removed the filter.
 type savedGeoFilter struct{ gf *GeoFilterConfig }
 
-// GeoFilter is the filter in force: the one saved in the database
-// (Postgres, M3), else configured, the one from config.json.
+// GeoFilter is the filter in force: the one saved in the database (M3),
+// else configured, the one from config.json.
 func (s *Store) GeoFilter(configured *GeoFilterConfig) *GeoFilterConfig {
 	if saved := s.savedGeoFilter.Load(); saved != nil {
 		return saved.gf
@@ -40,12 +39,8 @@ func (s *Store) GeoFilter(configured *GeoFilterConfig) *GeoFilterConfig {
 }
 
 // RefreshGeoFilter loads the geo_filter saved in the settings table.
-// Reports whether the filter in force changed; a no-op on SQLite, where the
-// server saves it into config.json.
+// Reports whether the filter in force changed.
 func (s *Store) RefreshGeoFilter() (bool, error) {
-	if s.dialect != dialect.Postgres {
-		return false, nil
-	}
 	raw, ok, err := handoff.Setting(s.db, handoff.SettingGeoFilter)
 	if err != nil || !ok {
 		return false, err

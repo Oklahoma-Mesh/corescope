@@ -24,9 +24,6 @@ func setupScopeRegionServer(t *testing.T) (*Server, *mux.Router) {
 	if _, err := srv.db.conn.Exec(`INSERT INTO observers (id, name, iata) VALUES ('obs-sfo', 'San Francisco', 'SFO'), ('obs-bru', 'Brussels', 'BRU')`); err != nil {
 		t.Fatal(err)
 	}
-	if !srv.db.isV3 {
-		t.Fatal("fixture must be v3 (observer_idx) or the test exercises nothing")
-	}
 	return srv, router
 }
 

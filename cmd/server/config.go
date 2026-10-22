@@ -39,7 +39,7 @@ type ListLimitsConfig struct {
 type Config struct {
 	Port       int               `json:"port"`
 	APIKey     string            `json:"apiKey"`
-	DBPath     string            `json:"dbPath"`
+	DBPath     string            `json:"dbPath"` // retired (Postgres only); set, it is logged as ignored
 	ListLimits *ListLimitsConfig `json:"listLimits"`
 
 	// NodeBlacklist is a list of public keys to exclude from all API responses.
@@ -398,16 +398,9 @@ type RetentionConfig struct {
 	MetricsDays  int `json:"metricsDays"`
 }
 
-// DBConfig is the shared SQLite vacuum/maintenance config (#919, #921).
+// DBConfig is the shared database config: the Postgres connection string
+// and startup loading.
 type DBConfig = dbconfig.DBConfig
-
-// IncrementalVacuumPages returns the configured pages per vacuum or 1024 default.
-func (c *Config) IncrementalVacuumPages() int {
-	if c.DB != nil && c.DB.IncrementalVacuumPages > 0 {
-		return c.DB.IncrementalVacuumPages
-	}
-	return 1024
-}
 
 // MetricsRetentionDays returns configured metrics retention or 30 days default.
 func (c *Config) MetricsRetentionDays() int {
@@ -764,14 +757,12 @@ func (h HealthThresholds) ToClientMs() map[string]int {
 	}
 }
 
-func (c *Config) ResolveDBPath(baseDir string) string {
-	if c.DBPath != "" {
-		return c.DBPath
+// warnRetiredDBPath logs once at startup when the config, -db or DB_PATH
+// still names a database file: the server reads Postgres only.
+func (c *Config) warnRetiredDBPath() {
+	if c.DBPath != "" || os.Getenv("DB_PATH") != "" {
+		log.Printf("[config] dbPath / -db / DB_PATH is ignored: the database is Postgres only (db.postgres or %s)", dbconfig.PostgresEnv)
 	}
-	if v := os.Getenv("DB_PATH"); v != "" {
-		return v
-	}
-	return filepath.Join(baseDir, "data", "meshcore.db")
 }
 
 func (c *Config) NormalizeTimestampConfig() {
@@ -1047,97 +1038,6 @@ func (c *Config) HiddenNamePrefixesGeneration() uint64 {
 		return 0
 	}
 	return c.hiddenPrefixesGen.Load()
-}
-
-// SaveGeoFilter writes the geo_filter section back to config.json on disk.
-// Pass gf=nil to remove the filter. The rest of config.json is preserved as-is.
-func SaveGeoFilter(configDir string, gf *GeoFilterConfig) error {
-	var configPath string
-	for _, p := range []string{
-		filepath.Join(configDir, "config.json"),
-		filepath.Join(configDir, "data", "config.json"),
-	} {
-		if _, err := os.Stat(p); err == nil {
-			configPath = p
-			break
-		}
-	}
-	if configPath == "" {
-		return fmt.Errorf("config.json not found in %s", configDir)
-	}
-
-	// Follow a symlink at configPath to the file it points at before the
-	// tmp+rename below. In the Docker image /app/config.json is a symlink to
-	// the bind-mounted /app/data/config.json (docker/entrypoint-go.sh), and
-	// os.Rename onto the link path would replace the link with a regular
-	// file inside the container: the mounted file would keep the old
-	// geo_filter, the saved one would be invisible on the host and would go
-	// away with the container. Resolving first keeps the write atomic and
-	// the result where the operator (and the next container) will read it.
-	//
-	// Unlike the stats file (writeStatsAtomic, refs #1170), replacing a
-	// symlink at the destination is not wanted here: this path is not
-	// world-writable, and the link is one the image itself creates. Only a
-	// regular file is followed, so a link to a device or a fifo is left
-	// alone and handled as before.
-	if resolved, err := filepath.EvalSymlinks(configPath); err == nil && resolved != configPath {
-		if fi, err := os.Lstat(resolved); err == nil && fi.Mode().IsRegular() {
-			configPath = resolved
-		}
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-
-	// Parse as a raw map so non-struct fields (_comment, etc.) are preserved.
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("parse config: %w", err)
-	}
-
-	if gf == nil || len(gf.Polygon) == 0 {
-		delete(raw, "geo_filter")
-	} else {
-		// Round-trip through JSON to get a plain interface{} value.
-		b, _ := json.Marshal(gf)
-		var v interface{}
-		_ = json.Unmarshal(b, &v)
-		raw["geo_filter"] = v
-	}
-
-	out, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-	out = append(out, '\n')
-
-	// Atomic write: temp file + rename. Keep the original file's mode:
-	// config.json holds the API key and broker passwords, and an operator
-	// who made it 0600 should not find it 0644 after a geo-filter save.
-	mode := os.FileMode(0644)
-	orig, origErr := os.Stat(configPath)
-	if origErr == nil {
-		mode = orig.Mode().Perm()
-	}
-	tmp := configPath + ".tmp"
-	if err := os.WriteFile(tmp, out, mode); err != nil {
-		return fmt.Errorf("write config: %w", err)
-	}
-	// Keep the owner as well. The image runs the server as root by default,
-	// and without this the rename would hand the operator's bind-mounted
-	// config.json to root:root, which at 0600 they could no longer edit
-	// without sudo. Best effort: a server that may not chown leaves the file
-	// as it was created.
-	if origErr == nil {
-		copyOwner(tmp, orig)
-	}
-	if err := os.Rename(tmp, configPath); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("rename config: %w", err)
-	}
-	return nil
 }
 
 // obsBlacklistSet lazily builds and caches the observerBlacklist as a set for O(1) lookups.

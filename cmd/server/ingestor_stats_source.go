@@ -10,17 +10,16 @@ import (
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
-// On Postgres the ingestor publishes its stats document to the
-// ingestor_stats table instead of the file at IngestorStatsPath(): the two
-// binaries share no volume there (M3). statIngestorStats and
-// readIngestorStats stand in for os.Stat and os.ReadFile of that file in
-// every reader, so their caches keep working on either.
+// The ingestor publishes its stats document to the ingestor_stats table
+// (D27): the two binaries share no volume. statIngestorStats and
+// readIngestorStats read that document for every reader, and the version
+// lets their caches tell a new document from the one they decoded.
 var ingestorStatsDB struct {
 	mu      sync.Mutex
-	db      *sql.DB // nil: read the file
+	db      *sql.DB // nil: no document
 	fetched time.Time
 	data    []byte
-	version int64 // changes whenever data does, like the file's mtime
+	version int64 // changes whenever data does
 	err     error
 }
 
@@ -40,14 +39,13 @@ func useIngestorStatsDB(db *sql.DB) {
 }
 
 // fetchIngestorStatsDB returns the cached document, refreshed after the
-// TTL; ok false means the file is in use. A missing row is os.ErrNotExist,
-// as a missing file is.
-func fetchIngestorStatsDB() (data []byte, version int64, ok bool, err error) {
+// TTL. No database or no row is os.ErrNotExist.
+func fetchIngestorStatsDB() (data []byte, version int64, err error) {
 	c := &ingestorStatsDB
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.db == nil {
-		return nil, 0, false, nil
+		return nil, 0, os.ErrNotExist
 	}
 	if time.Since(c.fetched) >= ingestorStatsDBTTL {
 		d, found, err := handoff.IngestorStats(c.db)
@@ -66,29 +64,20 @@ func fetchIngestorStatsDB() (data []byte, version int64, ok bool, err error) {
 		c.fetched = time.Now()
 	}
 	if c.err != nil {
-		return nil, 0, true, c.err
+		return nil, 0, c.err
 	}
-	return c.data, c.version, true, nil
+	return c.data, c.version, nil
 }
 
-// statIngestorStats is os.Stat of the stats document: a version that
-// changes with its content (the file's mtime) and its size.
-func statIngestorStats(path string) (version, size int64, err error) {
-	if data, v, ok, err := fetchIngestorStatsDB(); ok {
-		return v, int64(len(data)), err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, 0, err
-	}
-	return info.ModTime().UnixNano(), info.Size(), nil
+// statIngestorStats returns a version of the stats document that changes
+// with its content, and its size.
+func statIngestorStats() (version, size int64, err error) {
+	data, v, err := fetchIngestorStatsDB()
+	return v, int64(len(data)), err
 }
 
-// readIngestorStats is os.ReadFile of the stats document; readFile reads
-// the file when that is in use.
-func readIngestorStats(path string, readFile func(string) ([]byte, error)) ([]byte, error) {
-	if data, _, ok, err := fetchIngestorStatsDB(); ok {
-		return data, err
-	}
-	return readFile(path)
+// readIngestorStats returns the stats document.
+func readIngestorStats() ([]byte, error) {
+	data, _, err := fetchIngestorStatsDB()
+	return data, err
 }

@@ -1,28 +1,10 @@
 package conformance
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/meshcore-analyzer/store/observerstore"
 )
-
-// observersSQLiteDDL is observers as the ingestor's migrations leave it (read
-// from a migrated production copy), plus stand-ins for the tables Purge
-// checks for references.
-const observersSQLiteDDL = `
-CREATE TABLE observers (
-	id TEXT PRIMARY KEY, name TEXT, iata TEXT, last_seen TEXT, first_seen TEXT, packet_count INTEGER DEFAULT 0,
-	model TEXT, firmware TEXT, client_version TEXT, radio TEXT, battery_mv INTEGER, uptime_secs INTEGER,
-	noise_floor REAL, inactive INTEGER DEFAULT 0, last_packet_at TEXT DEFAULT NULL,
-	clock_skew_seconds INTEGER DEFAULT NULL, clock_skew_count_24h INTEGER DEFAULT 0, clock_last_naive_at TEXT DEFAULT NULL,
-	can_relay INTEGER DEFAULT 1, can_relay_seen INTEGER DEFAULT 0);
-CREATE INDEX idx_observers_last_seen ON observers(last_seen);
-CREATE INDEX idx_observers_iata_norm ON observers(UPPER(TRIM(iata)));
-CREATE TABLE observations (id INTEGER PRIMARY KEY, observer_idx INTEGER);
-CREATE TABLE observer_metrics (observer_id TEXT, timestamp TEXT);
-CREATE TABLE dropped_packets (id INTEGER PRIMARY KEY, observer_id TEXT);
-`
 
 const observersRefsPostgresDDL = `
 CREATE TABLE observations (id BIGINT PRIMARY KEY, observer_idx BIGINT);
@@ -31,7 +13,7 @@ CREATE TABLE dropped_packets (id BIGINT PRIMARY KEY, observer_id TEXT);
 `
 
 func eachObserversBackend(t *testing.T, fn func(t *testing.T, b backend, w *observerstore.Writer)) {
-	eachBackend(t, observersSQLiteDDL, observerstore.PostgresDDL+observersRefsPostgresDDL, func(t *testing.T, b backend) {
+	eachBackend(t, observerstore.PostgresDDL+observersRefsPostgresDDL, func(t *testing.T, b backend) {
 		w, err := observerstore.NewWriter(b.db, b.d)
 		if err != nil {
 			t.Fatal(err)
@@ -208,59 +190,6 @@ func TestObserversNaiveSkewWindow(t *testing.T) {
 			}
 			checkCols(t, s.now, observerRow(t, b, "SKEW"), map[string]string{
 				"clock_skew_count_24h": s.wantCount, "clock_last_naive_at": s.now, "clock_skew_seconds": fmtAny(s.delta)})
-		}
-	})
-}
-
-func TestCopyObserversKeepsRowidsAsIdx(t *testing.T) {
-	bothBackends(t, observersSQLiteDDL, observerstore.PostgresDDL+observersRefsPostgresDDL, func(t *testing.T, lite, pg backend) {
-		w, err := observerstore.NewWriter(lite.db, lite.d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		for _, id := range []string{"A", "B", "C", "D"} {
-			w.Upsert(id, id+"-name", "TUL", "2026-10-22T10:00:00Z", "2026-10-22T12:00:00Z", observerstore.Meta{NoiseFloor: -101.25, CanRelay: 0})
-		}
-		// A gap: rowid 2 goes, so the copy must keep 1, 3, 4, not renumber.
-		lite.db.Exec(`DELETE FROM observers WHERE id = 'B'`)
-		want := map[string]int64{}
-		for _, id := range []string{"A", "C", "D"} {
-			k, err := w.Key(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want[id] = k
-		}
-		n, err := observerstore.CopyToPostgres(lite.db, pg.db)
-		if err != nil || n != 3 {
-			t.Fatalf("copied %d, %v; want 3", n, err)
-		}
-		pw, err := observerstore.NewWriter(pg.db, pg.d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pw.Close()
-		got := map[string]int64{}
-		for id := range want {
-			k, err := pw.Key(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got[id] = k
-		}
-		if !reflect.DeepEqual(got, want) || want["C"] != 3 {
-			t.Fatalf("keys after copy: %v, want %v (with the gap kept)", got, want)
-		}
-		for id := range want {
-			if a, p := observerRow(t, lite, id), observerRow(t, pg, id); !reflect.DeepEqual(a, p) {
-				t.Fatalf("%s differs:\nsqlite   %v\npostgres %v", id, a, p)
-			}
-		}
-		// A new observer continues after the highest copied key.
-		pw.Upsert("E", "E", "TUL", "2026-10-22T10:00:00Z", "2026-10-22T12:00:00Z", observerstore.Meta{})
-		if k, _ := pw.Key("E"); k != 5 {
-			t.Fatalf("first key after copy = %d, want 5", k)
 		}
 	})
 }

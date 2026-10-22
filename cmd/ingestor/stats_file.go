@@ -10,13 +10,12 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/perfio"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // PerfIOSample is the canonical per-process I/O rate sample, sourced from the
 // shared internal/perfio package. The server consumes the same type when it
-// reads this binary's stats file — sharing the type prevents silent JSON
+// reads this binary's stats — sharing the type prevents silent JSON
 // contract drift (#1167 follow-up).
 type PerfIOSample = perfio.Sample
 
@@ -49,10 +48,10 @@ type IngestorStatsSnapshot struct {
 	// the server's /api/perf/io endpoint under .ingestor (#1120 — "Both
 	// ingestor and server"). Optional; absent on non-Linux hosts.
 	ProcIO *PerfIOSample `json:"procIO,omitempty"`
-	// WriterPerf is the per-component SQLite writer-lock latency
+	// WriterPerf is the per-component writer-lock latency
 	// snapshot (#1340) — wait_ms / hold_ms / contention_total tagged
 	// by component (neighbor_builder, mqtt_handler, prune_packets,
-	// prune_observers, prune_metrics, vacuum). Surfaced by the server
+	// prune_observers, prune_metrics). Surfaced by the server
 	// via /api/perf/write-sources under .writer_perf. Optional —
 	// older ingestor builds don't publish this field.
 	WriterPerf map[string]WriterStatsSnapshot `json:"writer_perf,omitempty"`
@@ -108,68 +107,8 @@ type SourceLivenessSnapshot struct {
 	LastMessageUnix int64 `json:"lastMessageUnix"`
 }
 
-// statsFilePath returns the writable path the ingestor will publish stats to.
-// Override via env CORESCOPE_INGESTOR_STATS for tests / non-default deploys.
-//
-// SECURITY: the default lives in /tmp which is world-writable. The writer uses
-// O_NOFOLLOW + 0o600 so a pre-planted symlink cannot be used to clobber an
-// arbitrary file via this path. Operators who want stronger guarantees should
-// point CORESCOPE_INGESTOR_STATS at a private directory (e.g. /var/lib/corescope/).
-func statsFilePath() string {
-	if p := os.Getenv("CORESCOPE_INGESTOR_STATS"); p != "" {
-		return p
-	}
-	return "/tmp/corescope-ingestor-stats.json"
-}
-
-// writeStatsAtomic writes b to path via a tmp-then-rename, refusing to follow
-// symlinks on the tmp file. Returns nil on success, an error otherwise.
-//
-// Symlink semantics (refs #1170):
-//
-//   - tmp side (path+".tmp"): protected by O_NOFOLLOW below. If tmp is a
-//     pre-planted symlink, openat fails with ELOOP instead of writing
-//     through it. This is the defensive-coding path that matters when the
-//     default stats path lives under world-writable /tmp.
-//
-//   - rename side (path): NOT protected by O_NOFOLLOW. Instead, os.Rename's
-//     semantics are relied upon — rename atomically replaces any existing
-//     entry at path (including a symlink) with the new regular file. The
-//     symlink's target is NEVER written through, because all writes happened
-//     to the unrelated tmp file before rename. Post-rename, path is a
-//     regular file (not a symlink) and any prior symlink target's contents
-//     are unchanged. The regression guardrail
-//     TestWriteStatsAtomic_SymlinkAtDestIsReplaced pins this behavior so a
-//     future refactor that swaps os.Rename for a destination-symlink-
-//     following primitive (e.g. an open(path, O_WRONLY) without O_NOFOLLOW)
-//     fails loudly.
-func writeStatsAtomic(path string, b []byte) error {
-	tmp := path + ".tmp"
-	// O_NOFOLLOW: if tmp is a pre-existing symlink, openat fails with ELOOP
-	// instead of clobbering the symlink target. O_TRUNC zeroes existing
-	// regular-file content. 0o600 — no need for world-readable.
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|oNoFollow, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 // procIOSnapshot is the raw counter snapshot used to compute per-second rates
-// across two consecutive ticks of the stats-file writer.
+// across two consecutive ticks of the stats writer.
 type procIOSnapshot struct {
 	at             time.Time
 	readBytes      int64
@@ -239,13 +178,11 @@ func procIORate(prev, cur procIOSnapshot, stamp string) *PerfIOSample {
 	}
 }
 
-// StartStatsFileWriter writes the current stats snapshot to disk every
-// `interval` so the server can serve them at /api/perf/write-sources.
-// Failures are logged once-per-interval and never fatal.
+// StartStatsFileWriter writes the current stats snapshot to the ingestor_stats
+// table every `interval` so the server can serve them at
+// /api/perf/write-sources. Failures are logged once-per-interval and never
+// fatal.
 //
-// The stats file path is resolved via statsFilePath() once at writer-loop
-// start; the env var (CORESCOPE_INGESTOR_STATS) is only re-read on process
-// restart, not per tick.
 // The returned stop function ends the writer goroutine and returns once it has
 // exited. Production ignores it and runs for the process lifetime; tests must
 // call it, because this goroutine reads package-level hooks (readProcSelfIOFn)
@@ -262,7 +199,6 @@ func StartStatsFileWriter(s *Store, interval time.Duration) (stop func()) {
 		defer close(stopped)
 		t := time.NewTicker(interval)
 		defer t.Stop()
-		path := statsFilePath()
 		// Track previous procIO sample so we can compute per-second deltas
 		// across ticks (#1120 follow-up: ingestor /proc/self/io exposure).
 		prevIO := readProcSelfIOFn()
@@ -314,20 +250,15 @@ func StartStatsFileWriter(s *Store, interval time.Duration) (stop func()) {
 				continue
 			}
 			// json.Encoder.Encode appends a trailing newline; strip it
-			// so the on-disk byte content stays identical to what
-			// json.Marshal produced previously (operators / tests may
-			// have hashed prior output).
+			// so the stored document stays identical to what
+			// json.Marshal produces.
 			b := buf.Bytes()
 			if n := len(b); n > 0 && b[n-1] == '\n' {
 				b = b[:n-1]
 			}
-			if s.dialect == dialect.Postgres {
-				// The server reads it from the database: no shared volume (M3).
-				if err := handoff.WriteIngestorStats(s.db, tickAt, b); err != nil {
-					log.Printf("[stats-file] write ingestor_stats: %v", err)
-				}
-			} else if err := writeStatsAtomic(path, b); err != nil {
-				log.Printf("[stats-file] write %s: %v", path, err)
+			// The server reads it from the database: no shared volume (M3).
+			if err := handoff.WriteIngestorStats(s.db, tickAt, b); err != nil {
+				log.Printf("[stats-file] write ingestor_stats: %v", err)
 			}
 		}
 	}()

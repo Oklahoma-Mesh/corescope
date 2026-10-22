@@ -3,7 +3,6 @@
 // Usage:
 //
 //	corescope-decrypt --channel "#wardriving" --postgres postgres://... [--format json|html] [--output file]
-//	corescope-decrypt --channel "#wardriving" --db meshcore.db [--format json|html] [--output file]
 //
 // --postgres defaults to $CORESCOPE_POSTGRES_DSN.
 package main
@@ -21,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/channel"
 	"github.com/meshcore-analyzer/pgconn"
 )
@@ -51,7 +49,6 @@ type Observer struct {
 
 func main() {
 	channelName := flag.String("channel", "", "Channel name (e.g. \"#wardriving\")")
-	dbPath := flag.String("db", "", "Path to a CoreScope SQLite database")
 	pgDSN := flag.String("postgres", os.Getenv("CORESCOPE_POSTGRES_DSN"), "CoreScope Postgres connection string (default $CORESCOPE_POSTGRES_DSN)")
 	format := flag.String("format", "json", "Output format: json, html, irc (or log)")
 	output := flag.String("output", "", "Output file (default: stdout)")
@@ -62,14 +59,13 @@ func main() {
 
 USAGE
   corescope-decrypt --channel NAME --postgres DSN [--format FORMAT] [--output FILE]
-  corescope-decrypt --channel NAME --db PATH [--format FORMAT] [--output FILE]
 
-  --postgres defaults to $CORESCOPE_POSTGRES_DSN; --db reads a SQLite file instead.
+  --postgres defaults to $CORESCOPE_POSTGRES_DSN.
 
 FLAGS
   --channel NAME   Channel name to decrypt (e.g. "#wardriving", "wardriving")
                    The "#" prefix is added automatically if missing.
-  --db PATH        Path to a CoreScope SQLite database file (read-only access).
+  --postgres DSN   CoreScope Postgres connection string (read-only session).
   --format FORMAT  Output format (default: json):
                      json  — Machine-readable JSON array with full metadata
                      html  — Self-contained HTML viewer with search and sorting
@@ -80,17 +76,14 @@ FLAGS
 
 EXAMPLES
   # Export #wardriving messages as JSON
-  corescope-decrypt --channel "#wardriving" --db /app/data/meshcore.db
+  corescope-decrypt --channel "#wardriving" --postgres "$DSN"
 
   # Generate an interactive HTML viewer
-  corescope-decrypt --channel wardriving --db meshcore.db --format html --output wardriving.html
+  corescope-decrypt --channel wardriving --format html --output wardriving.html
 
   # Greppable IRC log
-  corescope-decrypt --channel "#MeshCore" --db meshcore.db --format irc --output meshcore.log
+  corescope-decrypt --channel "#MeshCore" --format irc --output meshcore.log
   grep "KE6QR" meshcore.log
-
-  # From the Docker container
-  docker exec corescope-prod /app/corescope-decrypt --channel "#wardriving" --db /app/data/meshcore.db
 
 RETROACTIVE DECRYPTION
   MeshCore hashtag channels use symmetric encryption — the key is derived from the
@@ -115,7 +108,7 @@ LIMITATIONS
 		os.Exit(0)
 	}
 
-	if *channelName == "" || (*dbPath == "" && *pgDSN == "") {
+	if *channelName == "" || *pgDSN == "" {
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -126,13 +119,13 @@ LIMITATIONS
 		ch = "#" + ch
 	}
 
-	db, observerKey, err := openDB(*dbPath, *pgDSN)
+	db, err := openDB(*pgDSN)
 	if err != nil {
 		log.Fatalf("Failed to open database: %v", err)
 	}
 	defer db.Close()
 
-	messages, total, decrypted, err := decryptChannel(db, observerKey, ch)
+	messages, total, decrypted, err := decryptChannel(db, ch)
 	if err != nil {
 		log.Fatalf("Query failed: %v", err)
 	}
@@ -166,24 +159,18 @@ LIMITATIONS
 	}
 }
 
-// openDB opens the analyzer database read-only: Postgres when dsn is set,
-// otherwise the SQLite file at path. observerKey is the observers column that
-// observations.observer_idx refers to.
-func openDB(path, dsn string) (db *sql.DB, observerKey string, err error) {
-	if dsn != "" {
-		if dsn, err = pgconn.WithParam(dsn, "default_transaction_read_only", "on"); err != nil {
-			return nil, "", err
-		}
-		db, err = pgconn.Open(dsn)
-		return db, "idx", err
+// openDB opens the analyzer database at dsn in read-only sessions.
+func openDB(dsn string) (*sql.DB, error) {
+	dsn, err := pgconn.WithParam(dsn, "default_transaction_read_only", "on")
+	if err != nil {
+		return nil, err
 	}
-	db, err = sql.Open("sqlite3", "file:"+path+"?mode=ro")
-	return db, "rowid", err
+	return pgconn.Open(dsn)
 }
 
 // decryptChannel decrypts every GRP_TXT packet of channel ch (with its '#'),
 // sorted by message time. total is the GRP_TXT packets scanned.
-func decryptChannel(db *sql.DB, observerKey, ch string) (messages []ChannelMessage, total, decrypted int, err error) {
+func decryptChannel(db *sql.DB, ch string) (messages []ChannelMessage, total, decrypted int, err error) {
 	key := channel.DeriveKey(ch)
 	chHash := channel.ChannelHash(key)
 
@@ -246,7 +233,7 @@ func decryptChannel(db *sql.DB, observerKey, ch string) (messages []ChannelMessa
 		path := getPathFromDB(db, id)
 
 		// Get observers
-		observers := getObservers(db, observerKey, id)
+		observers := getObservers(db, id)
 
 		messages = append(messages, ChannelMessage{
 			Hash:      txHash,
@@ -333,12 +320,12 @@ func getPathFromDB(db *sql.DB, txID int) []string {
 	return nil
 }
 
-// getObservers lists who heard the transmission; observerKey is openDB's.
-func getObservers(db *sql.DB, observerKey string, txID int) []Observer {
+// getObservers lists who heard the transmission.
+func getObservers(db *sql.DB, txID int) []Observer {
 	rows, err := db.Query(`
 		SELECT o.name, obs.snr, obs.rssi, obs.timestamp
 		FROM observations obs
-		LEFT JOIN observers o ON o.`+observerKey+` = obs.observer_idx
+		LEFT JOIN observers o ON o.idx = obs.observer_idx
 		WHERE obs.transmission_id = ?
 		ORDER BY obs.timestamp
 	`, txID)

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -127,24 +125,20 @@ func TestJanitorPrunesOldLoginAudit(t *testing.T) {
 	}
 }
 
-// A locked users.db must not hold the login answer: the audit row is
+// A locked audit_log must not hold the login answer: the audit row is
 // written in the background and lands once the lock is gone. A synchronous
-// write would block on the lock and then fail, leaving no row.
+// write would block on the lock.
 func TestLoginAnswersBeforeTheAuditWrite(t *testing.T) {
 	f := newAuthFixture(t)
 	dave := f.registerAndActivate(t, "dave@example.org", "Dave", pw)
 
-	db, err := sql.Open("sqlite", f.srv.auth.set.dbPath)
+	// EXCLUSIVE blocks writers of the table and lets readers through.
+	tx, err := f.rawDB(t).Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`LOCK TABLE audit_log IN EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -152,7 +146,7 @@ func TestLoginAnswersBeforeTheAuditWrite(t *testing.T) {
 	if w.Code != 401 {
 		t.Fatalf("status %d; want 401", w.Code)
 	}
-	if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	f.srv.auth.waitAudits()

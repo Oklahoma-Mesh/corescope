@@ -1,7 +1,6 @@
 // Package clientrx owns every SQL statement against the mobile-client tables
 // (client_receptions, client_observers, client_rf_samples,
-// client_rx_observations), for both SQLite and Postgres (see
-// docs/postgres-migration.md).
+// client_rx_observations) (see docs/postgres-migration.md).
 //
 // A roaming companion reports where it directly heard nodes; those receptions
 // feed the coverage map and the leaderboard, and its self-reported name lands

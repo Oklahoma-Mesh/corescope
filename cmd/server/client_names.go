@@ -14,22 +14,6 @@ import (
 // usually has no nodes row at all, so the second table is a source of
 // candidates, not only of names.
 
-// clientNodeNamesPresent reports whether client_node_names exists. The ingestor
-// creates it, and on the first run of a build that adds it the server can start
-// before the ingestor has, so an absent table is re-probed until it appears
-// (same reason as declaredRegionsTablePresent).
-func (db *DB) clientNodeNamesPresent() bool {
-	if db.clientNodeNamesTable.Load() {
-		return true
-	}
-	var n int
-	if err := db.conn.QueryRow(db.dialect.TableExists(), "client_node_names").Scan(&n); err != nil || n == 0 {
-		return false
-	}
-	db.clientNodeNamesTable.Store(true)
-	return true
-}
-
 // clientNameHeard is the SQL condition (alias c for client_node_names) that a
 // reported target was heard directly at least once: a discover or advert
 // reception keyed by its full pubkey, or by its 8-byte prefix when no other
@@ -38,8 +22,7 @@ func (db *DB) clientNodeNamesPresent() bool {
 // so without this one message could invent a repeater, or make a real node's
 // short prefix ambiguous. Without the uniqueness check, a made-up target that
 // shares a heard repeater's 8-byte prefix would borrow that repeater's
-// receptions and pass. The condition needs client_receptions; see
-// clientNamesUsable.
+// receptions and pass.
 //
 // The prefix ranges rely on lowercase hex keys, as in lookupPrefixes: "g"
 // sorts after "f", so [p, p+"g") is exactly the keys starting with p.
@@ -48,32 +31,11 @@ func (db *DB) clientNameHeard() string {
 		return `EXISTS (SELECT 1 FROM ` + table + ` o WHERE o.` + col + ` >= substr(c.target, 1, 16)
 			AND o.` + col + ` < substr(c.target, 1, 16) || 'g' AND o.` + col + ` <> c.target)`
 	}
-	shared := sharedWith("nodes", "public_key") + ` OR ` + sharedWith("client_node_names", "target")
-	if db.inactiveNodesPresent() {
-		shared += ` OR ` + sharedWith("inactive_nodes", "public_key")
-	}
+	shared := sharedWith("nodes", "public_key") + ` OR ` + sharedWith("client_node_names", "target") +
+		` OR ` + sharedWith("inactive_nodes", "public_key")
 	return `EXISTS (SELECT 1 FROM client_receptions r
 	WHERE r.src IN ('discover','advert') AND (r.heard_key = c.target
 		OR (r.heard_key = substr(c.target, 1, 16) AND NOT (` + shared + `))))`
-}
-
-// inactiveNodesPresent reports whether inactive_nodes exists; an older or
-// partial database may lack it. Re-probed while absent.
-func (db *DB) inactiveNodesPresent() bool {
-	if db.inactiveNodesTable.Load() {
-		return true
-	}
-	if !db.tablePresent("inactive_nodes") {
-		return false
-	}
-	db.inactiveNodesTable.Store(true)
-	return true
-}
-
-// clientNamesUsable reports whether client_node_names can contribute: the
-// table exists, and so does client_receptions, which clientNameHeard reads.
-func (db *DB) clientNamesUsable() bool {
-	return db.clientNodeNamesPresent() && db.tablePresent("client_receptions")
 }
 
 // prefixHit is what one prefix matched. matches counts distinct pubkeys across
@@ -92,18 +54,12 @@ type prefixHit struct {
 // from the result (logged), and callers treat it as unresolved.
 //
 // client_node_names: clientnames.NewestName is the name of the newest
-// observation for that target (on SQLite its documented bare-column rule
-// beside MAX(observed_at)). Ordering by observed_at, not ingested_at, keeps a drive
-// buffered offline from overwriting a fresher answer.
+// observation for that target. Ordering by observed_at, not ingested_at, keeps
+// a drive buffered offline from overwriting a fresher answer.
 func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 	res := make(map[string]prefixHit, len(keys))
-	withClient := s.db.clientNamesUsable()
-	var heard string
-	if withClient {
-		heard = s.db.clientNameHeard()
-	}
-	// SQLITE_MAX_COMPOUND_SELECT is 500 by default; two terms per key keeps a
-	// chunk of 200 at 400.
+	heard := s.db.clientNameHeard()
+	// Two terms per key keeps a chunk of 200 at 400 terms per statement.
 	const chunk = 200
 	for i := 0; i < len(keys); i += chunk {
 		end := i + chunk
@@ -116,18 +72,16 @@ func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 		for _, k := range batch {
 			// Parameterized: the prefix flows in as bound args, never
 			// interpolated. The per-prefix LIMIT 2 lives in a subquery because a
-			// bare LIMIT on a UNION ALL term is a SQLite syntax error.
+			// bare LIMIT applies to the whole UNION ALL.
 			parts = append(parts, "SELECT * FROM (SELECT ? AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE "+s.db.dialect.Like("public_key")+" LIMIT 2) AS n")
 			args = append(args, k, k+"%")
-			if withClient {
-				// A range, not LIKE: LIKE on a case-sensitive column cannot use
-				// idx_cnn_target and scans it per key. target is lowercase hex
-				// (the ingestor lowercases it), and "g" sorts after "f", so
-				// [k, k+"g") is exactly the keys starting with k.
-				lk := strings.ToLower(k)
-				parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, c.target AS pk, "+clientnames.NewestName(s.db.dialect)+" AS nm, 1 AS src, MAX(c.observed_at) FROM client_node_names c WHERE c.target >= ? AND c.target < ? AND "+heard+" GROUP BY c.target"+clientnames.GroupOrder(s.db.dialect)+" LIMIT 2) AS cn")
-				args = append(args, k, lk, lk+"g")
-			}
+			// A range, not LIKE: LIKE on a case-sensitive column cannot use
+			// idx_cnn_target and scans it per key. target is lowercase hex
+			// (the ingestor lowercases it), and "g" sorts after "f", so
+			// [k, k+"g") is exactly the keys starting with k.
+			lk := strings.ToLower(k)
+			parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, c.target AS pk, "+clientnames.NewestName(s.db.dialect)+" AS nm, 1 AS src, MAX(c.observed_at) FROM client_node_names c WHERE c.target >= ? AND c.target < ? AND "+heard+" GROUP BY c.target"+clientnames.GroupOrder(s.db.dialect)+" LIMIT 2) AS cn")
+			args = append(args, k, lk, lk+"g")
 		}
 		rows, err := s.db.conn.Query(strings.Join(parts, " UNION ALL "), args...)
 		if err != nil {

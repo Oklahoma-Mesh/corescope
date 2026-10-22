@@ -5,7 +5,6 @@ import (
 	"log"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,7 +39,7 @@ func TestRequireLinkedCompanionWarnsWithoutUserManagement(t *testing.T) {
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	srv := &Server{cfg: &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true, RequireLinkedCompanion: true}}}
-	if err := srv.initUserManagement(filepath.Join(t.TempDir(), "meshcore.db")); err != nil || srv.auth != nil {
+	if err := srv.initUserManagement(); err != nil || srv.auth != nil {
 		t.Fatalf("initUserManagement: auth=%v err=%v", srv.auth, err)
 	}
 	if !strings.Contains(buf.String(), "requireLinkedCompanion") {

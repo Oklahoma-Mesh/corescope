@@ -7,25 +7,8 @@ import (
 	"github.com/meshcore-analyzer/store/dropped"
 )
 
-// droppedSQLiteDDL is what the ingestor's dropped_packets_v1 migration creates.
-const droppedSQLiteDDL = `
-CREATE TABLE dropped_packets (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	hash TEXT,
-	raw_hex TEXT,
-	reason TEXT NOT NULL,
-	observer_id TEXT,
-	observer_name TEXT,
-	node_pubkey TEXT,
-	node_name TEXT,
-	dropped_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX idx_dropped_observer ON dropped_packets(observer_id);
-CREATE INDEX idx_dropped_node ON dropped_packets(node_pubkey);
-`
-
 func eachDroppedBackend(t *testing.T, fn func(t *testing.T, b backend)) {
-	eachBackend(t, droppedSQLiteDDL, dropped.PostgresDDL, fn)
+	eachBackend(t, dropped.PostgresDDL, fn)
 }
 
 // putDropped inserts a row with a fixed dropped_at, which the Writer leaves to
@@ -67,12 +50,11 @@ func TestDroppedInsertRoundTripAndDefaultTimestamp(t *testing.T) {
 			r.NodePubKey.String != "abcd" || r.NodeName.String != "Node" || r.ID < 1 {
 			t.Fatalf("round trip: %+v", r)
 		}
-		// Both databases must read dropped_at back as RFC 3339, the form the
-		// SQLite driver produces for a DATETIME column and /api returns.
+		// dropped_at reads back as RFC 3339, the form /api has always returned...
 		if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`).MatchString(r.DroppedAt.String) {
 			t.Fatalf("dropped_at %q is not RFC 3339", r.DroppedAt.String)
 		}
-		// ...while storing SQLite's CURRENT_TIMESTAMP text, which the prune compares.
+		// ...while stored as "YYYY-MM-DD HH:MM:SS" text, which the prune compares.
 		var stored string
 		if err := b.db.QueryRow(`SELECT CAST(dropped_at AS TEXT) FROM dropped_packets`).Scan(&stored); err != nil {
 			t.Fatal(err)

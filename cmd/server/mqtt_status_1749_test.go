@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -18,9 +16,7 @@ import (
 // panic-recovery fix did not address (a blocked write() hangs, it
 // does not panic).
 func TestMqttStatus_ExposesWatchdogLogDropCount_1749(t *testing.T) {
-	tmp := t.TempDir()
-	statsPath := filepath.Join(tmp, "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish := useTestIngestorStats(t)
 
 	stub := map[string]any{
 		"sampledAt":            "2026-07-18T12:30:00Z",
@@ -33,9 +29,7 @@ func TestMqttStatus_ExposesWatchdogLogDropCount_1749(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal stub: %v", err)
 	}
-	if err := os.WriteFile(statsPath, data, 0o600); err != nil {
-		t.Fatalf("write stub: %v", err)
-	}
+	publish(string(data))
 
 	srv := &Server{}
 	req := httptest.NewRequest(http.MethodGet, "/api/mqtt/status", nil)

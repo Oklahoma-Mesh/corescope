@@ -10,7 +10,7 @@ import (
 	"github.com/meshcore-analyzer/users"
 )
 
-// accountExport is GET /api/account/export: everything users.db holds about
+// accountExport is GET /api/account/export: everything the account store holds about
 // the logged-in account (docs/specs/2026-10-08-account-export-and-users-backup-design.md).
 // Credentials are left out on purpose: the password hash, session, link and
 // unsubscribe tokens and companion link challenges; of a pending email
@@ -105,7 +105,7 @@ type exportMail struct {
 	Events   []mailEventJSON `json:"events"`
 }
 
-// buildAccountExport reads every section for u. It only reads users.db.
+// buildAccountExport reads every section for u. It only reads the account store.
 func (a *authService) buildAccountExport(u *users.User, now time.Time) (*accountExport, error) {
 	x := &accountExport{
 		FormatVersion: 1,

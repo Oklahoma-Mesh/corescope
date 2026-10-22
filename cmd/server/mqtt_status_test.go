@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -23,9 +21,7 @@ func TestMqttStatus_MasksBrokerPassword(t *testing.T) {
 	const password = "hunter2supersecret"
 	const rawBroker = "mqtt://obsuser:" + password + "@broker.example.com:1883"
 
-	tmp := t.TempDir()
-	statsPath := filepath.Join(tmp, "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish := useTestIngestorStats(t)
 
 	// Stub stats file: one MQTT source with a credentialed broker URL.
 	stub := map[string]any{
@@ -45,9 +41,7 @@ func TestMqttStatus_MasksBrokerPassword(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal stub: %v", err)
 	}
-	if err := os.WriteFile(statsPath, data, 0o600); err != nil {
-		t.Fatalf("write stub: %v", err)
-	}
+	publish(string(data))
 
 	srv := &Server{}
 	req := httptest.NewRequest(http.MethodGet, "/api/mqtt/status", nil)
@@ -81,8 +75,7 @@ func TestMqttStatus_MasksBrokerPassword(t *testing.T) {
 // list (200 OK) when the ingestor stats file is missing — the UI panel
 // renders a "no data yet" state in that case.
 func TestMqttStatus_EmptyWhenNoStatsFile(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("CORESCOPE_INGESTOR_STATS", filepath.Join(tmp, "does-not-exist.json"))
+	useTestIngestorStats(t)
 
 	srv := &Server{}
 	req := httptest.NewRequest(http.MethodGet, "/api/mqtt/status", nil)

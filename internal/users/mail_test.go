@@ -135,8 +135,8 @@ func TestDeleteHashesEachMailRowOwnAddress(t *testing.T) {
 	}
 }
 
-// Events of the same second come back in the order they arrived (SQLite's
-// rowid, the idx column on Postgres), not sorted by name.
+// Events of the same second come back in the order they arrived (the idx
+// column), not sorted by name.
 func TestMailEventsSameSecondKeepArrivalOrder(t *testing.T) {
 	st, clk := newTestStore(t)
 	id, err := st.LogMail(nil, "s@example.org", "activate", "<msg-2@brevo>")

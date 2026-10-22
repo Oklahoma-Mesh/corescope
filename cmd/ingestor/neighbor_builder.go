@@ -23,7 +23,7 @@ const NeighborEdgesBuilderInterval = 60 * time.Second
 
 // neighborBuilderMaxBatch caps how many observation rows a single
 // delta tick may process (#1339). With max_open_conns=1, an unbounded
-// scan on a multi-million-row table holds the SQLite write lock for
+// scan on a multi-million-row table holds the single writer for
 // minutes and starves MQTT ingest. The cap keeps each tick bounded;
 // if a backlog accumulates, successive ticks drain it 50k rows at a
 // time without ever blocking ingest for long.

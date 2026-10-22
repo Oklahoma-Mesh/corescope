@@ -1,9 +1,7 @@
 package users
 
 import (
-	"database/sql"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -330,47 +328,5 @@ func TestProposalSurvivesProposerDeletion(t *testing.T) {
 	list, err := st.ListProposals(ProposalFilter{})
 	if err != nil || len(list) != 1 || list[0].ProposerID != nil {
 		t.Fatalf("after deleting the proposer = %+v, %v; want the row with no proposer", list, err)
-	}
-}
-
-// A users.db written by a v3 binary gains the proposals table and keeps its rows.
-func TestMigrateV3DatabaseToV4(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "users.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := []string{
-		`CREATE TABLE schema_version (version INTEGER NOT NULL)`,
-		`INSERT INTO schema_version (version) VALUES (3)`,
-	}
-	for _, m := range migrations[:3] {
-		stmts = append(stmts, m...)
-	}
-	stmts = append(stmts, `INSERT INTO users (email, display_name, password_hash, created_at) VALUES ('old@example.org', 'Old', 'x', 1)`)
-	for _, s := range stmts {
-		if _, err := db.Exec(s); err != nil {
-			t.Fatalf("build v3 db: %v", err)
-		}
-	}
-	db.Close()
-
-	st, err := Open(path)
-	if err != nil {
-		t.Fatalf("Open v3 db: %v", err)
-	}
-	defer st.Close()
-	if v, err := st.SchemaVersion(); err != nil || v != len(migrations) {
-		t.Fatalf("SchemaVersion = %d, %v; want %d", v, err, len(migrations))
-	}
-	if !hasIndex(t, st, "proposals_kind_subject") || !hasIndex(t, st, "proposals_status") {
-		t.Fatal("proposals indexes missing after migration")
-	}
-	u, err := st.GetByEmail("old@example.org")
-	if err != nil {
-		t.Fatalf("v3 user lost: %v", err)
-	}
-	if _, err := st.Propose(KindHashtagChannel, "#after", u.ID, ProposalLimits{}); err != nil {
-		t.Fatalf("Propose after migration: %v", err)
 	}
 }

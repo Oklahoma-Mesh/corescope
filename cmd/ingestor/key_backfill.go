@@ -59,14 +59,14 @@ const (
 	keyBackfillKindRegion  = "region"
 
 	// keyBackfillWindow is how many transmission ids one batch covers. It
-	// bounds the READ as well as the write: the ingestor has a single SQLite
+	// bounds the READ as well as the write: the ingestor has a single database
 	// connection, and unresolved rows are sparse (hundreds in a million), so a
 	// "next N matching rows" query would scan most of the table while live
 	// ingest waits. A fixed id window keeps every query a short primary-key
 	// range scan however few rows match. ~230 batches cover 1.1M ids.
 	keyBackfillWindow = 5000
 	// keyBackfillYield is the pause between batches that hands the single
-	// SQLite writer back to live ingest.
+	// writer back to live ingest.
 	keyBackfillYield = 10 * time.Millisecond
 	// txRewriteFeedRetention bounds the feed. The server only needs rows it
 	// has not tailed yet; a server that was down longer than this reloads the

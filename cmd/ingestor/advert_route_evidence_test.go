@@ -186,8 +186,8 @@ func TestAdvertRouteEvidenceFailureKeepsCoreIngestion(t *testing.T) {
 	if s.Stats.WriteErrors.Load() != before+1 {
 		t.Errorf("analytics failure not counted once: before=%d after=%d", before, s.Stats.WriteErrors.Load())
 	}
-	// Postgres runs no legacy-evidence preservation (the SQLite backfill
-	// window, D16), so the one failed write leaves no evidence.
+	// Nothing re-records the evidence later, so the one failed write leaves
+	// none.
 	var mask int
 	if err := s.db.QueryRow(`SELECT COALESCE(SUM(bit),0) FROM advert_route_evidence`).Scan(&mask); err != nil {
 		t.Fatal(err)

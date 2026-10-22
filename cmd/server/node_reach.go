@@ -194,42 +194,20 @@ func newResolver(pm *prefixMap) func(string) string {
 // observer /neighbors report has confirmed it, the configured_scope and the
 // instant that confirmation was reported (#1865).
 //
-// Both columns are optional: they are added by migration and an older database
-// simply lacks them, so each is gated on the schema flag the handle probed at
-// open time. Every return value is best-effort — a missing row, a missing
-// column or a scan error yields empty strings, because a reach report must
-// still render for a node we know nothing else about.
+// Every return value is best-effort: a missing row or a scan error yields
+// empty strings, because a reach report must still render for a node we know
+// nothing else about.
 func (s *Server) reachNodeScopes(ctx context.Context, pubkey string) (string, string, string) {
 	if s.db == nil || s.db.conn == nil {
 		return "", "", ""
 	}
-	cols := make([]string, 0, 3)
-	if s.db.hasDefaultScope {
-		cols = append(cols, "default_scope")
-	}
-	if s.db.hasConfiguredScope {
-		cols = append(cols, "configured_scope", "configured_scope_at")
-	}
-	if len(cols) == 0 {
-		return "", "", ""
-	}
-	vals := make([]sql.NullString, len(cols))
-	args := make([]interface{}, len(cols))
-	for i := range vals {
-		args[i] = &vals[i]
-	}
+	var def, conf, confAt sql.NullString
 	row := s.db.conn.QueryRowContext(ctx,
-		"SELECT "+strings.Join(cols, ", ")+" FROM nodes WHERE public_key = ?", pubkey)
-	if err := row.Scan(args...); err != nil {
+		"SELECT default_scope, configured_scope, configured_scope_at FROM nodes WHERE public_key = ?", pubkey)
+	if err := row.Scan(&def, &conf, &confAt); err != nil {
 		return "", "", ""
 	}
-	out := map[string]string{}
-	for i, c := range cols {
-		if vals[i].Valid {
-			out[c] = vals[i].String
-		}
-	}
-	return out["default_scope"], out["configured_scope"], out["configured_scope_at"]
+	return def.String, conf.String, confAt.String
 }
 
 type NodeReachInfo struct {
@@ -337,7 +315,7 @@ type reachState struct {
 	// buildSem bounds how many cold-cache reach scans run at the same time.
 	// singleflight only collapses identical keys; distinct (pubkey, days)
 	// keys each start a scan, and the endpoint is unauthenticated, so
-	// without a cap a handful of requests can hold every SQLite reader.
+	// without a cap a handful of requests can hold every pool connection.
 	buildSemOnce sync.Once
 	buildSem     chan struct{}
 	// sf dedups concurrent cold-cache requests for the same key so N
@@ -739,26 +717,15 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 
 // reachScanSQL is the reach scan for nTokens path tokens. Arguments: the
 // window start (epoch seconds), one LIKE pattern per token, the row limit.
-//
-// CROSS JOIN fixes the join order in SQLite: observations is the outer loop,
-// read through idx_observations_timestamp for the window. With a plain JOIN
-// the planner scanned every transmission and probed observations per row
-// (3.2-3.3 s against 1.8-2.0 s on an 18M-observation database, #2146).
-// Postgres rejects CROSS JOIN with ON and plans the join by its own
-// statistics, so it gets a plain JOIN. The patterns match ignoring case on
-// both (dialect.Like).
+// The patterns match ignoring case (dialect.Like).
 func reachScanSQL(d dialect.Dialect, nTokens int) string {
 	likes := make([]string, nTokens)
 	for i := range likes {
 		likes[i] = d.Like("o.path_json")
 	}
-	join := "CROSS JOIN"
-	if d == dialect.Postgres {
-		join = "JOIN"
-	}
 	return `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
 	      FROM observations o
-	      ` + join + ` transmissions t ON t.id = o.transmission_id
+	      JOIN transmissions t ON t.id = o.transmission_id
 	      LEFT JOIN observers obs ON ` + d.ObserverKey("obs") + ` = o.observer_idx
 	      WHERE o.timestamp >= ? AND (` + strings.Join(likes, " OR ") + `)
 	      LIMIT ?`
@@ -853,7 +820,7 @@ func (s *Server) readReachRows(ctx context.Context, q string, args []interface{}
 }
 
 // reachMaxConcurrentBuilds is the number of cold-cache reach scans allowed at
-// once. Two keeps half of the default 4-connection SQLite pool free for
+// once. Two keeps most of the 8-connection pool (OpenPostgres) free for
 // every other handler while a scan runs.
 const reachMaxConcurrentBuilds = 2
 
@@ -890,7 +857,7 @@ func (s *Server) reachHopIndexCovers(ctx context.Context, sinceEpoch int64) bool
 // scanReachRowsIndexed is scanReachRows answered from observation_hops. It
 // returns the same rows as the LIKE scan: hop tokens are matched as whole path
 // elements (the LIKE pattern "%\"TOK\"%" is exactly that), both sides are
-// upper-cased with SQLite's ASCII UPPER (LIKE ignores ASCII case; the index
+// upper-cased with ASCII UPPER under the C collation (LIKE ignores ASCII case; the index
 // stores UPPER(hop)), and IN (subquery) keeps an observation that matches
 // several tokens to one row.
 func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]bool, sinceEpoch int64) ([]pathRow, error) {

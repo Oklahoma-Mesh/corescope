@@ -1,14 +1,10 @@
 package users
 
 import (
-	"database/sql"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func mustAudit(t *testing.T, st *Store, actor *int64, action string, target *int64, detail map[string]string) {
@@ -149,10 +145,7 @@ func TestUsersByID(t *testing.T) {
 func hasIndex(t *testing.T, st *Store, name string) bool {
 	t.Helper()
 	var n int
-	q := `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`
-	if st.d == dialect.Postgres {
-		q = `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`
-	}
+	q := `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`
 	if err := st.db.QueryRow(q, name).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
@@ -163,42 +156,5 @@ func TestFreshDatabaseHasAuditTimeIndex(t *testing.T) {
 	st, _ := newTestStore(t)
 	if !hasIndex(t, st, "audit_at") {
 		t.Fatal("audit_at index missing on a fresh database")
-	}
-}
-
-// A users.db written by a v2 binary gains the audit_at index and keeps its rows.
-func TestMigrateV2DatabaseToV3(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "users.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := []string{
-		`CREATE TABLE schema_version (version INTEGER NOT NULL)`,
-		`INSERT INTO schema_version (version) VALUES (2)`,
-	}
-	stmts = append(stmts, migrations[0]...)
-	stmts = append(stmts, migrations[1]...)
-	stmts = append(stmts, `INSERT INTO audit_log (at, action, detail) VALUES (1, 'user.register', '{}')`)
-	for _, s := range stmts {
-		if _, err := db.Exec(s); err != nil {
-			t.Fatalf("build v2 db: %v", err)
-		}
-	}
-	db.Close()
-
-	st, err := Open(path)
-	if err != nil {
-		t.Fatalf("Open v2 db: %v", err)
-	}
-	defer st.Close()
-	if v, err := st.SchemaVersion(); err != nil || v != len(migrations) {
-		t.Fatalf("SchemaVersion = %d, %v; want %d", v, err, len(migrations))
-	}
-	if !hasIndex(t, st, "audit_at") {
-		t.Fatal("audit_at index missing after migration")
-	}
-	if got := actionsOf(mustList(t, st, AuditFilter{})); got != "user.register" {
-		t.Fatalf("v2 audit rows after migration = %q", got)
 	}
 }

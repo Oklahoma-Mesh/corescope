@@ -1,7 +1,6 @@
 package main
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,12 +18,9 @@ func validUM() *UserManagementConfig {
 func noEnv(string) string { return "" }
 
 func TestResolveUserManagementDefaults(t *testing.T) {
-	set, err := resolveUserManagement(validUM(), filepath.Join("data", "meshcore.db"), noEnv)
+	set, err := resolveUserManagement(validUM(), noEnv)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if set.dbPath != filepath.Join("data", "users.db") {
-		t.Errorf("dbPath = %q", set.dbPath)
 	}
 	if !set.adminEmails["boss@example.org"] {
 		t.Errorf("adminEmails not normalized: %v", set.adminEmails)
@@ -39,7 +35,7 @@ func TestResolveUserManagementDefaults(t *testing.T) {
 
 func TestResolveUserManagementEnvWins(t *testing.T) {
 	env := map[string]string{"CORESCOPE_BREVO_API_KEY": "from-env", "CORESCOPE_BREVO_WEBHOOK_SECRET": "env-secret-0123456789"}
-	set, err := resolveUserManagement(validUM(), "meshcore.db", func(k string) string { return env[k] })
+	set, err := resolveUserManagement(validUM(), func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +60,7 @@ func TestResolveUserManagementErrors(t *testing.T) {
 		}
 		u := validUM()
 		mutate(u)
-		_, err := resolveUserManagement(u, "meshcore.db", noEnv)
+		_, err := resolveUserManagement(u, noEnv)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v", want, err)
 		}
@@ -79,7 +75,7 @@ func validPostalUM() *UserManagementConfig {
 }
 
 func TestResolveUserManagementPostal(t *testing.T) {
-	set, err := resolveUserManagement(validPostalUM(), "meshcore.db", noEnv)
+	set, err := resolveUserManagement(validPostalUM(), noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +88,7 @@ func TestResolveUserManagementPostal(t *testing.T) {
 		"CORESCOPE_POSTAL_API_KEY": "env-key", "CORESCOPE_POSTAL_WEBHOOK_SECRET": "env-secret-0123456789",
 		"CORESCOPE_BREVO_API_KEY": "brevo-env", "CORESCOPE_BREVO_WEBHOOK_SECRET": "brevo-secret-0123456789",
 	}
-	set, err = resolveUserManagement(validPostalUM(), "meshcore.db", func(k string) string { return env[k] })
+	set, err = resolveUserManagement(validPostalUM(), func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +98,7 @@ func TestResolveUserManagementPostal(t *testing.T) {
 
 	u := validPostalUM()
 	u.Mail.PostalBaseURL = "http://127.0.0.1:5000"
-	if set, err := resolveUserManagement(u, "meshcore.db", noEnv); err != nil || set.postalBaseURL != "http://127.0.0.1:5000" {
+	if set, err := resolveUserManagement(u, noEnv); err != nil || set.postalBaseURL != "http://127.0.0.1:5000" {
 		t.Fatalf("loopback http: %v", err)
 	}
 }
@@ -120,7 +116,7 @@ func TestResolveUserManagementPostalErrors(t *testing.T) {
 	for want, mutate := range cases {
 		u := validPostalUM()
 		mutate(u)
-		_, err := resolveUserManagement(u, "meshcore.db", noEnv)
+		_, err := resolveUserManagement(u, noEnv)
 		if err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
 			t.Errorf("%s: err = %v", want, err)
 		}
@@ -140,7 +136,7 @@ func TestUserManagementEnabled(t *testing.T) {
 
 func TestResolveChannelProposals(t *testing.T) {
 	u := validUM()
-	set, err := resolveUserManagement(u, "meshcore.db", noEnv)
+	set, err := resolveUserManagement(u, noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,22 +144,22 @@ func TestResolveChannelProposals(t *testing.T) {
 		t.Fatalf("absent block = %+v; want off", set.proposals)
 	}
 	u.ChannelProposals = &ChannelProposalsConfig{Enabled: true}
-	set, _ = resolveUserManagement(u, "meshcore.db", noEnv)
+	set, _ = resolveUserManagement(u, noEnv)
 	if set.proposals != (proposalSettings{enabled: true, maxPending: 100, maxApproved: 128, perUserPerDay: 5}) {
 		t.Fatalf("defaults = %+v", set.proposals)
 	}
 	u.ChannelProposals = &ChannelProposalsConfig{Enabled: true, MaxPending: 3, MaxApproved: 7, PerUserPerDay: 1}
-	set, _ = resolveUserManagement(u, "meshcore.db", noEnv)
+	set, _ = resolveUserManagement(u, noEnv)
 	if set.proposals != (proposalSettings{enabled: true, maxPending: 3, maxApproved: 7, perUserPerDay: 1}) {
 		t.Fatalf("explicit = %+v", set.proposals)
 	}
 	u.ChannelProposals = &ChannelProposalsConfig{Enabled: true, MaxPending: -1, MaxApproved: -1, PerUserPerDay: -1}
-	set, _ = resolveUserManagement(u, "meshcore.db", noEnv)
+	set, _ = resolveUserManagement(u, noEnv)
 	if set.proposals != (proposalSettings{enabled: true, maxPending: 100, maxApproved: 128, perUserPerDay: 5}) {
 		t.Fatalf("negative values = %+v; want defaults", set.proposals)
 	}
 	u.ChannelProposals = &ChannelProposalsConfig{Enabled: false, MaxApproved: 7}
-	set, _ = resolveUserManagement(u, "meshcore.db", noEnv)
+	set, _ = resolveUserManagement(u, noEnv)
 	if set.proposals.enabled {
 		t.Fatal("enabled false resolved as on")
 	}
@@ -171,7 +167,7 @@ func TestResolveChannelProposals(t *testing.T) {
 
 func TestResolveNotifications(t *testing.T) {
 	u := validUM()
-	set, err := resolveUserManagement(u, "meshcore.db", noEnv)
+	set, err := resolveUserManagement(u, noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,19 +176,19 @@ func TestResolveNotifications(t *testing.T) {
 	}
 	defaults := notifySettings{enabled: true, interval: 5 * time.Minute, perUserPerDay: 20, maxMailsPerDay: 100, maxWatchesPerUser: 50}
 	u.Notifications = &NotificationsConfig{Enabled: true}
-	if set, _ = resolveUserManagement(u, "meshcore.db", noEnv); set.notify != defaults {
+	if set, _ = resolveUserManagement(u, noEnv); set.notify != defaults {
 		t.Fatalf("defaults = %+v", set.notify)
 	}
 	u.Notifications = &NotificationsConfig{Enabled: true, IntervalMinutes: 1, PerUserPerDay: 3, MaxMailsPerDay: 9, MaxWatchesPerUser: 2}
-	if set, _ = resolveUserManagement(u, "meshcore.db", noEnv); set.notify != (notifySettings{enabled: true, interval: time.Minute, perUserPerDay: 3, maxMailsPerDay: 9, maxWatchesPerUser: 2}) {
+	if set, _ = resolveUserManagement(u, noEnv); set.notify != (notifySettings{enabled: true, interval: time.Minute, perUserPerDay: 3, maxMailsPerDay: 9, maxWatchesPerUser: 2}) {
 		t.Fatalf("explicit = %+v", set.notify)
 	}
 	u.Notifications = &NotificationsConfig{Enabled: true, IntervalMinutes: -5, PerUserPerDay: -1, MaxWatchesPerUser: -2}
-	if set, _ = resolveUserManagement(u, "meshcore.db", noEnv); set.notify != defaults {
+	if set, _ = resolveUserManagement(u, noEnv); set.notify != defaults {
 		t.Fatalf("zero and negative values = %+v; want defaults", set.notify)
 	}
 	u.Notifications = &NotificationsConfig{Enabled: false, PerUserPerDay: 3}
-	if set, _ = resolveUserManagement(u, "meshcore.db", noEnv); set.notify.enabled {
+	if set, _ = resolveUserManagement(u, noEnv); set.notify.enabled {
 		t.Fatal("enabled false resolved as on")
 	}
 }

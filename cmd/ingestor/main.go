@@ -26,7 +26,6 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/meshcore-analyzer/dbconfig"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func main() {
@@ -77,41 +76,29 @@ func main() {
 
 	sources := cfg.ResolvedSources()
 
-	var store *Store
-	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
-		store, err = OpenPostgresStore(dsn, cfg.DBPath, cfg.MetricsSampleInterval())
-		if err != nil {
-			log.Fatalf("db: %v", err)
-		}
-		log.Printf("Postgres opened")
-		if *initDB {
-			store.Close()
-			log.Printf("-init-db: tables created")
-			return
-		}
-	} else {
-		store, err = OpenStoreWithInterval(cfg.DBPath, cfg.MetricsSampleInterval())
-		if err != nil {
-			log.Fatalf("db: %v", err)
-		}
-		log.Printf("SQLite opened: %s", cfg.DBPath)
+	dsn := dbconfig.PostgresDSN(cfg.DB)
+	if dsn == "" {
+		log.Fatalf("db: no database configured: set db.postgres in config.json or CORESCOPE_POSTGRES_DSN")
+	}
+	if cfg.DBPath != "" {
+		log.Printf("db: dbPath is ignored (Postgres only)")
+	}
+	store, err := OpenStore(dsn, cfg.MetricsSampleInterval())
+	if err != nil {
+		log.Fatalf("db: %v", err)
+	}
+	log.Printf("Postgres opened")
+	if *initDB {
+		store.Close()
+		log.Printf("-init-db: tables created")
+		return
 	}
 	defer store.Close()
-
-	// Async backfill: path_json from raw_hex (#888) — must not block MQTT startup
-	store.BackfillPathJSONAsync()
 
 	// Soft-delete blacklisted observers (#1287 — moved from cmd/server).
 	if len(cfg.ObserverBlacklist) > 0 {
 		store.SoftDeleteBlacklistedObservers(cfg.ObserverBlacklist)
 	}
-
-	// Async backfill: from_pubkey for legacy ADVERT rows (#1143).
-	// Moved from cmd/server in #1287. Best-effort; must not block MQTT.
-	go store.BackfillFromPubkey(5000, 100*time.Millisecond, nil)
-
-	// Check auto_vacuum mode and optionally migrate (#919)
-	store.CheckAutoVacuum(cfg)
 
 	channelKeys := loadChannelKeys(cfg, *configPath)
 	if len(channelKeys) > 0 {
@@ -120,14 +107,9 @@ func main() {
 		log.Printf("No channel keys loaded — GRP_TXT packets will not be decrypted")
 	}
 
-	keySet := newChannelKeySet(channelKeys, cfg.UsersDBPath(), cfg.ApprovedChannelsMax())
-	keySet.pgDSN = dbconfig.PostgresDSN(cfg.DB) // accounts live beside the analyzer tables on Postgres
+	keySet := newChannelKeySet(channelKeys, dbconfig.PostgresDSN(cfg.DB), cfg.ApprovedChannelsMax())
 	if cfg.ApprovedChannelsEnabled() {
-		if keySet.pgDSN != "" {
-			log.Printf("[channels] approved hashtag channels from the Postgres users schema")
-		} else {
-			logApprovedChannelsSource(cfg.UsersDBPath())
-		}
+		log.Printf("[channels] approved hashtag channels from the Postgres users schema")
 		keySet.refresh()
 	}
 
@@ -138,15 +120,13 @@ func main() {
 		go lc.refreshLoop()
 	}
 
-	// A geo_filter an admin saved replaces config.json's (Postgres, M3).
+	// A geo_filter an admin saved replaces config.json's (M3).
 	if changed, err := store.RefreshGeoFilter(); err != nil {
 		log.Printf("[geofilter] reading the saved filter: %v", err)
 	} else if changed {
 		log.Printf("[geofilter] using the filter saved in the database over config.json")
 	}
-	if store.dialect == dialect.Postgres {
-		go store.refreshGeoFilterLoop()
-	}
+	go store.refreshGeoFilterLoop()
 
 	regionSet := newRegionKeySet(cfg)
 	if cfg.AutoRegionKeysEnabled() {
@@ -176,7 +156,7 @@ func main() {
 
 	// Subscribe-early + buffer (#1608): the MQTT subscription is brought up
 	// before startup maintenance so no packets are missed while the single
-	// SQLite writer is blocked (e.g. a large CREATE INDEX migration). Received
+	// writer is busy (e.g. a long startup prune). Received
 	// messages are buffered here and drained once Ready() is called below.
 	ingestBuffer := NewIngestBuffer(cfg.IngestBufferSizeOrDefault())
 	ingestBuffer.Start()
@@ -344,8 +324,7 @@ func main() {
 	store.PruneDroppedPackets(metricsDays)
 
 	// Packet (transmissions) retention: previously lived in cmd/server,
-	// moved to ingestor in #1283 to eliminate cross-process write
-	// contention (SQLITE_BUSY). 0 = disabled.
+	// moved to ingestor in #1283 so only one process writes. 0 = disabled.
 	packetDays := cfg.PacketDaysOrZero()
 	if packetDays > 0 {
 		if n, err := store.PruneOldPackets(packetDays); err != nil {
@@ -420,25 +399,13 @@ func main() {
 		}
 	}
 
-	vacuumPages := cfg.IncrementalVacuumPages()
-	store.RunIncrementalVacuum(vacuumPages)
-
-	// Gate open: the synchronous startup writes above cannot return until the
-	// single SQLite writer is free, which means any blocking async migration
-	// (e.g. the CREATE INDEX) has finished. WaitForAsyncMigrations() makes that
-	// explicit. Now drain everything the subscription buffered during startup.
-	store.WaitForAsyncMigrations()
+	// Gate open: the startup backfills above have finished. Now drain
+	// everything the subscription buffered during startup.
+	store.WaitForBackfills()
 	ingestBuffer.Ready()
-	// History recovery must not join the startup readiness wait above.
-	// Its known evidence is a lower bound: old UPSERTs erased some frames.
-	evidenceCtx, stopEvidenceBackfill := context.WithCancel(context.Background())
-	defer stopEvidenceBackfill()
-	if err := store.RunAsyncMigration(evidenceCtx, "advert_route_evidence_v1", store.backfillAdvertEvidence); err != nil {
-		log.Printf("[migration] scheduling advert evidence backfill: %v", err)
-	}
 	// #2107: re-decide unresolved GRP_TXT and scope rows whenever the key set
-	// grows. Starts after the write path is ready, like the evidence backfill
-	// above; it yields the writer between bounded batches.
+	// grows. Starts after the write path is ready; it yields the writer
+	// between bounded batches.
 	keyBackfillCtx, stopKeyBackfill := context.WithCancel(context.Background())
 	defer stopKeyBackfill()
 	keyBackfillDone := keyBackfill.Start(keyBackfillCtx)
@@ -456,7 +423,6 @@ func main() {
 	go func() {
 		for range retentionTicker.C {
 			store.MoveStaleNodes(nodeDays)
-			store.RunIncrementalVacuum(vacuumPages)
 		}
 	}()
 
@@ -466,11 +432,9 @@ func main() {
 		time.Sleep(90 * time.Second) // stagger after metrics prune
 		store.RemoveStaleObservers(observerDays)
 		store.PurgeStaleObservers(observerPurgeDays)
-		store.RunIncrementalVacuum(vacuumPages)
 		for range observerRetentionTicker.C {
 			store.RemoveStaleObservers(observerDays)
 			store.PurgeStaleObservers(observerPurgeDays)
-			store.RunIncrementalVacuum(vacuumPages)
 		}
 	}()
 
@@ -480,7 +444,6 @@ func main() {
 		for range metricsRetentionTicker.C {
 			store.PruneOldMetrics(metricsDays)
 			store.PruneDroppedPackets(metricsDays)
-			store.RunIncrementalVacuum(vacuumPages)
 		}
 	}()
 
@@ -503,10 +466,8 @@ func main() {
 		packetRetentionTicker = time.NewTicker(24 * time.Hour)
 		go func() {
 			for range packetRetentionTicker.C {
-				if n, err := store.PruneOldPackets(packetDays); err != nil {
+				if _, err := store.PruneOldPackets(packetDays); err != nil {
 					log.Printf("[prune] error: %v", err)
-				} else if n > 0 {
-					store.RunIncrementalVacuum(vacuumPages)
 				}
 			}
 		}()
@@ -523,38 +484,28 @@ func main() {
 		go func() {
 			for range clientRxRetentionTicker.C {
 				if clientRxDays > 0 {
-					if n, err := store.PruneOldClientReceptions(clientRxDays); err != nil {
+					if _, err := store.PruneOldClientReceptions(clientRxDays); err != nil {
 						log.Printf("[prune] error: %v", err)
-					} else if n > 0 {
-						store.RunIncrementalVacuum(vacuumPages)
 					}
 				}
 				if clientRxObsDays > 0 {
-					if n, err := store.PruneOldClientRxObservations(clientRxObsDays); err != nil {
+					if _, err := store.PruneOldClientRxObservations(clientRxObsDays); err != nil {
 						log.Printf("[prune] client_rx_observations: %v", err)
-					} else if n > 0 {
-						store.RunIncrementalVacuum(vacuumPages)
 					}
 				}
 				if clientRfDays > 0 {
-					if n, err := store.PruneOldClientRfSamples(clientRfDays); err != nil {
+					if _, err := store.PruneOldClientRfSamples(clientRfDays); err != nil {
 						log.Printf("[prune] client_rf_samples: %v", err)
-					} else if n > 0 {
-						store.RunIncrementalVacuum(vacuumPages)
 					}
 				}
 				if clientRegionsDays > 0 {
-					if n, err := store.PruneOldClientDeclaredRegions(clientRegionsDays); err != nil {
+					if _, err := store.PruneOldClientDeclaredRegions(clientRegionsDays); err != nil {
 						log.Printf("[prune] node_declared_regions: %v", err)
-					} else if n > 0 {
-						store.RunIncrementalVacuum(vacuumPages)
 					}
 				}
 				if clientNodeNamesDays > 0 {
-					if n, err := store.PruneOldClientNodeNames(clientNodeNamesDays); err != nil {
+					if _, err := store.PruneOldClientNodeNames(clientNodeNamesDays); err != nil {
 						log.Printf("[prune] client_node_names: %v", err)
-					} else if n > 0 {
-						store.RunIncrementalVacuum(vacuumPages)
 					}
 				}
 			}
@@ -591,65 +542,6 @@ func main() {
 			}
 		}()
 		log.Printf("[regions] auto-derived region keys enabled: refreshing every %v, cap %d", interval, cfg.AutoRegionKeysMaxDerived())
-	}
-
-	// Hourly WAL checkpoint to prevent unbounded WAL growth.
-	// TRUNCATE resets the WAL file to zero bytes when all frames are flushed;
-	// if the server's read connection holds frames, remaining pages stay in the
-	// WAL until the next tick. Staggered 30s after startup to avoid competing
-	// with the initial burst of ingest writes.
-	walCheckpointTicker := time.NewTicker(1 * time.Hour)
-	go func() {
-		time.Sleep(30 * time.Second)
-		store.Checkpoint()
-		for range walCheckpointTicker.C {
-			store.Checkpoint()
-		}
-	}()
-	log.Printf("[db] WAL checkpoint scheduled every 1h")
-
-	// Daily planner statistics refresh (#2058), in two parts.
-	//
-	// The routine refresh runs 24 hours after the previous one, recorded next to
-	// the database (#2146), and is staggered at least 2 minutes past startup for the same reason
-	// as the checkpoint above: it takes the write lock, and by then the initial
-	// ingest burst has passed, so it also sees the rows that burst added.
-	//
-	// The build in front of it deliberately does compete with that burst, because
-	// a database with no statistics at all has nothing better to offer the queries
-	// arriving in those 2 minutes. It only runs once per database; see
-	// Store.EnsurePlannerStats, which also carries what that costs.
-	//
-	// Bounded by analysis_limit either way, so neither grows with the file the way
-	// an unbounded ANALYZE does: 2.0s against 242.9s on a 9.4 GB database, both
-	// timed warm. Cold, on a first start, it is 3m43.9s.
-	{
-		analysisLimit := cfg.AnalysisLimit()
-		if analysisLimit < 0 {
-			log.Printf("[analyze] planner statistics refresh disabled (db.analysisLimit=%d)", analysisLimit)
-		} else {
-			go func() {
-				// Before the stagger, and only on a database that has never been
-				// analyzed: the stagger is a 2 minute window in which the first
-				// query would otherwise run on no statistics at all. A restart
-				// finds sqlite_stat1 already in the file and skips this.
-				store.EnsurePlannerStats(analysisLimit)
-				// Each refresh waits until the previous one is 24h old, also
-				// across restarts (#2146): a restart no longer pays a cold
-				// ANALYZE for statistics that are hours old at most.
-				for {
-					wait := nextPlannerStatsRefresh(store.lastPlannerStatsRefresh(), time.Now())
-					log.Printf("[analyze] next planner statistics refresh in %v", wait.Round(time.Minute))
-					time.Sleep(wait)
-					if !store.RefreshPlannerStats(analysisLimit) {
-						// Not recorded, so the next wait would be the 2 minute
-						// stagger; keep the daily rhythm instead of retrying.
-						time.Sleep(plannerStatsInterval)
-					}
-				}
-			}()
-			log.Printf("[analyze] planner statistics refresh scheduled every 24h (analysis_limit=%d)", analysisLimit)
-		}
 	}
 
 	// Daily neighbor_edges retention (#1287 — moved from cmd/server).
@@ -693,8 +585,8 @@ func main() {
 	}()
 
 	// Prune-request queue (#669 M4 / #738): the read-only server enqueues
-	// geo-prune requests as marker files; the ingestor (which holds the
-	// write handle) executes the DELETEs. Process on startup, then every
+	// geo-prune requests in prune_requests; the ingestor (the only writer)
+	// executes the DELETEs. Process on startup, then every
 	// 15 seconds — short enough for a one-click UX, long enough to avoid
 	// useless wake-ups.
 	store.RunPendingPruneRequests()
@@ -705,13 +597,13 @@ func main() {
 		}
 	}()
 
-	// Per-second stats file writer for the server's /api/perf/write-sources
+	// Per-second stats writer for the server's /api/perf/write-sources
 	// endpoint (#1120). Best-effort; never fatal.
 	StartStatsFileWriter(store, time.Second)
 
 	// Multi-byte capability persister (#1324 follow-up): the server's
-	// analytics cycle publishes a snapshot file via internal/mbcapqueue
-	// (it cannot UPDATE itself, mode=ro since #1289). The ingestor
+	// analytics cycle publishes a snapshot in mbcap_snapshot (it never
+	// writes measurement data itself, #1289). The ingestor
 	// applies the snapshot here every 5 minutes — derived/cached
 	// columns, ingestor owns the write.
 	multibytePersistTicker := time.NewTicker(5 * time.Minute)
@@ -751,7 +643,6 @@ func main() {
 	<-sig
 
 	log.Println("Shutting down...")
-	stopEvidenceBackfill()
 	stopKeyBackfill()
 	select { // let an in-flight batch commit or roll back cleanly
 	case <-keyBackfillDone:
@@ -765,7 +656,6 @@ func main() {
 	}
 	statsTicker.Stop()
 	pruneQueueTicker.Stop()
-	walCheckpointTicker.Stop()
 	stopWatchdog()
 	// A deploy is a SIGTERM, which is exactly the case that used to lose
 	// the tally: save before the process goes away rather than leaving up

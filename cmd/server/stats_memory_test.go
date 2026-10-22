@@ -53,8 +53,9 @@ func TestStatsMemoryFields(t *testing.T) {
 
 	// Ordering invariants. goSys is the runtime's view of total OS memory;
 	// HeapInuse is a subset of it. storeData is a subset of HeapInuse.
-	// processRSS may be 0 in environments without /proc — treat 0 as
-	// "unknown" rather than a failure.
+	// goSys is address space, not residency: once the scavenger returns
+	// freed pages, RSS can sit far below it (memory.go), so the two are not
+	// compared.
 	if values["goHeapInuseMB"] > values["goSysMB"]+0.5 {
 		t.Errorf("invariant violated: goHeapInuseMB (%v) > goSysMB (%v)",
 			values["goHeapInuseMB"], values["goSysMB"])
@@ -64,14 +65,6 @@ func TestStatsMemoryFields(t *testing.T) {
 		// store); only enforce the bound when both are nonzero.
 		t.Errorf("invariant violated: storeDataMB (%v) > goHeapInuseMB (%v)",
 			values["storeDataMB"], values["goHeapInuseMB"])
-	}
-	if values["processRSSMB"] > 0 && values["goSysMB"] > 0 {
-		// goSys can briefly exceed RSS if pages are reserved-but-not-touched,
-		// so allow some slack.
-		if values["goSysMB"] > values["processRSSMB"]*4 {
-			t.Errorf("suspicious: goSysMB (%v) >> processRSSMB (%v)",
-				values["goSysMB"], values["processRSSMB"])
-		}
 	}
 }
 

@@ -6,11 +6,11 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
-	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/meshcore-analyzer/pgconn"
-	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/handoff"
 	"github.com/meshcore-analyzer/store/migrate"
 )
 
@@ -80,7 +80,7 @@ CREATE TRIGGER test_from_pubkey_advert BEFORE INSERT ON transmissions
 `
 
 // setupTestDB is the server's database for a test, opened like
-// OpenPostgres (schema detection, prepared statements, the handoff writer)
+// OpenPostgres (prepared statements, the handoff writer)
 // but with writable sessions, so the test seeds rows through db.conn.
 func setupTestDB(t testing.TB) *DB {
 	t.Helper()
@@ -96,7 +96,7 @@ func openTestDBAt(t testing.TB, dsn string) *DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openWith(conn, dialect.Postgres, filepath.Join(t.TempDir(), "meshcore.db"))
+	db, err := openWith(conn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,10 +118,34 @@ func openPostgresTestDB(t *testing.T) (*DB, *sql.DB) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { w.Close() })
-	db, err := OpenPostgres(dsn, filepath.Join(t.TempDir(), "meshcore.db"))
+	db, err := OpenPostgres(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
 	return db, w
+}
+
+// useTestIngestorStats points the ingestor-stats readers at a fresh schema's
+// ingestor_stats table for the test and returns a function that publishes a
+// document there, as the ingestor does. A published document is what the
+// next read sees: publishing skips the readers' fetch TTL.
+func useTestIngestorStats(t testing.TB) func(doc string) {
+	t.Helper()
+	w, err := pgconn.Open(testSchemaDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	useIngestorStatsDB(w)
+	t.Cleanup(func() { useIngestorStatsDB(nil) })
+	return func(doc string) {
+		t.Helper()
+		if err := handoff.WriteIngestorStats(w, time.Now(), []byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+		ingestorStatsDB.mu.Lock()
+		ingestorStatsDB.fetched = time.Time{}
+		ingestorStatsDB.mu.Unlock()
+	}
 }

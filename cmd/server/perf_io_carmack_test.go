@@ -2,8 +2,7 @@ package main
 
 import (
 	"bufio"
-	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,28 +55,26 @@ cancelled_write_bytes: 1234
 	}
 }
 
-// readIngestorStatsParseCalls is incremented every time
-// readIngestorIOSample performs a full json.Unmarshal of the stats file
-// (i.e. cache miss). Used by the cache test below to assert that
-// repeated calls within the same mtime+size window do NOT re-decode.
-//
-// The hook must be wired up in perf_io.go (Carmack must-fix #2).
-//var readIngestorStatsParseCalls atomic.Int64 — defined in perf_io.go
+// readIngestorStatsParseCalls (perf_io.go) is incremented every time
+// readIngestorIOSample performs a full json.Unmarshal of the stats document
+// (i.e. cache miss). Used by the cache tests below to assert that
+// repeated calls on an unchanged document do NOT re-decode.
 
-// TestReadIngestorIOSample_CachesByMtimeSize — Carmack must-fix #2: the
-// underlying file is byte-stable between 1Hz writes; multiple readers
-// (every browser tab on the Perf page) re-decode for nothing. Cache the
-// last decoded sample keyed by (mtime, size); only re-parse when either
-// changes.
-func TestReadIngestorIOSample_CachesByMtimeSize(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
+// ioStub is a fresh ingestor stats document with a procIO block; n makes
+// documents differ.
+func ioStub(n int) string {
 	freshAt := time.Now().UTC().Format(time.RFC3339)
-	stub := `{"sampledAt":"` + freshAt + `","tx_inserted":0,"backfillUpdates":{},"procIO":{"readBytesPerSec":1,"writeBytesPerSec":2,"cancelledWriteBytesPerSec":0,"syscallsRead":3,"syscallsWrite":4,"sampledAt":"` + freshAt + `"}}`
-	if err := os.WriteFile(statsPath, []byte(stub), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	return `{"sampledAt":"` + freshAt + `","tx_inserted":` + strconv.Itoa(n) + `,"backfillUpdates":{},"procIO":{"readBytesPerSec":1,"writeBytesPerSec":2,"cancelledWriteBytesPerSec":0,"syscallsRead":3,"syscallsWrite":4,"sampledAt":"` + freshAt + `"}}`
+}
+
+// TestReadIngestorIOSample_CachesByVersion — Carmack must-fix #2: the
+// document is byte-stable between 1Hz writes; multiple readers (every
+// browser tab on the Perf page) re-decode for nothing. Cache the last
+// decoded sample keyed by (version, size); only re-parse when either
+// changes.
+func TestReadIngestorIOSample_CachesByVersion(t *testing.T) {
+	publish := useTestIngestorStats(t)
+	publish(ioStub(0))
 
 	// Reset counter + cache.
 	readIngestorStatsParseCalls.Store(0)
@@ -91,42 +88,24 @@ func TestReadIngestorIOSample_CachesByMtimeSize(t *testing.T) {
 	}
 	got := readIngestorStatsParseCalls.Load()
 	if got != 1 {
-		t.Errorf("expected 1 parse for 5 reads of byte-stable file, got %d", got)
+		t.Errorf("expected 1 parse for 5 reads of a byte-stable document, got %d", got)
 	}
 }
 
-// TestReadIngestorIOSample_CacheInvalidatesOnMtimeChange — companion: as
-// soon as the file changes (writer tick) the cache MUST invalidate.
-func TestReadIngestorIOSample_CacheInvalidatesOnMtimeChange(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
-	write := func() {
-		freshAt := time.Now().UTC().Format(time.RFC3339)
-		stub := `{"sampledAt":"` + freshAt + `","tx_inserted":0,"backfillUpdates":{},"procIO":{"readBytesPerSec":1,"writeBytesPerSec":2,"cancelledWriteBytesPerSec":0,"syscallsRead":3,"syscallsWrite":4,"sampledAt":"` + freshAt + `"}}`
-		if err := os.WriteFile(statsPath, []byte(stub), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write()
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+// TestReadIngestorIOSample_CacheInvalidatesOnNewDocument — companion: as
+// soon as the document changes (writer tick) the cache MUST invalidate.
+func TestReadIngestorIOSample_CacheInvalidatesOnNewDocument(t *testing.T) {
+	publish := useTestIngestorStats(t)
+	publish(ioStub(0))
 	readIngestorStatsParseCalls.Store(0)
 	resetIngestorIOCache()
 
 	_ = readIngestorIOSample()
-	// Bump mtime by writing again with a new timestamp; sleep ensures
-	// the FS mtime advances (typical 1ns res on Linux but be safe).
-	time.Sleep(10 * time.Millisecond)
-	// Touch with a different size by rewriting fresh content.
-	write()
-	// Force a clearly different mtime by setting it explicitly.
-	future := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(statsPath, future, future); err != nil {
-		t.Fatal(err)
-	}
+	publish(ioStub(1))
 	_ = readIngestorIOSample()
 	got := readIngestorStatsParseCalls.Load()
 	if got != 2 {
-		t.Errorf("expected 2 parses across an mtime-change, got %d", got)
+		t.Errorf("expected 2 parses across a document change, got %d", got)
 	}
 }
 

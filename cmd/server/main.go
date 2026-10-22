@@ -96,9 +96,9 @@ func main() {
 
 	flag.StringVar(&configDir, "config-dir", ".", "Directory containing config.json")
 	flag.IntVar(&port, "port", 0, "HTTP port (overrides config)")
-	flag.StringVar(&dbPath, "db", "", "SQLite database path (overrides config/env)")
+	flag.StringVar(&dbPath, "db", "", "Ignored: the database is Postgres only (db.postgres or CORESCOPE_POSTGRES_DSN)")
 	flag.StringVar(&publicDir, "public", "public", "Directory to serve static files from")
-	flag.IntVar(&pollMs, "poll-ms", 1000, "SQLite poll interval for WebSocket broadcast (ms)")
+	flag.IntVar(&pollMs, "poll-ms", 1000, "Database poll interval for WebSocket broadcast (ms)")
 	flag.Parse()
 
 	// Load config
@@ -115,7 +115,7 @@ func main() {
 		cfg.Port = 3000
 	}
 	if dbPath != "" {
-		cfg.DBPath = dbPath
+		cfg.DBPath = dbPath // only to log that it is ignored
 	}
 	if cfg.APIKey == "" {
 		log.Printf("[security] WARNING: no apiKey configured — write endpoints are BLOCKED (set apiKey in config.json to enable them)")
@@ -158,9 +158,8 @@ func main() {
 		warnIfMemlimitUnderprovisioned(limit)
 	}
 
-	// Resolve DB path
-	resolvedDB := cfg.ResolveDBPath(configDir)
-	log.Printf("[config] port=%d db=%s public=%s", cfg.Port, resolvedDB, publicDir)
+	log.Printf("[config] port=%d public=%s", cfg.Port, publicDir)
+	cfg.warnRetiredDBPath()
 	if len(cfg.NodeBlacklist) > 0 {
 		log.Printf("[config] nodeBlacklist: %d node(s) will be hidden from API", len(cfg.NodeBlacklist))
 		for _, pk := range cfg.NodeBlacklist {
@@ -170,17 +169,16 @@ func main() {
 		}
 	}
 
-	// Open database: Postgres when configured (db.postgres or
-	// CORESCOPE_POSTGRES_DSN), else the SQLite file.
-	var database *DB
-	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
-		if database, err = OpenPostgres(dsn, resolvedDB); err != nil {
-			log.Fatalf("[db] failed to open Postgres: %v", err)
-		}
-		log.Printf("[db] Postgres opened (read-only sessions)")
-	} else if database, err = OpenDB(resolvedDB); err != nil {
-		log.Fatalf("[db] failed to open %s: %v", resolvedDB, err)
+	// Open the Postgres database (db.postgres or CORESCOPE_POSTGRES_DSN).
+	dsn := dbconfig.PostgresDSN(cfg.DB)
+	if dsn == "" {
+		log.Fatalf("[db] no database configured: set db.postgres in config.json or %s", dbconfig.PostgresEnv)
 	}
+	database, err := OpenPostgres(dsn)
+	if err != nil {
+		log.Fatalf("[db] failed to open Postgres: %v", err)
+	}
+	log.Printf("[db] Postgres opened (read-only sessions)")
 	var dbCloseOnce sync.Once
 	dbClose := func() error {
 		var err error
@@ -204,13 +202,10 @@ func main() {
 			stats.TotalTransmissions, stats.TotalObservations, stats.TotalNodes, stats.TotalObservers)
 	}
 
-	// auto_vacuum is checked + migrated by the ingestor (#1283). The
-	// server is read-only and must not race the writer for the lock.
-
 	// Assert all schema migrations the ingestor owns have already run
 	// (#1287). The server NEVER migrates — it only reads. If a required
 	// column/index/table is missing, the operator must restart the
-	// ingestor (which owns dbschema.Apply) before this server can start.
+	// ingestor (which owns the schema) before this server can start.
 	if err := dbschema.AssertReadyDialect(database.conn, database.dialect); err != nil {
 		log.Fatalf("[db] schema not ready (ingestor must run migrations first): %v", err)
 	}
@@ -292,8 +287,6 @@ func main() {
 	// loaded above, before the packet load. Per #1287 schema migrations
 	// all live in the ingestor; the server only reads the snapshot and
 	// then refreshes it via the recompNeighborGraph slot every 60s.
-	dbPath = database.path
-	database.hasResolvedPath = true // dbschema.AssertReady above already verified observations.resolved_path exists
 
 	// WaitGroup for background init steps that gate /api/healthz readiness.
 	var initWg sync.WaitGroup
@@ -372,24 +365,21 @@ func main() {
 
 	// HTTP server
 	srv := NewServer(database, cfg, hub)
-	srv.configDir = configDir
 	srv.store = store
-	// Postgres: geo_filter edits and the ingestor's stats live in the
-	// database, shared by every server pod and the ingestor (M3).
-	if database.handoff != nil {
-		useIngestorStatsDB(database.conn)
-		if changed, err := srv.loadGeoFilterSetting(); err != nil {
-			log.Printf("[geofilter] reading the saved filter: %v", err)
-		} else if changed {
-			log.Printf("[geofilter] using the filter saved in the database over config.json")
-		}
-		stopGeoFilterWatch := make(chan struct{})
-		go srv.watchGeoFilterSetting(stopGeoFilterWatch)
-		defer close(stopGeoFilterWatch)
+	// geo_filter edits and the ingestor's stats live in the database,
+	// shared by every server pod and the ingestor (D27).
+	useIngestorStatsDB(database.conn)
+	if changed, err := srv.loadGeoFilterSetting(); err != nil {
+		log.Printf("[geofilter] reading the saved filter: %v", err)
+	} else if changed {
+		log.Printf("[geofilter] using the filter saved in the database over config.json")
 	}
+	stopGeoFilterWatch := make(chan struct{})
+	go srv.watchGeoFilterSetting(stopGeoFilterWatch)
+	defer close(stopGeoFilterWatch)
 	// Optional user management (off by default). Fails startup on a bad
 	// config rather than running with registration that cannot work.
-	if err := srv.initUserManagement(resolvedDB); err != nil {
+	if err := srv.initUserManagement(); err != nil {
 		log.Fatalf("[users] %v", err)
 	}
 	router := mux.NewRouter()
@@ -412,7 +402,7 @@ func main() {
 		})
 	}
 
-	// Start SQLite poller for WebSocket broadcast
+	// Start the database poller for WebSocket broadcast
 	poller := NewPoller(database, hub, time.Duration(pollMs)*time.Millisecond)
 	poller.store = store
 	go poller.Start()
@@ -537,8 +527,7 @@ func main() {
 	// pruning moved to the ingestor in #1287 for the same reason. The
 	// server no longer schedules any of these; the ingestor's tickers
 	// handle them.
-	_ = cfg.IncrementalVacuumPages() // kept reachable for config validation; not used here
-	_ = cfg.NeighborMaxAgeDays()     // ditto — owned by ingestor now
+	_ = cfg.NeighborMaxAgeDays() // kept reachable for config validation; owned by ingestor now
 
 	// Graceful shutdown
 	var handler http.Handler = router
@@ -575,7 +564,7 @@ func main() {
 
 		// 1c. Stop steady-state analytics recomputers (issue #1240).
 		// Must happen before dbClose so any in-flight compute that
-		// reaches into SQLite has finished.
+		// reaches into the database has finished.
 		if stopAnalyticsRecomp != nil {
 			stopAnalyticsRecomp()
 		}
@@ -590,10 +579,10 @@ func main() {
 		// 3. Close WebSocket hub
 		hub.Close()
 
-		// 3b. Close users.db (user management, opt-in; no-op when off).
+		// 3b. Close the account store (user management, opt-in; no-op when off).
 		srv.closeUserManagement()
 
-		// 4. Close database (release SQLite WAL lock)
+		// 4. Close database
 		if err := dbClose(); err != nil {
 			log.Printf("[server] DB close error: %v", err)
 		}

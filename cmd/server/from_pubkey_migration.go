@@ -2,10 +2,10 @@
 //
 // The actual backfill moved to cmd/ingestor (see
 // cmd/ingestor/maintenance.go: BackfillFromPubkey) because the server
-// is the read path and may not write to SQLite (#1283/#1287). This
+// is the read path and may not write to the database (#1283/#1287). This
 // file retains the snapshot getter so /api/healthz still compiles —
 // it always reports done=true with zero counters. Operators monitor
-// the ingestor's stats file for true progress.
+// the ingestor's stats for true progress.
 package main
 
 import "sync"
@@ -20,7 +20,7 @@ var (
 // fromPubkeyBackfillSnapshot returns the current backfill progress.
 // In the post-#1287 world the server does not run the backfill, so
 // the snapshot is always done=true with zeros. The real progress
-// lives in the ingestor stats file.
+// lives in the ingestor stats.
 func fromPubkeyBackfillSnapshot() (total, processed int64, done bool) {
 	fromPubkeyBackfillMu.RLock()
 	defer fromPubkeyBackfillMu.RUnlock()

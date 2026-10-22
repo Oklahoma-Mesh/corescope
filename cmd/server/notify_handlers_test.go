@@ -234,7 +234,7 @@ func TestAdminStatsNotifyBlock(t *testing.T) {
 	}
 }
 
-// users.db never holds case variants: every route lowercases the key first.
+// The store never holds case variants: every route lowercases the key first.
 func TestWatchRoutesStoreLowercaseKeys(t *testing.T) {
 	f := newNotifyFixture(t, defaultNotifySettings())
 	f.setNode(evPkA, "Alpha", "repeater", time.Hour, nil)

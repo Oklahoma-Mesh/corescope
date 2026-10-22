@@ -10,26 +10,8 @@ import (
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
-// nodesSQLiteDDL is nodes and inactive_nodes as the ingestor's migrations
-// leave them (read from a migrated production copy).
-const nodesSQLiteDDL = `
-CREATE TABLE nodes (
-	public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-	advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL, foreign_advert INTEGER DEFAULT 0,
-	default_scope TEXT DEFAULT NULL, multibyte_sup INTEGER NOT NULL DEFAULT 0, multibyte_evidence TEXT,
-	configured_scope TEXT DEFAULT NULL, configured_scope_at TEXT DEFAULT NULL);
-CREATE INDEX idx_nodes_last_seen ON nodes(last_seen);
-CREATE INDEX idx_nodes_foreign_advert ON nodes(foreign_advert) WHERE foreign_advert = 1;
-CREATE TABLE inactive_nodes (
-	public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-	advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL, foreign_advert INTEGER DEFAULT 0,
-	default_scope TEXT DEFAULT NULL, multibyte_sup INTEGER NOT NULL DEFAULT 0, multibyte_evidence TEXT,
-	configured_scope TEXT DEFAULT NULL, configured_scope_at TEXT DEFAULT NULL);
-CREATE INDEX idx_inactive_nodes_last_seen ON inactive_nodes(last_seen);
-`
-
 func eachNodesBackend(t *testing.T, fn func(t *testing.T, b backend, w *nodestore.Writer)) {
-	eachBackend(t, nodesSQLiteDDL, nodestore.PostgresDDL, func(t *testing.T, b backend) {
+	eachBackend(t, nodestore.PostgresDDL, func(t *testing.T, b backend) {
 		w, err := nodestore.NewWriter(b.db, b.d)
 		if err != nil {
 			t.Fatal(err)
@@ -263,35 +245,7 @@ func TestNodesDeleteMultibyteAndKeys(t *testing.T) {
 	})
 }
 
-func TestCopyNodes(t *testing.T) {
-	bothBackends(t, nodesSQLiteDDL, nodestore.PostgresDDL, func(t *testing.T, lite, pg backend) {
-		w, err := nodestore.NewWriter(lite.db, lite.d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		w.Upsert(nodestore.Upsert{PubKey: "aa", Name: "Alpha", Role: "repeater", Lat: fp(36.125), Lon: fp(-95.75), SeenAt: "2026-10-22T10:00:00Z", IngestNow: "2026-10-22T12:00:00Z"})
-		w.UpdateTelemetry("aa", ip(4100), fp(20.25))
-		w.SetDefaultScope("aa", "#tulsa")
-		w.SetConfiguredScope("aa", "#a", "2026-10-22T10:00:00Z")
-		w.Upsert(nodestore.Upsert{PubKey: "bb", Role: "companion", SeenAt: "2026-09-01T00:00:00Z", IngestNow: "2026-10-22T12:00:00Z"})
-		if _, err := w.MoveStale("2026-10-01T00:00:00Z"); err != nil {
-			t.Fatal(err)
-		}
-		n, err := nodestore.CopyToPostgres(lite.db, pg.db)
-		if err != nil || n != 2 {
-			t.Fatalf("copied %d, %v; want 2", n, err)
-		}
-		for _, table := range []string{"nodes", "inactive_nodes"} {
-			a, b := allRowsBy(t, lite, table, "public_key"), allRowsBy(t, pg, table, "public_key")
-			if !reflect.DeepEqual(a, b) {
-				t.Fatalf("%s differs:\nsqlite   %v\npostgres %v", table, a, b)
-			}
-		}
-	})
-}
-
-// fmtAny renders a scanned driver value the same way for both databases:
+// fmtAny renders a scanned driver value:
 // integers in decimal, floats in the shortest form that round-trips.
 func fmtAny(v interface{}) string {
 	switch x := v.(type) {

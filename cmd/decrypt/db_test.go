@@ -11,7 +11,6 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/meshcore-analyzer/channel"
@@ -44,14 +43,14 @@ func grpTxtHex(ch, sender, text string, ts uint32) string {
 }
 
 // seedDecrypt writes one #test message heard by two observers, one of them
-// unknown, and one packet of another channel. idxCol is the observers key.
-func seedDecrypt(t *testing.T, db *sql.DB, idxCol string) {
+// unknown, and one packet of another channel.
+func seedDecrypt(t *testing.T, db *sql.DB) {
 	t.Helper()
 	stmts := []string{
 		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT, raw_hex TEXT, first_seen TEXT, payload_type INTEGER, decoded_json TEXT)`,
 		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_idx INTEGER, snr REAL, rssi REAL, timestamp INTEGER)`,
-		`CREATE TABLE observers (` + idxCol + ` INTEGER PRIMARY KEY, id TEXT, name TEXT)`,
-		`INSERT INTO observers (` + idxCol + `, id, name) VALUES (7, 'abc', 'Hilltop')`,
+		`CREATE TABLE observers (idx INTEGER PRIMARY KEY, id TEXT, name TEXT)`,
+		`INSERT INTO observers (idx, id, name) VALUES (7, 'abc', 'Hilltop')`,
 		fmt.Sprintf(`INSERT INTO transmissions VALUES (1, 'h1', '%s', '2026-10-22T00:00:00Z', 5, '{"path":{"hops":["AA","BB"]}}')`, grpTxtHex("#test", "Alice", "hello", 1760000000)),
 		fmt.Sprintf(`INSERT INTO transmissions VALUES (2, 'h2', '%s', '2026-10-22T00:00:01Z', 5, NULL)`, grpTxtHex("#other", "Bob", "nope", 1760000001)),
 		`INSERT INTO observations VALUES (1, 1, 7, 9.5, -80, 1760000002), (2, 1, 99, 1, -100, 1760000003)`,
@@ -63,9 +62,9 @@ func seedDecrypt(t *testing.T, db *sql.DB, idxCol string) {
 	}
 }
 
-func checkDecrypted(t *testing.T, db *sql.DB, observerKey string) {
+func checkDecrypted(t *testing.T, db *sql.DB) {
 	t.Helper()
-	msgs, total, decrypted, err := decryptChannel(db, observerKey, "#test")
+	msgs, total, decrypted, err := decryptChannel(db, "#test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,27 +80,10 @@ func checkDecrypted(t *testing.T, db *sql.DB, observerKey string) {
 	}
 }
 
-func TestDecryptChannelSQLite(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "t.db")
-	w, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// SQLite's rowid is the observers key there: an INTEGER PRIMARY KEY aliases it.
-	seedDecrypt(t, w, "rowid_alias")
-	w.Close()
-	db, key, err := openDB(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	checkDecrypted(t, db, key)
-}
-
 func TestDecryptChannelPostgres(t *testing.T) {
 	dsn := os.Getenv("CORESCOPE_TEST_PG_DSN")
 	if dsn == "" {
-		t.Skip("CORESCOPE_TEST_PG_DSN not set")
+		t.Fatal("CORESCOPE_TEST_PG_DSN must name a Postgres database for tests")
 	}
 	admin, err := pgconn.Open(dsn)
 	if err != nil {
@@ -121,15 +103,15 @@ func TestDecryptChannelPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedDecrypt(t, w, "idx")
+	seedDecrypt(t, w)
 	w.Close()
 
-	db, key, err := openDB("", u.String())
+	db, err := openDB(u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	checkDecrypted(t, db, key)
+	checkDecrypted(t, db)
 	if _, err := db.Exec(`DELETE FROM transmissions`); err == nil {
 		t.Error("the Postgres session is writable")
 	}

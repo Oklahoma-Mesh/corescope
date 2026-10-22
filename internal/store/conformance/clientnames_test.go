@@ -8,17 +8,6 @@ import (
 	"github.com/meshcore-analyzer/store/clientnames"
 )
 
-// clientNamesSQLiteDDL is client_node_names as the ingestor creates it.
-const clientNamesSQLiteDDL = `
-CREATE TABLE client_node_names (
-	id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, rx_pubkey TEXT NOT NULL,
-	observed_at TEXT NOT NULL, ingested_at TEXT NOT NULL, name TEXT NOT NULL,
-	lat REAL, lon REAL, pos_acc_m REAL, repeater_clock INTEGER,
-	UNIQUE(target, rx_pubkey, observed_at));
-CREATE INDEX idx_cnn_target ON client_node_names(target, observed_at);
-CREATE INDEX idx_cnn_prune ON client_node_names(observed_at);
-`
-
 const clientNamesRows = `
 INSERT INTO client_node_names (target, rx_pubkey, observed_at, ingested_at, name, lat) VALUES
 	('aa01', 'r1', '2026-10-22T01:00:00Z', '2026-10-22T01:00:05Z', 'old', 36.1),
@@ -31,7 +20,7 @@ INSERT INTO client_node_names (target, rx_pubkey, observed_at, ingested_at, name
 `
 
 func TestClientNamesNewestAndTies(t *testing.T) {
-	eachBackend(t, clientNamesSQLiteDDL+clientNamesRows, clientnames.PostgresDDL+clientNamesRows, func(t *testing.T, b backend) {
+	eachBackend(t, clientnames.PostgresDDL+clientNamesRows, func(t *testing.T, b backend) {
 		// Grouped, as lookupPrefixes asks: two targets of the range, each
 		// with the name of its newest observation.
 		q := `SELECT c.target, ` + clientnames.NewestName(b.d) + `, MAX(c.observed_at) FROM client_node_names c
@@ -67,24 +56,6 @@ func TestClientNamesNewestAndTies(t *testing.T) {
 		}
 		if name != "second-at-max" || rx != "r2" {
 			t.Fatalf("current name %q from %q, want second-at-max from r2", name, rx)
-		}
-	})
-}
-
-func TestCopyClientNames(t *testing.T) {
-	bothBackends(t, clientNamesSQLiteDDL+clientNamesRows, clientnames.PostgresDDL, func(t *testing.T, lite, pg backend) {
-		n, err := clientnames.CopyToPostgres(lite.db, pg.db)
-		if err != nil || n != 7 {
-			t.Fatalf("copied %d (%v), want 7", n, err)
-		}
-		if a, b := allRows(t, lite.db, "client_node_names"), allRows(t, pg.db, "client_node_names"); !reflect.DeepEqual(a, b) {
-			t.Fatalf("rows differ:\nsqlite   %v\npostgres %v", a, b)
-		}
-	})
-	// An analyzer database older than the feature has no table to copy.
-	bothBackends(t, `CREATE TABLE other (id INTEGER)`, clientnames.PostgresDDL, func(t *testing.T, lite, pg backend) {
-		if n, err := clientnames.CopyToPostgres(lite.db, pg.db); err != nil || n != 0 {
-			t.Fatalf("copy without the table: %d, %v", n, err)
 		}
 	})
 }

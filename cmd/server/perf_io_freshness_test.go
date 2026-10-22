@@ -3,19 +3,17 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
-// TestReadIngestorIOSample_FileMissing — negative path: stats file absent
+// TestReadIngestorIOSample_FileMissing — negative path: stats document absent
 // must produce a nil sample (and the /api/perf/io endpoint must omit the
 // ingestor block). Issue #1167 must-fix #4.
 func TestReadIngestorIOSample_FileMissing(t *testing.T) {
-	t.Setenv("CORESCOPE_INGESTOR_STATS", "/nonexistent/path/corescope-ingestor-stats.json")
+	useTestIngestorStats(t)
 	if got := readIngestorIOSample(); got != nil {
-		t.Fatalf("expected nil for missing file, got %+v", got)
+		t.Fatalf("expected nil for missing document, got %+v", got)
 	}
 
 	_, router := setupTestServer(t)
@@ -27,19 +25,15 @@ func TestReadIngestorIOSample_FileMissing(t *testing.T) {
 		t.Fatalf("invalid JSON: %v", err)
 	}
 	if _, ok := body["ingestor"]; ok {
-		t.Errorf("expected NO ingestor block when stats file missing, got: %v", body["ingestor"])
+		t.Errorf("expected NO ingestor block when stats document missing, got: %v", body["ingestor"])
 	}
 }
 
 // TestReadIngestorIOSample_Unparseable — negative path: malformed JSON must
 // produce nil. Issue #1167 must-fix #4.
 func TestReadIngestorIOSample_Unparseable(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
-	if err := os.WriteFile(statsPath, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish := useTestIngestorStats(t)
+	publish("{not json")
 
 	if got := readIngestorIOSample(); got != nil {
 		t.Fatalf("expected nil for unparseable JSON, got %+v", got)
@@ -51,8 +45,7 @@ func TestReadIngestorIOSample_Unparseable(t *testing.T) {
 // interval = 5s; we use 5 minutes here for clear margin) MUST be dropped, not
 // served as live ingestor I/O. Issue #1167 must-fix #1.
 func TestReadIngestorIOSample_StaleBeyondThreshold(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
+	publish := useTestIngestorStats(t)
 	staleAt := time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339)
 	stub := `{
 		"sampledAt": "` + staleAt + `",
@@ -67,10 +60,7 @@ func TestReadIngestorIOSample_StaleBeyondThreshold(t *testing.T) {
 			"sampledAt": "` + staleAt + `"
 		}
 	}`
-	if err := os.WriteFile(statsPath, []byte(stub), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish(stub)
 
 	if got := readIngestorIOSample(); got != nil {
 		t.Fatalf("expected nil for stale snapshot (>threshold), got %+v", got)
@@ -94,8 +84,7 @@ func TestReadIngestorIOSample_StaleBeyondThreshold(t *testing.T) {
 // sampledAt <threshold old MUST still be served. Companion to the freshness
 // guard test above. Issue #1167 must-fix #1.
 func TestReadIngestorIOSample_FreshIsServed(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
+	publish := useTestIngestorStats(t)
 	freshAt := time.Now().UTC().Format(time.RFC3339)
 	stub := `{
 		"sampledAt": "` + freshAt + `",
@@ -110,10 +99,7 @@ func TestReadIngestorIOSample_FreshIsServed(t *testing.T) {
 			"sampledAt": "` + freshAt + `"
 		}
 	}`
-	if err := os.WriteFile(statsPath, []byte(stub), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish(stub)
 
 	got := readIngestorIOSample()
 	if got == nil {

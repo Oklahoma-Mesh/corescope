@@ -2,12 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"log"
-	"os"
 
-	"github.com/meshcore-analyzer/mbcapqueue"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
@@ -19,17 +15,26 @@ type MultibyteCapPersistStats struct {
 	Skipped         int   // entries skipped (status=="unknown")
 }
 
+// mbcapEntry is one node's multi-byte capability in the server's snapshot
+// (the mbcap_snapshot table's entries). Status is the human label
+// ("confirmed", "suspected", "unknown"); multibyteStatusToInt maps it to the
+// DB sup integer.
+type mbcapEntry struct {
+	PublicKey string `json:"public_key"`
+	Status    string `json:"status"`
+	Evidence  string `json:"evidence,omitempty"`
+}
+
 // RunMultibyteCapPersist consumes the latest multi-byte capability snapshot
-// written by the server (internal/mbcapqueue) and persists it to nodes /
-// inactive_nodes. Owned by the ingestor per #1287: the server is read-only
-// since #1289 and cannot UPDATE these columns itself.
+// published by the server (the mbcap_snapshot table) and persists it to
+// nodes / inactive_nodes. Owned by the ingestor per #1287: the server is
+// read-only since #1289 and cannot UPDATE these columns itself.
 //
 // INVARIANT (canonical owner): multibyte_sup / multibyte_evidence are
 // derived/cached columns. The server COMPUTES the value during its
-// analytics cycle (from observed packets) and writes a snapshot file;
-// this function is the ONLY runtime path that mutates those columns
-// (the schema itself is added by internal/dbschema). The server MUST
-// NOT execute any UPDATE on nodes.multibyte_* — see
+// analytics cycle (from observed packets) and publishes a snapshot;
+// this function is the ONLY runtime path that mutates those columns.
+// The server MUST NOT execute any UPDATE on nodes.multibyte_* — see
 // cmd/server/readonly_invariant_test.go for the enforcement.
 //
 // Data-destruction guard: entries with Status=="unknown" (sup==0) are
@@ -37,44 +42,28 @@ type MultibyteCapPersistStats struct {
 // DB value with a snapshot blank. Same guarantee the original
 // server-side helper enforced before relocation.
 //
-// Safe to call from a ticker; no-op when no snapshot has been written
-// (cold start), when the snapshot is empty, when the snapshot is
-// malformed (#1386), or when running against a legacy DB that
-// pre-dates the multibyte_sup migration (#1386).
+// Safe to call from a ticker; no-op when no snapshot has been published
+// (cold start), when the snapshot is empty, or when it is malformed (#1386).
 func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 	var stats MultibyteCapPersistStats
-	snap, err := s.readMbcapSnapshot()
+	_, raw, ok, err := handoff.Mbcap(s.db)
 	if err != nil {
-		// os.ErrNotExist is the steady state until the server's first
-		// analytics cycle completes — silent no-op. A malformed file
-		// is operator-actionable: log it (but still no-op, no error
-		// surfaced to the ticker — a corrupt snapshot must not stop
-		// the maintenance loop).
-		if errors.Is(err, os.ErrNotExist) {
-			return stats, nil
-		}
-		// All other ReadSnapshot errors today are wrap-arounds of
-		// io / unmarshal failures — both classify as "malformed
-		// snapshot on disk" from this loop's perspective.
-		var jsonErr *json.SyntaxError
-		if errors.As(err, &jsonErr) || isMalformedSnapshotErr(err) {
-			log.Printf("[multibyte-persist] malformed snapshot on disk (no-op): %v", err)
-			return stats, nil
-		}
 		log.Printf("[multibyte-persist] read snapshot: %v (no-op)", err)
 		return stats, nil
 	}
-	stats.ReadEntries = len(snap.Entries)
-	if len(snap.Entries) == 0 {
+	if !ok {
+		// The steady state until the server's first analytics cycle completes.
 		return stats, nil
 	}
-
-	// Defensive schema check: a legacy DB that pre-dates the
-	// multibyte_sup migration would fail at tx.Prepare with a SQL
-	// error. Detect early and skip cleanly so the ticker keeps
-	// running on heterogeneous deployments.
-	if !s.hasMultibyteSupColumns() {
-		log.Printf("[multibyte-persist] schema missing: nodes.multibyte_sup not present on this DB (legacy schema) — skipping %d entries", stats.ReadEntries)
+	var entries []mbcapEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		// Operator-actionable, but a corrupt snapshot must not stop the
+		// maintenance loop.
+		log.Printf("[multibyte-persist] malformed snapshot (no-op): %v", err)
+		return stats, nil
+	}
+	stats.ReadEntries = len(entries)
+	if len(entries) == 0 {
 		return stats, nil
 	}
 
@@ -95,7 +84,7 @@ func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 	}
 	defer batch.Close()
 
-	for _, e := range snap.Entries {
+	for _, e := range entries {
 		sup := multibyteStatusToInt(e.Status)
 		if sup == 0 {
 			stats.Skipped++
@@ -119,95 +108,6 @@ func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 			stats.ReadEntries, stats.Skipped, stats.UpdatedActive, stats.UpdatedInactive)
 	}
 	return stats, nil
-}
-
-// readMbcapSnapshot reads the server's latest snapshot: the file on SQLite,
-// the mbcap_snapshot table on Postgres (M3). Nothing published yet is
-// os.ErrNotExist on both.
-func (s *Store) readMbcapSnapshot() (mbcapqueue.Snapshot, error) {
-	if s.dialect != dialect.Postgres {
-		return mbcapqueue.ReadSnapshot(s.path)
-	}
-	var snap mbcapqueue.Snapshot
-	at, entries, ok, err := handoff.Mbcap(s.db)
-	if err != nil {
-		return snap, err
-	}
-	if !ok {
-		return snap, os.ErrNotExist
-	}
-	snap.WrittenAt = at
-	err = json.Unmarshal(entries, &snap.Entries)
-	return snap, err
-}
-
-// isMalformedSnapshotErr returns true if err looks like a JSON parse /
-// IO-truncation failure surfaced by mbcapqueue.ReadSnapshot. The
-// queue wraps errors with %w but mbcapqueue currently formats with
-// %w only for "read:"/"unmarshal:" prefixes — we substring-match
-// those so the operator-actionable log message is unambiguous.
-func isMalformedSnapshotErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	for _, frag := range []string{"unmarshal", "invalid character", "unexpected end of JSON"} {
-		if containsCI(msg, frag) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsCI(s, sub string) bool {
-	if len(sub) == 0 {
-		return true
-	}
-	// case-insensitive Contains without importing strings (already
-	// imported in db.go, but keeping helper local to avoid widening
-	// this file's imports).
-	for i := 0; i+len(sub) <= len(s); i++ {
-		match := true
-		for j := 0; j < len(sub); j++ {
-			a, b := s[i+j], sub[j]
-			if a >= 'A' && a <= 'Z' {
-				a += 32
-			}
-			if b >= 'A' && b <= 'Z' {
-				b += 32
-			}
-			if a != b {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
-}
-
-// hasMultibyteSupColumns probes whether the active DB carries the
-// multibyte_sup column on the `nodes` table. Used to short-circuit
-// RunMultibyteCapPersist on legacy DBs that pre-date the
-// internal/dbschema migration (#1386).
-func (s *Store) hasMultibyteSupColumns() bool {
-	rows, err := s.db.Query(s.dialect.ColumnNames(), "nodes")
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return false
-		}
-		if name == "multibyte_sup" {
-			return true
-		}
-	}
-	return false
 }
 
 // multibyteStatusToInt mirrors the mapping the server used before relocation.

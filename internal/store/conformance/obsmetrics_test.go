@@ -9,32 +9,12 @@ import (
 	. "github.com/meshcore-analyzer/store/obsmetrics"
 )
 
-// sqliteDDL mirrors what the ingestor's migrations leave behind for the two
-// tables these queries touch (observer_metrics after observer_metrics_v1,
-// _ts_idx and _packets_v1; observers reduced to the joined columns).
-const obsSQLiteDDL = `
-CREATE TABLE observer_metrics (
-	observer_id TEXT NOT NULL,
-	timestamp TEXT NOT NULL,
-	noise_floor REAL,
-	tx_air_secs INTEGER,
-	rx_air_secs INTEGER,
-	recv_errors INTEGER,
-	battery_mv INTEGER,
-	packets_sent INTEGER,
-	packets_recv INTEGER,
-	PRIMARY KEY (observer_id, timestamp)
-);
-CREATE INDEX idx_observer_metrics_timestamp ON observer_metrics(timestamp);
-CREATE TABLE observers (id TEXT PRIMARY KEY, name TEXT, iata TEXT);
-`
-
 // obsPostgresDDL is the package's own DDL plus the observers columns the summary joins.
 var obsPostgresDDL = PostgresDDL + `CREATE TABLE observers (id TEXT PRIMARY KEY, name TEXT, iata TEXT);`
 
-// eachObsBackend runs fn on both databases with the observer_metrics schema.
+// eachObsBackend runs fn with the observer_metrics schema.
 func eachObsBackend(t *testing.T, fn func(t *testing.T, b backend)) {
-	eachBackend(t, obsSQLiteDDL, obsPostgresDDL, fn)
+	eachBackend(t, obsPostgresDDL, fn)
 }
 
 func mustWriter(t *testing.T, b backend) *Writer {
@@ -152,7 +132,7 @@ func TestSummary(t *testing.T) {
 		want := []SummaryRow{
 			{ObserverID: "BB", ObserverName: sp("Bravo"), CurrentNF: fp(-95), AvgNF: fp(-95), MaxNF: fp(-95), SampleCount: 1},
 			{ObserverID: "AA", ObserverName: sp("Alpha"), IATA: "TUL", CurrentNF: fp(-100), AvgNF: fp(-105), MaxNF: fp(-100), CurrentBattMv: ip(4000), SampleCount: 2},
-			// NULL max noise floor sorts last on both databases.
+			// NULL max noise floor sorts last.
 			{ObserverID: "CC", CurrentBattMv: ip(3700), SampleCount: 1},
 		}
 		if !reflect.DeepEqual(got, want) {

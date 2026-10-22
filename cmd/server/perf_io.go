@@ -10,13 +10,12 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/perfio"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // PerfIOResponse holds per-process disk I/O metrics derived from /proc/self/io.
 //
 // `Ingestor` is the same shape as the top-level fields, sourced from the
-// ingestor's own /proc/self/io snapshot (published via the ingestor stats file).
+// ingestor's own /proc/self/io snapshot (published via the ingestor_stats table).
 // Issue #1120 calls for "Both ingestor and server" — this is the ingestor half.
 //
 // `CancelledWriteBytesPerSec` surfaces `cancelled_write_bytes` from
@@ -36,16 +35,6 @@ type PerfIOResponse struct {
 // ingestor via internal/perfio. Sharing the type prevents silent JSON contract
 // drift between the publisher (ingestor) and the consumer (server) (#1167).
 type PerfIOSample = perfio.Sample
-
-// PerfSqliteResponse holds SQLite-specific perf metrics.
-type PerfSqliteResponse struct {
-	WalSizeMB    float64 `json:"walSizeMB"`
-	WalSize      int64   `json:"walSize"`
-	PageCount    int64   `json:"pageCount"`
-	PageSize     int64   `json:"pageSize"`
-	CacheSize    int64   `json:"cacheSize"`
-	CacheHitRate float64 `json:"cacheHitRate"`
-}
 
 // procIOSample is a snapshot of /proc/self/io counters.
 type procIOSample struct {
@@ -79,8 +68,8 @@ func resetIngestorIOCache() {
 }
 
 // ingestorIOCache is the byte-stable snapshot cache for readIngestorIOSample
-// (Carmack must-fix #2). Keyed by (file mtime nanoseconds, size); on hit we
-// return the previously decoded sample without re-opening the file.
+// (Carmack must-fix #2). Keyed by (document version, size); on hit we
+// return the previously decoded sample without decoding again.
 var ingestorIOCache struct {
 	sync.Mutex
 	mtimeUnixNano int64
@@ -147,7 +136,7 @@ func (s *Server) handlePerfIO(w http.ResponseWriter, r *http.Request) {
 		resp.SyscallsWrite = float64(cur.syscW-prev.syscW) / dt
 	}
 	// Ingestor block: GREEN commit replaces stub readIngestorIOSample with
-	// real parsing of the ingestor stats file's procIO section (#1120
+	// real parsing of the ingestor stats document's procIO section (#1120
 	// follow-up — "Both ingestor and server").
 	if ing := readIngestorIOSample(); ing != nil {
 		resp.Ingestor = ing
@@ -174,20 +163,19 @@ type ingestorIOPeek struct {
 }
 
 // readIngestorIOSample reads the per-process I/O block from the ingestor stats
-// file. Returns nil if the file is missing, malformed, carries no proc-IO
+// document. Returns nil if it is missing, malformed, carries no proc-IO
 // block (older ingestor builds), OR the snapshot is older than
 // IngestorStatsStaleThreshold (#1167 must-fix #1 — operators must not see
 // stale numbers under .ingestor when the ingestor is down). Never errors —
 // diagnostics only.
 //
-// Cached by (file mtime nanoseconds, size): the underlying file is byte-stable
-// between 1Hz writer ticks, so polling the endpoint at 1Hz from N tabs MUST
-// NOT cause N file-opens + N json.Unmarshal per second on identical bytes
-// (Carmack must-fix #2). The cache invalidates as soon as either mtime or
-// size differs from the cached entry.
+// Cached by (document version, size): the document is byte-stable between
+// 1Hz writer ticks, so polling the endpoint at 1Hz from N tabs MUST NOT cause
+// N json.Unmarshal per second on identical bytes (Carmack must-fix #2). The
+// cache invalidates as soon as either version or size differs from the
+// cached entry.
 func readIngestorIOSample() *PerfIOSample {
-	path := IngestorStatsPath()
-	mtimeNs, size, statErr := statIngestorStats(path)
+	mtimeNs, size, statErr := statIngestorStats()
 	if statErr != nil {
 		return nil
 	}
@@ -197,7 +185,7 @@ func readIngestorIOSample() *PerfIOSample {
 		s := ingestorIOCache.sample
 		ingestorIOCache.Unlock()
 		// Re-validate freshness on cache hit too: a stale-but-byte-stable
-		// file (writer wedged) MUST still drop after the threshold.
+		// document (writer wedged) MUST still drop after the threshold.
 		if s.SampledAt != "" {
 			if ts, err := time.Parse(time.RFC3339, s.SampledAt); err == nil {
 				if time.Since(ts) > IngestorStatsStaleThreshold {
@@ -209,7 +197,7 @@ func readIngestorIOSample() *PerfIOSample {
 	}
 	ingestorIOCache.Unlock()
 
-	data, err := readIngestorStats(path, os.ReadFile)
+	data, err := readIngestorStats()
 	if err != nil {
 		return nil
 	}
@@ -245,45 +233,7 @@ func readIngestorIOSample() *PerfIOSample {
 	return st.ProcIO
 }
 
-// handlePerfSqlite returns SQLite WAL size + cache hit-rate stats.
-func (s *Server) handlePerfSqlite(w http.ResponseWriter, r *http.Request) {
-	if s.db != nil && s.db.dialect == dialect.Postgres {
-		writeError(w, http.StatusNotFound, "not a SQLite database: see the database block of /api/perf")
-		return
-	}
-	resp := PerfSqliteResponse{}
-	if s.db != nil && s.db.conn != nil {
-		var pageCount, pageSize int64
-		_ = s.db.conn.QueryRow("PRAGMA page_count").Scan(&pageCount)
-		_ = s.db.conn.QueryRow("PRAGMA page_size").Scan(&pageSize)
-		var cacheSize int64
-		_ = s.db.conn.QueryRow("PRAGMA cache_size").Scan(&cacheSize)
-		resp.PageCount = pageCount
-		resp.PageSize = pageSize
-		resp.CacheSize = cacheSize
-
-		// Cache hit rate: derived from PacketStore cache (rw_cache). We don't
-		// have a direct SQLite cache counter through the driver, so we
-		// surface the closest available proxy — the in-process row cache.
-		if s.store != nil {
-			cs := s.store.GetCacheStatsTyped()
-			total := cs.Hits + cs.Misses
-			if total > 0 {
-				resp.CacheHitRate = float64(cs.Hits) / float64(total)
-			}
-		}
-
-		if s.db.path != "" && s.db.path != ":memory:" {
-			if info, err := os.Stat(s.db.path + "-wal"); err == nil {
-				resp.WalSize = info.Size()
-				resp.WalSizeMB = float64(info.Size()) / 1048576
-			}
-		}
-	}
-	writeJSON(w, resp)
-}
-
-// IngestorStats is the on-disk JSON shape the ingestor writes periodically
+// IngestorStats is the JSON document the ingestor writes periodically
 // for the server to expose via /api/perf/write-sources.
 type IngestorStats struct {
 	SampledAt          string           `json:"sampledAt"`
@@ -300,7 +250,7 @@ type IngestorStats struct {
 	// ProcIO is the ingestor's own /proc/self/io rates (since its previous
 	// sample). Optional — older ingestor builds don't publish this. See #1120.
 	ProcIO *PerfIOSample `json:"procIO,omitempty"`
-	// WriterPerf is the per-component SQLite writer-lock latency
+	// WriterPerf is the per-component writer-lock latency
 	// snapshot (#1340). Optional — older ingestor builds don't
 	// publish this. Surfaced under .writer_perf by
 	// handlePerfWriteSources.
@@ -337,37 +287,26 @@ type WriterStatsSnapshot struct {
 	HoldMsMax       float64 `json:"hold_ms_max"`
 }
 
-// IngestorStatsPath is the well-known location where the ingestor writes its
-// rolling stats snapshot. Overridable by env CORESCOPE_INGESTOR_STATS for tests.
-func IngestorStatsPath() string {
-	if p := os.Getenv("CORESCOPE_INGESTOR_STATS"); p != "" {
-		return p
-	}
-	return "/tmp/corescope-ingestor-stats.json"
-}
-
 // readIngestorSourceLiveness returns the per-source receipt/write-path
-// liveness map from the ingestor stats file, or nil on any error / older
+// liveness map from the ingestor stats document, or nil on any error / older
 // ingestor that doesn't publish the field. PR #1609 M1 — surfaced by
 // /api/healthz under .ingest_liveness so operators can spot "broker
 // alive, write path stuck".
 //
 // /healthz is a hot path (LB / k8s / uptime monitors), so the result
 // is memoized with a short TTL (sourceLivenessCacheTTL) and refreshed
-// whenever the underlying file mtime changes (PR #1623 round-1
+// whenever the document's version changes (PR #1623 round-1
 // finding 4). The lock is held briefly; the costly Unmarshal happens
 // at most once per refresh window.
 func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
-	path := IngestorStatsPath()
 	now := time.Now()
 
 	sourceLivenessCache.mu.RLock()
-	if sourceLivenessCache.path == path &&
+	if sourceLivenessCache.valid &&
 		now.Sub(sourceLivenessCache.cachedAt) < sourceLivenessCacheTTL {
-		// Cheap mtime probe: if the file moved since we cached, fall
-		// through to the refresh path. Stat is cheap relative to
-		// ReadFile+Unmarshal.
-		v, _, err := statIngestorStats(path)
+		// Cheap version probe: if the document changed since we cached,
+		// fall through to the refresh path.
+		v, _, err := statIngestorStats()
 		fresh := err == nil && v == sourceLivenessCache.version
 		if fresh || (err != nil && sourceLivenessCache.version == 0) {
 			out := sourceLivenessCache.value
@@ -381,20 +320,20 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 	defer sourceLivenessCache.mu.Unlock()
 	// Re-check under the write lock — another goroutine may have just
 	// refreshed.
-	if sourceLivenessCache.path == path &&
+	if sourceLivenessCache.valid &&
 		time.Since(sourceLivenessCache.cachedAt) < sourceLivenessCacheTTL {
-		v, _, err := statIngestorStats(path)
+		v, _, err := statIngestorStats()
 		fresh := err == nil && v == sourceLivenessCache.version
 		if fresh || (err != nil && sourceLivenessCache.version == 0) {
 			return sourceLivenessCache.value
 		}
 	}
 
-	data, err := readIngestorStats(path, sourceLivenessReadFile)
+	data, err := sourceLivenessRead()
 	if err != nil {
-		// Cache the negative result too, so a missing file doesn't
-		// hammer the disk under /healthz pressure.
-		sourceLivenessCache.path = path
+		// Cache the negative result too, so a missing document doesn't
+		// cost a decode per /healthz probe.
+		sourceLivenessCache.valid = true
 		sourceLivenessCache.value = nil
 		sourceLivenessCache.cachedAt = now
 		sourceLivenessCache.version = 0
@@ -402,16 +341,16 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 	}
 	var st IngestorStats
 	if err := json.Unmarshal(data, &st); err != nil {
-		sourceLivenessCache.path = path
+		sourceLivenessCache.valid = true
 		sourceLivenessCache.value = nil
 		sourceLivenessCache.cachedAt = now
 		sourceLivenessCache.version = 0
 		return nil
 	}
-	sourceLivenessCache.path = path
+	sourceLivenessCache.valid = true
 	sourceLivenessCache.value = st.SourceLiveness
 	sourceLivenessCache.cachedAt = now
-	if v, _, err := statIngestorStats(path); err == nil {
+	if v, _, err := statIngestorStats(); err == nil {
 		sourceLivenessCache.version = v
 	} else {
 		sourceLivenessCache.version = 0
@@ -419,10 +358,10 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 	return st.SourceLiveness
 }
 
-// sourceLivenessReadFile is the file-reader used by
+// sourceLivenessRead is the document reader used by
 // readIngestorSourceLiveness. Swappable for tests so call counts can
 // be asserted (PR #1623 round-1 finding 4 TTL cache test).
-var sourceLivenessReadFile = os.ReadFile
+var sourceLivenessRead = readIngestorStats
 
 // sourceLivenessCacheTTL caps how long a parsed liveness map is reused
 // across /healthz probes. 1s is short enough that operators see stale
@@ -430,12 +369,11 @@ var sourceLivenessReadFile = os.ReadFile
 // hundreds of probes/sec from LBs.
 var sourceLivenessCacheTTL = time.Second
 
-// sourceLivenessCache memoizes the parsed liveness map keyed by file
-// path + version (the file's mtime, statIngestorStats). See
-// readIngestorSourceLiveness.
+// sourceLivenessCache memoizes the parsed liveness map keyed by the
+// document's version (statIngestorStats). See readIngestorSourceLiveness.
 var sourceLivenessCache struct {
 	mu       sync.RWMutex
-	path     string
+	valid    bool // set once a read has been cached
 	value    map[string]SourceLivenessSnapshot
 	cachedAt time.Time
 	version  int64
@@ -446,13 +384,13 @@ var sourceLivenessCache struct {
 func resetSourceLivenessCache() {
 	sourceLivenessCache.mu.Lock()
 	defer sourceLivenessCache.mu.Unlock()
-	sourceLivenessCache.path = ""
+	sourceLivenessCache.valid = false
 	sourceLivenessCache.value = nil
 	sourceLivenessCache.cachedAt = time.Time{}
 	sourceLivenessCache.version = 0
 }
 
-// handlePerfWriteSources reads the ingestor's stats file and returns a flat
+// handlePerfWriteSources reads the ingestor's stats document and returns a flat
 // map of source-name -> counter, plus the sample timestamp.
 func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) {
 	out := map[string]interface{}{
@@ -460,7 +398,7 @@ func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) 
 		"sampleAt": "",
 	}
 
-	data, err := readIngestorStats(IngestorStatsPath(), os.ReadFile)
+	data, err := readIngestorStats()
 	if err != nil {
 		writeJSON(w, out)
 		return
@@ -486,7 +424,7 @@ func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) 
 	}
 	out["sources"] = sources
 	out["sampleAt"] = st.SampledAt
-	// Surface per-component SQLite writer-lock latency histograms
+	// Surface per-component writer-lock latency histograms
 	// (#1340) under .writer_perf so operators can see when a
 	// component (e.g. neighbor_builder) is starving the writer.
 	// Empty map when the ingestor is too old to publish this field.

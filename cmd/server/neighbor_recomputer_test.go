@@ -68,7 +68,7 @@ func TestServerStartupRequiresMigratedSchema(t *testing.T) {
 		}
 	}
 
-	// The package-level dbschema.AssertReady requires every missing
+	// dbschema.AssertReadyDialect requires every missing
 	// surface to be reported. We hit it directly through the same
 	// path main.go uses.
 	if err := assertReadyForTest(d); err == nil {

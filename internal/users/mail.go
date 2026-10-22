@@ -103,7 +103,7 @@ func (s *Store) RecordMailEvent(messageID, event string, at time.Time, reason st
 
 func (s *Store) eventsFor(mailID int64) ([]MailEvent, error) {
 	// Events of the same second keep the order they arrived in.
-	rows, err := s.db.Query(`SELECT event, at, reason FROM mail_events WHERE mail_id = ? ORDER BY at, `+s.d.RowKey("mail_events"), mailID)
+	rows, err := s.db.Query(`SELECT event, at, reason FROM mail_events WHERE mail_id = ? ORDER BY at, idx`, mailID)
 	if err != nil {
 		return nil, err
 	}

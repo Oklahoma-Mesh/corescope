@@ -80,7 +80,7 @@ func (s *Store) AuditList(f AuditFilter) ([]AuditEntry, error) {
 		var ors []string
 		for _, a := range f.Actions {
 			if group, ok := strings.CutSuffix(a, ".*"); ok {
-				ors = append(ors, `action = ? OR action `+s.like()+` ? ESCAPE '\'`)
+				ors = append(ors, `action = ? OR action ILIKE ? ESCAPE '\'`)
 				args = append(args, group, escapeLike(group)+".%")
 			} else {
 				ors = append(ors, `action = ?`)

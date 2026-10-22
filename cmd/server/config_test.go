@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -320,33 +323,30 @@ func TestGetHealthMs(t *testing.T) {
 	}
 }
 
-func TestResolveDBPath(t *testing.T) {
-	t.Run("DBPath set", func(t *testing.T) {
-		cfg := &Config{DBPath: "/explicit/path.db"}
-		got := cfg.ResolveDBPath("/base")
-		if got != "/explicit/path.db" {
-			t.Errorf("expected /explicit/path.db, got %s", got)
-		}
-	})
-
-	t.Run("env var", func(t *testing.T) {
-		cfg := &Config{}
-		t.Setenv("DB_PATH", "/env/path.db")
-		got := cfg.ResolveDBPath("/base")
-		if got != "/env/path.db" {
-			t.Errorf("expected /env/path.db, got %s", got)
-		}
-	})
-
-	t.Run("default", func(t *testing.T) {
-		cfg := &Config{}
-		t.Setenv("DB_PATH", "")
-		got := cfg.ResolveDBPath("/base")
-		expected := filepath.Join("/base", "data", "meshcore.db")
-		if got != expected {
-			t.Errorf("expected %s, got %s", expected, got)
-		}
-	})
+// dbPath and DB_PATH name a SQLite file, which the server no longer reads:
+// either one set is logged as ignored, neither is silent.
+func TestWarnRetiredDBPath(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cfg    *Config
+		env    string
+		warned bool
+	}{
+		{"unset", &Config{}, "", false},
+		{"dbPath", &Config{DBPath: "/data/meshcore.db"}, "", true},
+		{"DB_PATH", &Config{}, "/data/meshcore.db", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DB_PATH", tc.env)
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			tc.cfg.warnRetiredDBPath()
+			if got := strings.Contains(buf.String(), "is ignored"); got != tc.warned {
+				t.Errorf("warned = %v, want %v (log %q)", got, tc.warned, buf.String())
+			}
+		})
+	}
 }
 
 func TestPropagationBufferMs(t *testing.T) {

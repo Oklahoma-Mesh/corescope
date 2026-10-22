@@ -101,9 +101,6 @@ func TestObsRawHexNotRetainedOnLoad(t *testing.T) {
 	})
 
 	db := f.open(t)
-	if !db.hasObsRawHex {
-		t.Fatal("fixture precondition: observations.raw_hex must be detected (hasObsRawHex)")
-	}
 	store := NewPacketStore(db, &PacketStoreConfig{})
 	defer store.db.conn.Close()
 

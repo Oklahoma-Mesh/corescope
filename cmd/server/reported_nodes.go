@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/clientnames"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Repeaters known only from client_node_names: a mobile companion asked them
@@ -204,14 +203,6 @@ func countEstimates(nodes []ReportedNode) int {
 	return n
 }
 
-// tablePresent reports whether a table exists. Used for inactive_nodes and
-// client_receptions, which an older or partial database may lack.
-func (db *DB) tablePresent(name string) bool {
-	var n int
-	err := db.conn.QueryRow(db.dialect.TableExists(), name).Scan(&n)
-	return err == nil && n > 0
-}
-
 // computeReportedNodes builds the list: every client_node_names target that
 // never sent an advert (no row in nodes or inactive_nodes) and was heard
 // directly at least once (clientNameHeard), with its direct receptions. A node
@@ -223,27 +214,17 @@ func (s *Server) computeReportedNodes() (*ReportedNodesResponse, error) {
 	resp.Method.MinSpots = estimateMinSpots
 	resp.Method.MinSpreadM = estimateMinSpreadM
 	resp.Method.MinRadiusM = estimateMinRadiusM
-	if !s.db.clientNamesUsable() {
-		return resp, nil
-	}
 
-	advertised := `EXISTS (SELECT 1 FROM nodes n WHERE n.public_key = c.target)`
-	if s.db.inactiveNodesPresent() {
-		advertised += ` OR EXISTS (SELECT 1 FROM inactive_nodes n WHERE n.public_key = c.target)`
-	}
+	advertised := `EXISTS (SELECT 1 FROM nodes n WHERE n.public_key = c.target)` +
+		` OR EXISTS (SELECT 1 FROM inactive_nodes n WHERE n.public_key = c.target)`
 	// clientnames.NewestName: the name of the newest observation (same as
-	// lookupPrefixes). Equal newest times keep target order, as SQLite's
-	// grouping hands them to its sort; Postgres says so.
-	tie := ""
-	if s.db.dialect == dialect.Postgres {
-		tie = ", c.target"
-	}
+	// lookupPrefixes). Equal newest times keep target order.
 	rows, err := s.db.conn.Query(`
 		SELECT c.target, `+clientnames.NewestName(s.db.dialect)+`, MAX(c.observed_at), COUNT(DISTINCT c.rx_pubkey)
 		FROM client_node_names c
 		WHERE NOT (`+advertised+`) AND `+s.db.clientNameHeard()+`
 		GROUP BY c.target
-		ORDER BY MAX(c.observed_at) DESC`+tie+`
+		ORDER BY MAX(c.observed_at) DESC, c.target
 		LIMIT ?`, reportedNodesMax)
 	if err != nil {
 		return nil, err
@@ -411,14 +392,11 @@ func (s *Server) sharedEightBytePrefixes(targets []string) map[string]bool {
 	for p := range byPrefix {
 		prefixes = append(prefixes, p)
 	}
-	tables := [][2]string{{"nodes", "public_key"}, {"client_node_names", "target"}}
-	if s.db.inactiveNodesPresent() {
-		tables = append(tables, [2]string{"inactive_nodes", "public_key"})
-	}
+	tables := [][2]string{{"nodes", "public_key"}, {"client_node_names", "target"}, {"inactive_nodes", "public_key"}}
 	shared := map[string]bool{}
 	// Lowercase hex keys: [p, p+"g") is exactly the keys starting with p (see
 	// clientNameHeard). Each prefix costs one LIMIT 1 term per table, so a chunk
-	// of 150 stays within SQLite's 500-term compound limit.
+	// of 150 keeps a statement at 450 terms.
 	const chunk = 150
 	for i := 0; i < len(prefixes); i += chunk {
 		end := i + chunk

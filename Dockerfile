@@ -2,11 +2,8 @@
 # Build stage always runs natively on the builder's arch ($BUILDPLATFORM) and
 # cross-compiles to $TARGETOS/$TARGETARCH. No QEMU for compilation.
 #
-# The SQLite driver is github.com/mattn/go-sqlite3, which is cgo, so the Go
-# toolchain alone can no longer cross-compile this: it needs a C compiler that
-# can target the other architecture. `zig cc` is that compiler. Targeting musl
-# makes the result fully static (see -extldflags below), so the runtime stage
-# has no libc dependency on the base image at all.
+# Every binary is pure Go (Postgres through pgx, no cgo since M5), so the Go
+# toolchain cross-compiles alone and the results are static.
 #
 # BUILDPLATFORM is auto-set by buildx; default to linux/amd64 so plain
 # `docker build` (without buildx) doesn't fail on an empty platform string.
@@ -20,95 +17,52 @@ ARG BUILD_TIME=unknown
 ARG TARGETOS
 ARG TARGETARCH
 
-# Keep these in step with the Makefile: netgo/osusergo preserve the pure-Go
-# resolver and user lookup the binaries had under CGO_ENABLED=0, and
-# sqlite_omit_load_extension drops the dlopen path so -static links cleanly.
-ENV GO_BUILD_TAGS=netgo,osusergo,sqlite_omit_load_extension \
-    ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache
-
-# Pinned zig, checksum-verified. Arch comes from `uname -m` rather than
-# TARGETARCH because this stage is pinned to BUILDPLATFORM — it has to work when
-# someone builds on an arm64 machine too.
-ARG ZIG_VERSION=0.16.0
-RUN apk add --no-cache curl xz && \
-    case "$(uname -m)" in \
-      x86_64)  ZA=x86_64;  ZSHA=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 ;; \
-      aarch64) ZA=aarch64; ZSHA=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17 ;; \
-      *) echo "unsupported builder arch $(uname -m)" >&2; exit 1 ;; \
-    esac && \
-    curl -sSLo /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZA}-linux-${ZIG_VERSION}.tar.xz" && \
-    echo "${ZSHA}  /tmp/zig.tar.xz" | sha256sum -c - && \
-    mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && \
-    ln -s /opt/zig/zig /usr/local/bin/zig && rm /tmp/zig.tar.xz && \
-    zig version
-
-# zigcc resolves TARGETARCH to a zig target triple once, so the three build
-# steps below stay readable and cannot disagree with each other.
-RUN printf '%s\n' '#!/bin/sh' \
-    'case "$TARGETARCH" in' \
-    '  amd64) t=x86_64-linux-musl ;;' \
-    '  arm64) t=aarch64-linux-musl ;;' \
-    '  *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;;' \
-    'esac' \
-    'exec zig cc -target "$t" "$@"' > /usr/local/bin/zigcc && chmod +x /usr/local/bin/zigcc
-ENV CC=zigcc CGO_ENABLED=1
+ENV CGO_ENABLED=0
 
 # Build server
 WORKDIR /build/server
 COPY cmd/server/go.mod cmd/server/go.sum ./
-COPY internal/geofilter/ ../../internal/geofilter/
-COPY internal/sigvalidate/ ../../internal/sigvalidate/
-COPY internal/packetpath/ ../../internal/packetpath/
+COPY internal/channel/ ../../internal/channel/
 COPY internal/dbconfig/ ../../internal/dbconfig/
 COPY internal/dbschema/ ../../internal/dbschema/
-COPY internal/prunequeue/ ../../internal/prunequeue/
-COPY internal/perfio/ ../../internal/perfio/
-COPY internal/mbcapqueue/ ../../internal/mbcapqueue/
-COPY internal/store/ ../../internal/store/
-COPY internal/pgconn/ ../../internal/pgconn/
+COPY internal/geofilter/ ../../internal/geofilter/
 COPY internal/lora/ ../../internal/lora/
-COPY internal/users/ ../../internal/users/
-COPY internal/channel/ ../../internal/channel/
 COPY internal/mailer/ ../../internal/mailer/
+COPY internal/packetpath/ ../../internal/packetpath/
+COPY internal/perfio/ ../../internal/perfio/
+COPY internal/pgconn/ ../../internal/pgconn/
+COPY internal/sigvalidate/ ../../internal/sigvalidate/
+COPY internal/store/ ../../internal/store/
+COPY internal/users/ ../../internal/users/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     go mod download
 COPY cmd/server/ ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags ${GO_BUILD_TAGS} \
-    -ldflags "-s -w -extldflags '-static -Wl,-s' -X main.Version=${APP_VERSION} -X main.Commit=${GIT_COMMIT} -X main.BuildTime=${BUILD_TIME}" \
-    -o /corescope-server .
+    go build -trimpath -ldflags "-s -w -X main.Version=${APP_VERSION} -X main.Commit=${GIT_COMMIT} -X main.BuildTime=${BUILD_TIME}" -o /corescope-server .
 
 # Build ingestor
 WORKDIR /build/ingestor
 COPY cmd/ingestor/go.mod cmd/ingestor/go.sum ./
 COPY internal/channel/ ../../internal/channel/
-COPY internal/geofilter/ ../../internal/geofilter/
-COPY internal/sigvalidate/ ../../internal/sigvalidate/
-COPY internal/packetpath/ ../../internal/packetpath/
 COPY internal/dbconfig/ ../../internal/dbconfig/
 COPY internal/dbschema/ ../../internal/dbschema/
-COPY internal/prunequeue/ ../../internal/prunequeue/
+COPY internal/geofilter/ ../../internal/geofilter/
+COPY internal/packetpath/ ../../internal/packetpath/
 COPY internal/perfio/ ../../internal/perfio/
-COPY internal/mbcapqueue/ ../../internal/mbcapqueue/
-COPY internal/store/ ../../internal/store/
 COPY internal/pgconn/ ../../internal/pgconn/
+COPY internal/sigvalidate/ ../../internal/sigvalidate/
+COPY internal/store/ ../../internal/store/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     go mod download
 COPY cmd/ingestor/ ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags ${GO_BUILD_TAGS} \
-    -ldflags "-s -w -extldflags '-static -Wl,-s'" \
-    -o /corescope-ingestor .
+    go build -trimpath -ldflags "-s -w" -o /corescope-ingestor .
 
 # Build decrypt CLI
 WORKDIR /build/decrypt
@@ -117,37 +71,28 @@ COPY internal/channel/ ../../internal/channel/
 COPY internal/pgconn/ ../../internal/pgconn/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     go mod download
 COPY cmd/decrypt/ ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags ${GO_BUILD_TAGS} \
-    -ldflags "-s -w -extldflags '-static -Wl,-s' -X main.version=${APP_VERSION}" \
-    -o /corescope-decrypt .
+    go build -trimpath -ldflags "-s -w -X main.version=${APP_VERSION}" -o /corescope-decrypt .
 
-# Build topostgres (copies a SQLite analyzer database into Postgres)
+# Build topostgres (copies a SQLite analyzer database into Postgres, once, for the cutover; pure Go)
 WORKDIR /build/topostgres
 COPY cmd/topostgres/go.mod cmd/topostgres/go.sum ./
 COPY internal/dbconfig/ ../../internal/dbconfig/
-COPY internal/dbschema/ ../../internal/dbschema/
 COPY internal/pgconn/ ../../internal/pgconn/
 COPY internal/store/ ../../internal/store/
 COPY internal/users/ ../../internal/users/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     go mod download
 COPY cmd/topostgres/ ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/tmp/zig-cache \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags ${GO_BUILD_TAGS} \
-    -ldflags "-s -w -extldflags '-static -Wl,-s'" \
-    -o /corescope-topostgres .
+    go build -trimpath -ldflags "-s -w" -o /corescope-topostgres .
 
 # Runtime image
 FROM alpine:3.20

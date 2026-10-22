@@ -334,7 +334,7 @@ func TestProposeRefusesConfiguredChannels(t *testing.T) {
 	}
 }
 
-// Every decision reloads the approved-name snapshot from users.db under a
+// Every decision reloads the approved-name snapshot from the store under a
 // mutex, so concurrent decisions cannot leave an older read in place. Run
 // with -race.
 func TestConcurrentDecisionsKeepApprovedSnapshotFresh(t *testing.T) {
@@ -375,7 +375,7 @@ func TestConcurrentDecisionsKeepApprovedSnapshotFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := f.srv.auth.approvedChannels(); len(want) != n || strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("snapshot after concurrent approvals = %v; users.db has %v", got, want)
+		t.Fatalf("snapshot after concurrent approvals = %v; the store has %v", got, want)
 	}
 	decideAll("revoke")
 	if got := f.srv.auth.approvedChannels(); got == nil || len(got) != 0 {
@@ -383,8 +383,8 @@ func TestConcurrentDecisionsKeepApprovedSnapshotFresh(t *testing.T) {
 	}
 }
 
-// The concurrency test above cannot force the bad interleaving (users.db
-// serialises the reads), so this pins the serialisation itself: a refresh
+// The concurrency test above cannot force the bad interleaving (it depends
+// on scheduling), so this pins the serialisation itself: a refresh
 // waits for one already in progress.
 func TestRefreshApprovedIsSerialised(t *testing.T) {
 	f := newProposalFixture(t, defaultProposalSettings())

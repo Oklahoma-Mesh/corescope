@@ -1,6 +1,6 @@
 // Package txstore owns the ingest path's SQL against transmissions and
-// observations, for both SQLite and Postgres (see docs/postgres-migration.md,
-// D10-D12), plus both tables' Postgres schema and copy.
+// observations (see docs/postgres-migration.md, D10-D12), plus both tables'
+// schema.
 //
 // A transmission is one packet, deduplicated by hash; an observation is one
 // observer's reception of it, deduplicated per (transmission, observer,
@@ -14,7 +14,6 @@ import (
 	"database/sql"
 
 	"github.com/meshcore-analyzer/store/dialect"
-	"github.com/meshcore-analyzer/store/pgcopy"
 )
 
 // Tx is a new transmission. Empty ChannelHash, FromPubkey, Code1 and Code2
@@ -60,16 +59,15 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 		return st
 	}
 	w.byHash = prep("SELECT id, first_seen FROM transmissions WHERE hash = ?")
-	// D10: RETURNING works on both (SQLite since 3.35), so one statement
-	// replaces LastInsertId, which pgx does not implement.
+	// D10: RETURNING replaces LastInsertId, which pgx does not implement.
 	w.insertTx = prep(`
 		INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, channel_hash, scope_name, from_pubkey, last_seen, code1, code2)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id`)
 	w.firstSeen = prep("UPDATE transmissions SET first_seen = ? WHERE id = ?")
 	w.bumpLastSeen = prep("UPDATE transmissions SET last_seen = ? WHERE id = ? AND last_seen < ?")
-	// Both databases match the conflict target's COALESCE to the expression
-	// in idx_observations_dedup. In DO UPDATE the stored row's columns are
+	// The conflict target's COALESCE matches the expression in
+	// idx_observations_dedup. In DO UPDATE the stored row's columns are
 	// qualified: bare, Postgres finds them ambiguous with excluded's.
 	w.insertObs = prep(`
 		INSERT INTO observations (transmission_id, observer_idx, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path)
@@ -145,9 +143,9 @@ func nullIfEmpty(s string) interface{} {
 	return s
 }
 
-// PostgresDDL creates transmissions and observations on Postgres with the
-// columns, keys and indexes the SQLite schema has (read from a migrated
-// production database). created_at keeps SQLite's datetime('now') text form.
+// PostgresDDL creates transmissions and observations with their keys and
+// indexes. created_at keeps the "YYYY-MM-DD HH:MM:SS" text form of migrated
+// rows.
 // The legacy packets_v view is not created: nothing reads it.
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS transmissions (
@@ -197,41 +195,3 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_dedup ON observations (transm
 CREATE INDEX IF NOT EXISTS idx_observations_tx_ts ON observations (transmission_id, "timestamp");
 CREATE INDEX IF NOT EXISTS idx_observations_observer_idx_timestamp ON observations (observer_idx, "timestamp");
 `
-
-const (
-	txCols = "id, raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey, " +
-		"last_seen, created_at, channel_hash, scope_name, code1, code2"
-	txKinds  = "isssiiississsss"
-	obsCols  = `id, transmission_id, observer_idx, direction, snr, rssi, score, path_json, "timestamp", resolved_path, raw_hex`
-	obsKinds = "iiisffisiss"
-)
-
-// CopyToPostgres copies transmissions, then observations (they reference
-// transmissions), from a SQLite analyzer DB into empty Postgres tables created
-// from PostgresDDL, keeping ids and moving both sequences on. Returns the rows
-// copied.
-func CopyToPostgres(src, dst *sql.DB) (int64, error) {
-	tx, err := dst.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	n, err := pgcopy.Table(src, tx, "transmissions", txCols, txKinds, "id")
-	if err != nil {
-		return n, err
-	}
-	if err := pgcopy.MoveSequence(tx, "transmissions", "id"); err != nil {
-		return n, err
-	}
-	// SQLite spells the column bare; the Postgres side quotes it.
-	m, err := pgcopy.TableAs(src, tx, "observations",
-		"id, transmission_id, observer_idx, direction, snr, rssi, score, path_json, timestamp, resolved_path, raw_hex",
-		obsCols, obsKinds, "id")
-	if err != nil {
-		return n + m, err
-	}
-	if err := pgcopy.MoveSequence(tx, "observations", "id"); err != nil {
-		return n + m, err
-	}
-	return n + m, tx.Commit()
-}

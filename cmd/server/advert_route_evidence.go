@@ -6,28 +6,11 @@ import (
 	"strings"
 )
 
-// The table is optional for legacy read-only databases. Re-probe while absent
-// so a concurrently starting ingestor can create it without a server restart.
-func (db *DB) advertEvidencePresent() bool {
-	if db == nil || db.conn == nil {
-		return false
-	}
-	if db.advertEvidenceTable.Load() {
-		return true
-	}
-	var exists int
-	if err := db.conn.QueryRow(db.dialect.TableExists(), "advert_route_evidence").Scan(&exists); err != nil {
-		return false
-	}
-	db.advertEvidenceTable.Store(true)
-	return true
-}
-
 // At most two indexed evidence rows per selected transmission, fetched in
 // batches rather than per-packet round trips. No raw frames enter the store.
 func (db *DB) advertEvidenceForIDs(ids []int) (map[int]uint8, error) {
 	result := make(map[int]uint8, len(ids))
-	if len(ids) == 0 || !db.advertEvidencePresent() {
+	if len(ids) == 0 || db == nil || db.conn == nil {
 		return result, nil
 	}
 	for start := 0; start < len(ids); start += 500 {
@@ -115,7 +98,7 @@ func (s *PacketStore) mergeAdvertEvidence(masks map[int]uint8) {
 func (s *PacketStore) pollAdvertEvidence(limit int) error {
 	s.advertEvidenceMu.Lock()
 	defer s.advertEvidenceMu.Unlock()
-	if !s.db.advertEvidencePresent() {
+	if s.db == nil || s.db.conn == nil {
 		return nil
 	}
 	if limit <= 0 || limit > 500 {

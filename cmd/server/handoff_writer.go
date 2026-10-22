@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"time"
 
@@ -52,6 +55,17 @@ func (h *handoffWriter) SaveGeoFilter(gf *GeoFilterConfig) error {
 		return err
 	}
 	return handoff.SaveSetting(h.db, handoff.SettingGeoFilter, b, time.Now())
+}
+
+// newPruneID returns a random hex id for a prune request.
+func newPruneID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// A time-based id keeps callers free of a crypto/rand failure path;
+		// a collision stays negligible in practice.
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func (h *handoffWriter) close() {

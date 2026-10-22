@@ -1,9 +1,7 @@
 package users
 
 import (
-	"database/sql"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -131,41 +129,5 @@ func TestSettingsSurviveDisable(t *testing.T) {
 	}
 	if _, v, err := st.GetSettings(u.ID); err != nil || v.Revision != 1 {
 		t.Fatalf("settings after disable: %+v, %v; want revision 1", v, err)
-	}
-}
-
-// A users.db written by a v1 binary gains user_settings and keeps its rows.
-func TestMigrateV1DatabaseToV2(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "users.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := append([]string{
-		`CREATE TABLE schema_version (version INTEGER NOT NULL)`,
-		`INSERT INTO schema_version (version) VALUES (1)`,
-	}, migrations[0]...)
-	stmts = append(stmts, `INSERT INTO users (email, display_name, password_hash, created_at) VALUES ('old@example.org', 'Old', 'x', 1)`)
-	for _, s := range stmts {
-		if _, err := db.Exec(s); err != nil {
-			t.Fatalf("build v1 db: %v", err)
-		}
-	}
-	db.Close()
-
-	st, err := Open(path)
-	if err != nil {
-		t.Fatalf("Open v1 db: %v", err)
-	}
-	defer st.Close()
-	if v, err := st.SchemaVersion(); err != nil || v != len(migrations) {
-		t.Fatalf("SchemaVersion = %d, %v; want %d", v, err, len(migrations))
-	}
-	u, err := st.GetByEmail("old@example.org")
-	if err != nil {
-		t.Fatalf("v1 user lost: %v", err)
-	}
-	if v, err := st.PutSettings(u.ID, SettingsVersion{}, `{}`); err != nil || v.Revision != 1 {
-		t.Fatalf("PutSettings on migrated db = %+v, %v", v, err)
 	}
 }

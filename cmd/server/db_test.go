@@ -1,18 +1,12 @@
 package main
 
 import (
-	"context"
 	"database/sql"
-	"errors"
-	"fmt"
 	"os"
 	"reflect"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func seedTestData(t *testing.T, db *DB) {
@@ -1179,18 +1173,6 @@ func TestOpenDBValid(t *testing.T) {
 	}
 }
 
-// TestDetectSchemaScopeName verifies that opening the database sets
-// hasScopeName and hasDefaultScope via the real detectSchema path.
-func TestDetectSchemaScopeName(t *testing.T) {
-	db, _ := openPostgresTestDB(t)
-	if !db.hasScopeName {
-		t.Error("hasScopeName should be true when scope_name column exists")
-	}
-	if !db.hasDefaultScope {
-		t.Error("hasDefaultScope should be true when default_scope column exists")
-	}
-}
-
 func TestGetChannelMessagesObserverFallback(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -2038,39 +2020,6 @@ func TestLoadIndexesRelayHopsFromResolvedPath(t *testing.T) {
 	}
 }
 
-// failingQuerier wraps a real *sql.DB but forces the column probe for a chosen
-// table to fail, so the #1901 fail-loud path can be exercised deterministically.
-type failingQuerier struct {
-	real   *sql.DB
-	failOn string // if the query text or its arguments contain this substring, return err
-	err    error
-}
-
-func (f *failingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if f.failOn != "" && strings.Contains(query+" "+fmt.Sprint(args...), f.failOn) {
-		return nil, f.err
-	}
-	return f.real.QueryContext(ctx, query, args...)
-}
-
-// TestDetectSchemaFailsLoudOnProbeError is the regression guard for #1901: a
-// probe-query failure must surface as an error so OpenDB can abort startup,
-// instead of being silently swallowed and leaving the server in v2 mode against
-// a v3 database for the whole process lifetime.
-func TestDetectSchemaFailsLoudOnProbeError(t *testing.T) {
-	// v3-shaped: observations carries observer_idx.
-	real := setupTestDB(t).conn
-
-	q := &failingQuerier{real: real, failOn: "observations", err: errors.New("injected probe failure")}
-	db := &DB{dialect: dialect.Postgres}
-	if err := db.detectSchema(context.Background(), q); err == nil {
-		t.Fatal("detectSchema must return an error when a schema probe fails (#1901)")
-	}
-	if db.isV3 {
-		t.Error("isV3 must not be set when detection failed")
-	}
-}
-
 // #1899: the sidebar preview must come from the region being filtered on.
 //
 // GetChannels scoped msg_count and last_activity through observations/observers,
@@ -2136,33 +2085,33 @@ func TestGetChannelsPreviewRespectsRegionFilter(t *testing.T) {
 // #2146: /api/perf counted every row of transmissions, observations, nodes
 // and observers on each call (116 ms for the observations count on an
 // 18M-row database). The counts are cached for perfRowCountsTTL.
-func TestGetDBSizeStatsTypedCachesRowCounts(t *testing.T) {
+func TestCachedRowCounts(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 	seedTestData(t, db)
 
-	first := db.GetDBSizeStatsTyped().Rows.Transmissions
+	first := db.cachedRowCounts().Transmissions
 	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen) VALUES ('AA', 'perfcache0000001', '2026-01-01T00:00:00Z')`)
-	if got := db.GetDBSizeStatsTyped().Rows.Transmissions; got != first {
+	if got := db.cachedRowCounts().Transmissions; got != first {
 		t.Fatalf("within the TTL the cached count must be served: got %d, want %d", got, first)
 	}
 
 	db.rowCountsMu.Lock()
 	db.rowCountsAt = time.Now().Add(-2 * perfRowCountsTTL)
 	db.rowCountsMu.Unlock()
-	if got := db.GetDBSizeStatsTyped().Rows.Transmissions; got != first+1 {
+	if got := db.cachedRowCounts().Transmissions; got != first+1 {
 		t.Fatalf("after the TTL the count must be refreshed: got %d, want %d", got, first+1)
 	}
 }
 
 // A failed count is not cached, so the next /api/perf counts again.
-func TestGetDBSizeStatsTypedDoesNotCacheFailedCounts(t *testing.T) {
+func TestCachedRowCountsSkipsFailedCounts(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 	if _, err := db.conn.Exec(`DROP TABLE observers`); err != nil {
 		t.Fatal(err)
 	}
-	db.GetDBSizeStatsTyped()
+	db.cachedRowCounts()
 	db.rowCountsMu.Lock()
 	cached := db.rowCounts != nil
 	db.rowCountsMu.Unlock()

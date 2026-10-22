@@ -13,26 +13,10 @@ import (
 // id > maxTxID, so without this feed a rewritten row stayed stale in memory
 // until the next restart.
 //
-// Same shape as advert_route_evidence: the table is optional (an older
-// ingestor never creates it), so absence is re-probed rather than cached, and
-// the server tails it with its own cursor captured before Load. A feed row
-// carries only the transmission id; the current values are read from
-// transmissions, so replaying a row is harmless and the newest write wins.
-
-// txRewriteFeedPresent reports whether the ingestor has created the feed.
-func (db *DB) txRewriteFeedPresent() bool {
-	if db == nil || db.conn == nil {
-		return false
-	}
-	if db.txRewriteFeedTable.Load() {
-		return true
-	}
-	if !db.rewriteFeed().Present() {
-		return false
-	}
-	db.txRewriteFeedTable.Store(true)
-	return true
-}
+// Same shape as advert_route_evidence: the server tails it with its own
+// cursor captured before Load. A feed row carries only the transmission id;
+// the current values are read from transmissions, so replaying a row is
+// harmless and the newest write wins.
 
 // rewriteFeed returns the tx_rewrite_feed query layer over this read-only
 // connection. It holds no state, so building one per call costs nothing.
@@ -47,13 +31,13 @@ func (db *DB) rewriteFeed() *rewritefeed.Reader {
 func (s *PacketStore) pollTxRewrites(limit int) error {
 	s.txRewriteMu.Lock()
 	defer s.txRewriteMu.Unlock()
-	if !s.db.txRewriteFeedPresent() {
+	if s.db == nil || s.db.conn == nil {
 		return nil
 	}
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	batch, err := s.db.rewriteFeed().Tail(s.txRewriteCursor, limit, s.db.hasScopeName)
+	batch, err := s.db.rewriteFeed().Tail(s.txRewriteCursor, limit, true)
 	if err != nil || len(batch) == 0 {
 		return err
 	}
@@ -77,7 +61,7 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 				channelChanged = true
 			}
 		}
-		if s.db.hasScopeName && r.Scope.Valid && (tx.ScopeName == nil || *tx.ScopeName != r.Scope.String) {
+		if r.Scope.Valid && (tx.ScopeName == nil || *tx.ScopeName != r.Scope.String) {
 			v := r.Scope.String
 			tx.ScopeName = &v
 		}

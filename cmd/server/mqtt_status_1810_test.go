@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -16,9 +14,7 @@ import (
 // every source still advances the tick — the panic counter is the
 // distinguishing signal).
 func TestMqttStatus_ExposesWatchdogFields_1810(t *testing.T) {
-	tmp := t.TempDir()
-	statsPath := filepath.Join(tmp, "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
+	publish := useTestIngestorStats(t)
 
 	stub := map[string]any{
 		"sampledAt":            "2026-06-30T12:30:00Z",
@@ -30,9 +26,7 @@ func TestMqttStatus_ExposesWatchdogFields_1810(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal stub: %v", err)
 	}
-	if err := os.WriteFile(statsPath, data, 0o600); err != nil {
-		t.Fatalf("write stub: %v", err)
-	}
+	publish(string(data))
 
 	srv := &Server{}
 	req := httptest.NewRequest(http.MethodGet, "/api/mqtt/status", nil)

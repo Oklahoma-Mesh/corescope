@@ -31,16 +31,6 @@ func setupNoStoreServer(t *testing.T) (*Server, *mux.Router) {
 	return srv, router
 }
 
-// --- detectSchema ---
-
-func TestDetectSchemaV3(t *testing.T) {
-	db := setupTestDB(t)
-	defer db.Close()
-	if !db.isV3 {
-		t.Error("expected v3 schema (observer_idx)")
-	}
-}
-
 // --- buildPacketWhere ---
 
 func TestBuildPacketWhere(t *testing.T) {

@@ -2,12 +2,9 @@ package users
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func TestUpdatePendingRegistrationUpdatesBothFields(t *testing.T) {
@@ -64,44 +61,26 @@ func TestUpdatePendingRegistrationRejectsChangedAccount(t *testing.T) {
 	}
 }
 
-// An activation holds the row uncommitted while registration starts: on
-// SQLite another connection's writer lock, observed as the store's only
-// connection in use; on Postgres a second connection of the store's pool
-// holding the row lock, observed as two connections in use. Then the
-// activation commits. The UPDATE must test the newly committed status rather
+// An activation holds the row uncommitted while registration starts: a
+// second connection of the store's pool holding the row lock, observed as
+// two connections in use. Then the activation commits. The UPDATE must test the newly committed status rather
 // than the stale snapshot.
 func TestUpdatePendingRegistrationCannotOverwriteConcurrentActivation(t *testing.T) {
 	st, _ := newTestStore(t)
 	u := mustCreate(t, st, "activation@example.org", "Original")
-	var tx *sql.Tx
-	busy := 1
-	if st.d == dialect.Postgres {
-		conn, err := st.db.Conn(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if tx, err = conn.BeginTx(context.Background(), nil); err != nil {
-			t.Fatal(err)
-		}
-		busy = 2
-	} else {
-		var file string
-		if err := st.db.QueryRow(`PRAGMA database_list`).Scan(new(int), new(string), &file); err != nil {
-			t.Fatal(err)
-		}
-		writer, err := sql.Open("sqlite", file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer writer.Close()
-		if tx, err = writer.Begin(); err != nil {
-			t.Fatal(err)
-		}
+	conn, err := st.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const busy = 2
 	defer tx.Rollback()
 	activated := time.Now().Unix()
-	if _, err := tx.Exec(st.d.Rebind(`UPDATE users SET status='active', role='admin', activated_at=? WHERE id=?`), activated, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET status='active', role='admin', activated_at=? WHERE id=?`, activated, u.ID); err != nil {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)

@@ -7,12 +7,10 @@ import (
 	"sort"
 	"strings"
 	"testing"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
-// The dialect helpers the server's queries use, each run on both databases
-// against the same rows and compared with fixed expected values.
+// The dialect helpers the server's queries use, run against fixed rows and
+// compared with fixed expected values.
 
 const helperDDL = `
 CREATE TABLE h (id INTEGER PRIMARY KEY, ts BIGINT, seen TEXT, tag TEXT, path TEXT);
@@ -50,7 +48,7 @@ func helperStrings(t *testing.T, db *sql.DB, q string, args ...interface{}) []st
 }
 
 func TestDialectHelpers(t *testing.T) {
-	eachBackend(t, helperDDL, helperDDL, func(t *testing.T, b backend) {
+	eachBackend(t, helperDDL, func(t *testing.T, b backend) {
 		d := b.d
 		check := func(name string, got, want []string) {
 			t.Helper()
@@ -78,7 +76,7 @@ func TestDialectHelpers(t *testing.T) {
 			"2026-10-22T00:00:00Z", "2026-10-22T00:00:00Z", "2026-10-22T00:00:00Z",
 			"2026-10-22T12:00:00Z", "2026-10-22T00:00:00Z", "2026-10-22T06:00:00Z"})
 
-		// Order is unspecified on both: compare as sets.
+		// Order is unspecified: compare as sets.
 		agg := q(`SELECT ` + d.GroupConcatDistinct("tag") + ` FROM h WHERE tag IS NOT NULL AND tag != ''`)
 		parts := strings.Split(agg[0], ",")
 		sort.Strings(parts)
@@ -105,13 +103,7 @@ func TestDialectHelpers(t *testing.T) {
 // A snapshot transaction does not see a row committed by another connection
 // after its first read.
 func TestSnapshotTx(t *testing.T) {
-	eachBackend(t, helperDDL, helperDDL, func(t *testing.T, b backend) {
-		if b.d == dialect.SQLite {
-			// Readers and the writer overlap only in WAL mode, as the analyzer DB runs.
-			if _, err := b.db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
-				t.Fatal(err)
-			}
-		}
+	eachBackend(t, helperDDL, func(t *testing.T, b backend) {
 		tx, err := b.db.BeginTx(context.Background(), b.d.SnapshotTx())
 		if err != nil {
 			t.Fatal(err)

@@ -1,20 +1,18 @@
 # Postgres support: design and migration plan
 
-Status (2026-10-22): **both binaries run on Postgres.** All 22 tables of the
-analyzer database have their Postgres schema and SQLite-to-Postgres copy
-(`internal/store/migrate`), rehearsed on a production backup copy. Setting
-`db.postgres` (or `CORESCOPE_POSTGRES_DSN`) switches the server and the
-ingestor to Postgres (D22). Two parity tests run each side against a
-production copy in both databases: the server's 76 database reads and every
-deterministic in-memory-store read return identical results, and 20,000
-production observations replayed through the ingestor leave every table
-identical. The accounts of user management (`users.db`) move with them, into
-a `users` schema of the same database (D24), and `cmd/topostgres` copies both
-databases. The dev deployment runs on CloudNativePG since 2026-10-22
-(copied with `topostgres` by a one-shot Job, the sequence planned for prod).
-The hop index runs on Postgres (D26), the files the binaries shared are
-tables (D27), and the perf page reports Postgres (D25). Left: the
-Postgres-only milestones M4-M6 (below), then the prod cutover.
+Status (2026-10-22): **Postgres only.** SQLite is gone from the server, the
+ingestor and every internal package (M5); both binaries refuse to start
+without `db.postgres` or `CORESCOPE_POSTGRES_DSN`, and every binary is pure
+Go. All test suites run on Postgres (M4). The one SQLite reader left is
+`cmd/topostgres`, which copies a SQLite deployment (analyzer database and
+`users.db`) into Postgres once, for the cutover; it uses the pure-Go
+`modernc.org/sqlite` driver and is deleted after prod has moved. The dev
+deployment runs on CloudNativePG since 2026-10-22. Before SQLite was
+removed, two parity tests ran each side against a production copy in both
+databases (the server's 76 reads, every deterministic in-memory-store read,
+and 20,000 replayed production observations: all identical); they went
+with SQLite. Left: M6 (docs and repository cleanup, below), then the prod
+cutover.
 This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
@@ -364,10 +362,12 @@ drops SQLite entirely, so what is tested on dev is what prod will run:
 - M2 the hop index on Postgres (D26). *Done.*
 - M3 the file handoffs become tables (D27). *Done.*
 - M4 every test suite runs on Postgres (a per-test schema built from the
-  real DDL; `CORESCOPE_TEST_PG_DSN` becomes required).
+  real DDL; `CORESCOPE_TEST_PG_DSN` becomes required). *Done.*
 - M5 SQLite is deleted: dialect branches, SQLite DDL, `PRAGMA`/WAL/`VACUUM`
   upkeep, `cmd/migrate`, the file handoffs and `dbPath`; no cgo. Only
   `cmd/topostgres` keeps a SQLite reader (pure Go), for the prod cutover.
+  *Done.* The `dialect` package and the dialect parameters of the store
+  packages remain as always-Postgres no-ops; removing them is mechanical.
 - M6 docs, and the repository cleaned of the upstream project's Docker,
   compose, GitHub and planning files; the image becomes a lean Kubernetes
   image and dev runs the server and the ingestor as separate Deployments.

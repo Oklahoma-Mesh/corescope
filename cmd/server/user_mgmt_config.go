@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -16,7 +15,6 @@ import (
 // UserManagementConfig is the "userManagement" block of config.json.
 type UserManagementConfig struct {
 	Enabled          bool                    `json:"enabled"`
-	DBPath           string                  `json:"dbPath,omitempty"`
 	AdminEmails      []string                `json:"adminEmails,omitempty"`
 	PublicBaseURL    string                  `json:"publicBaseUrl,omitempty"`
 	SessionDays      int                     `json:"sessionDays,omitempty"`
@@ -175,7 +173,6 @@ func (c *Config) UserManagementEnabled() bool {
 
 // userMgmtSettings is the validated, resolved form the auth service runs on.
 type userMgmtSettings struct {
-	dbPath         string
 	adminEmails    map[string]bool
 	baseURL        *url.URL // no trailing slash, no query or fragment
 	secureCookie   bool
@@ -200,13 +197,9 @@ var fakeMailerAllowed bool
 // resolveUserManagement validates the block and fills defaults. It refuses
 // configurations where nobody could activate an account, so the server
 // fails at startup instead of running half-working.
-func resolveUserManagement(u *UserManagementConfig, measurementDBPath string, getenv func(string) string) (*userMgmtSettings, error) {
+func resolveUserManagement(u *UserManagementConfig, getenv func(string) string) (*userMgmtSettings, error) {
 	set := &userMgmtSettings{adminEmails: map[string]bool{}}
 
-	set.dbPath = strings.TrimSpace(u.DBPath)
-	if set.dbPath == "" {
-		set.dbPath = filepath.Join(filepath.Dir(measurementDBPath), "users.db")
-	}
 	for _, raw := range u.AdminEmails {
 		e, err := users.NormalizeEmail(raw)
 		if err != nil {

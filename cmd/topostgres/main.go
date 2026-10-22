@@ -1,33 +1,33 @@
 // Command topostgres copies a CoreScope SQLite analyzer database into an
-// empty Postgres database: the move described under "Data migration" in
-// docs/postgres-migration.md. The SQLite file must be at this build's
-// schema with its migrations finished, so run this build's ingestor on it
-// first; the file is opened read-only.
+// empty Postgres database, once, for the move to Postgres described under
+// "Data migration" in docs/postgres-migration.md. It is the only part of
+// CoreScope that still reads SQLite, with the pure-Go modernc.org/sqlite
+// driver, and is removed after the cutover.
+//
+// The SQLite file must be at the last SQLite build's schema with its
+// migrations finished, so run that build's ingestor on it first; the file is
+// opened read-only.
 //
 //	topostgres -sqlite /data/meshcore.db -postgres 'postgres://user:pass@host/db'
 //
 // -postgres defaults to $CORESCOPE_POSTGRES_DSN. The accounts of user
 // management (-users, by default the users.db beside the SQLite file, if
-// there is one) go into the database's users schema, where the server keeps
-// them on Postgres. Exits non-zero, with the reason, if a source is not
-// ready, the target is not empty, or any table's row count differs after the
-// copy.
+// there is one) go into the database's users schema. Exits non-zero, with the
+// reason, if a source is not ready, the target is not empty, or any table's
+// row count differs after the copy.
 package main
 
 import (
-	"database/sql"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/dbconfig"
-	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/pgconn"
-	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/users"
+	_ "modernc.org/sqlite"
 )
 
 func main() {
@@ -66,13 +66,13 @@ func run(sqlitePath, usersPath, dsn string, logf func(string, ...interface{})) e
 	if _, err := os.Stat(sqlitePath); err != nil {
 		return err
 	}
-	src, err := sql.Open("sqlite3", "file:"+sqlitePath+"?mode=ro")
+	src, err := openSQLite(sqlitePath)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	if err := dbschema.AssertReady(src); err != nil {
-		return fmt.Errorf("%s is not at this build's schema (run this build's ingestor on it first): %w", sqlitePath, err)
+	if err := checkSourceTables(src, analyzerSteps); err != nil {
+		return fmt.Errorf("%s: %w", sqlitePath, err)
 	}
 	dst, err := pgconn.Open(dsn)
 	if err != nil {
@@ -86,32 +86,9 @@ func run(sqlitePath, usersPath, dsn string, logf func(string, ...interface{})) e
 		return err
 	}
 	if usersPath != "" {
-		if err := copyUsers(usersPath, dsn, logf); err != nil {
+		if err := copyUsers(usersPath, dsn, users.PostgresSchema, logf); err != nil {
 			return err
 		}
 	}
-	return migrate.Run(src, dst, logf)
-}
-
-// copyUsers copies a users.db into the users schema of the Postgres database.
-func copyUsers(path, dsn string, logf func(string, ...interface{})) error {
-	if !fileExists(path) {
-		return fmt.Errorf("users database %s does not exist", path)
-	}
-	src, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dst, err := users.OpenPostgres(dsn, users.PostgresSchema)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	n, err := users.CopyToPostgres(src, dst)
-	if err != nil {
-		return err
-	}
-	logf("%-44s %9d rows", "accounts (users."+users.PostgresSchema+")", n)
-	return nil
+	return copyAnalyzer(src, dst, logf)
 }

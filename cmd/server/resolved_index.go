@@ -322,7 +322,7 @@ func longestStoredResolvedPath(observations []rpObs, rpMap map[int][]*string) ([
 	return bestRP, bestObsID
 }
 
-// fetchResolvedPathsForTx fetches resolved_path from SQLite for all observations
+// fetchResolvedPathsForTx fetches resolved_path from the database for all observations
 // of a transmission. Used for on-demand API responses and eviction cleanup.
 func (s *PacketStore) fetchResolvedPathsForTx(txID int) map[int][]*string {
 	if s.db == nil || s.db.conn == nil {
@@ -539,14 +539,14 @@ func (s *PacketStore) lruDelete(obsID int) {
 // resolvedPubkeysForEvictionBatch fetches resolved pubkeys for multiple txIDs
 // from SQL in a single batched query. Returns a map from txID to unique pubkeys.
 // MUST be called WITHOUT holding s.mu — this is the whole point of the batch approach.
-// Chunks queries to stay under SQLite's 500-parameter limit.
+// Chunks queries to keep each statement's parameter list bounded.
 func (s *PacketStore) resolvedPubkeysForEvictionBatch(txIDs []int) map[int][]string {
 	result := make(map[int][]string, len(txIDs))
 	if len(txIDs) == 0 || s.db == nil || s.db.conn == nil {
 		return result
 	}
 
-	const chunkSize = 499 // SQLite SQLITE_MAX_VARIABLE_NUMBER default is 999; stay well under
+	const chunkSize = 499
 	for start := 0; start < len(txIDs); start += chunkSize {
 		end := start + chunkSize
 		if end > len(txIDs) {

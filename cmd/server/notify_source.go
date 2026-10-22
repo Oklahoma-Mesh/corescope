@@ -114,8 +114,8 @@ func notifyObserversFrom(list []Observer) []notifyObserver {
 	return out
 }
 
-// notifyNodeChunk bounds the IN list of one query, far below SQLite's
-// variable limit.
+// notifyNodeChunk bounds the IN list of one query, far below Postgres's
+// bind-parameter limit.
 const notifyNodeChunk = 500
 
 const notifyNodeCols = `SELECT public_key, COALESCE(name, ''), COALESCE(role, ''), COALESCE(last_seen, ''), battery_mv, COALESCE(foreign_advert, 0) FROM nodes`

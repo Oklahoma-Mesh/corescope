@@ -9,35 +9,10 @@ import (
 	"github.com/meshcore-analyzer/store/clientrx"
 )
 
-// rxSQLiteDDL is client_receptions and client_observers as cmd/ingestor
-// creates them, plus the nodes columns the leaderboard joins.
-const rxSQLiteDDL = `
-CREATE TABLE client_receptions (
-	id            INTEGER PRIMARY KEY AUTOINCREMENT,
-	rx_pubkey     TEXT NOT NULL,
-	heard_key     TEXT NOT NULL,
-	heard_keylen  INTEGER NOT NULL,
-	rssi          INTEGER,
-	snr           REAL,
-	lat           REAL NOT NULL,
-	lon           REAL NOT NULL,
-	pos_acc_m     REAL,
-	rx_at         TEXT NOT NULL,
-	ingested_at   TEXT NOT NULL,
-	src           TEXT NOT NULL,
-	UNIQUE(rx_pubkey, heard_key, rx_at)
-);
-CREATE INDEX idx_client_recept_heard_geo ON client_receptions(heard_key, heard_keylen, lat, lon);
-CREATE INDEX idx_client_recept_latlon ON client_receptions(lat, lon);
-CREATE INDEX idx_client_recept_rxat ON client_receptions(rx_at);
-CREATE TABLE client_observers (pubkey TEXT PRIMARY KEY, name TEXT, last_seen TEXT);
-CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);
-`
-
 var rxPostgresDDL = clientrx.PostgresReceptionsDDL + `CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`
 
 func eachRxBackend(t *testing.T, fn func(t *testing.T, b backend)) {
-	eachBackend(t, rxSQLiteDDL, rxPostgresDDL, fn)
+	eachBackend(t, rxPostgresDDL, fn)
 }
 
 func rec(rx, heard string, lat, lon float64, at string) *clientrx.Reception {
@@ -216,40 +191,6 @@ func TestRxUpsertObserverAndPrune(t *testing.T) {
 		rows.Close()
 		if !equalStrings(names, []string{"aa=new"}) {
 			t.Fatalf("client_observers after prune: %v", names)
-		}
-	})
-}
-
-func TestCopyClientReceptions(t *testing.T) {
-	bothBackends(t, rxSQLiteDDL, rxPostgresDDL, func(t *testing.T, lite, pg backend) {
-		w := clientrx.NewWriter(lite.db, lite.d)
-		r1 := rec("aa", "abcd", 36.1, -95.9, "2026-10-20T10:00:00Z")
-		r1.SNR, r1.RSSI, r1.PosAccM = fp(-3.25), ip(-101), fp(12.5)
-		insertRecs(t, w, r1, rec("bb", "ef01", 36.2, -95.8, "2026-10-20T11:00:00Z"))
-		if err := w.UpsertObserver("aa", "Alpha", "2026-10-20T10:00:00Z"); err != nil {
-			t.Fatal(err)
-		}
-		n, err := clientrx.CopyReceptionsToPostgres(lite.db, pg.db)
-		if err != nil || n != 3 {
-			t.Fatalf("copied %d, %v; want 3", n, err)
-		}
-		box := clientrx.BBox{MinLat: -90, MinLon: -180, MaxLat: 90, MaxLon: 180}
-		a, _ := clientrx.NewReader(lite.db, lite.d).Coverage(clientrx.Filter{BBox: box})
-		bb, _ := clientrx.NewReader(pg.db, pg.d).Coverage(clientrx.Filter{BBox: box})
-		if !reflect.DeepEqual(a, bb) {
-			t.Fatalf("Coverage differs:\nsqlite   %+v\npostgres %+v", a, bb)
-		}
-		var la, lb []clientrx.LeaderRow
-		clientrx.NewReader(lite.db, lite.d).ForEachLeaderRow(context.Background(), "", 10, func(x clientrx.LeaderRow) error { la = append(la, x); return nil })
-		clientrx.NewReader(pg.db, pg.d).ForEachLeaderRow(context.Background(), "", 10, func(x clientrx.LeaderRow) error { lb = append(lb, x); return nil })
-		if !reflect.DeepEqual(la, lb) || len(la) != 2 {
-			t.Fatalf("leader rows differ: %+v vs %+v", la, lb)
-		}
-		// New receptions continue after the copied ids.
-		insertRecs(t, clientrx.NewWriter(pg.db, pg.d), rec("cc", "0102", 1, 1, "2026-10-21T00:00:00Z"))
-		var id int
-		if err := pg.db.QueryRow(`SELECT id FROM client_receptions WHERE rx_pubkey = 'cc'`).Scan(&id); err != nil || id != 3 {
-			t.Fatalf("id after copy = %d, %v; want 3", id, err)
 		}
 	})
 }

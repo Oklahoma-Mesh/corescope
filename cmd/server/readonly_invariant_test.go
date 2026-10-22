@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/meshcore-analyzer/users"
 )
 
 // TestServerSourceHasNoCachedRWCalls enforces issue #1287: after the
@@ -41,7 +43,7 @@ func TestServerSourceHasNoCachedRWCalls(t *testing.T) {
 		//
 		// Writers live in cmd/ingestor: Store.TouchRelayNodes (#1598)
 		// and RunMultibyteCapPersist (#1324, fed by a snapshot the
-		// server publishes via internal/mbcapqueue).
+		// server publishes to mbcap_snapshot, D27).
 		// Shapes are normalised before matching (see nodeTableWritePattern):
 		// optional OR-conflict clause, optional quoting, optional alias.
 		nodeTableWritePattern(`UPDATE(\s+OR\s+\w+)?`, `SET`),
@@ -104,7 +106,7 @@ func TestServerDBHasNoWriteMethods(t *testing.T) {
 		"PurgeStaleObservers",
 		// #738 / one-click geo-prune: the DELETE must live on the
 		// ingestor's *Store. The server's HTTP handler now enqueues a
-		// marker file (see internal/prunequeue); it does not write.
+		// prune_requests row (D27); it does not write measurement data.
 		"DeleteNodesByPubkeys",
 		// #1324 follow-up: PR #903 originally added these to *PacketStore
 		// (not *DB), and they UPDATEd nodes/inactive_nodes from a
@@ -122,8 +124,7 @@ func TestServerDBHasNoWriteMethods(t *testing.T) {
 }
 
 // TestServerDBConnIsReadOnly asserts that the *sql.DB the server opens
-// cannot write. The server opens read-only sessions (D20; mode=ro on
-// SQLite), but before #1283 it routed around that by calling cachedRW(path) to get a
+// cannot write. The server opens read-only sessions (D20), but before #1283 it routed around that by calling cachedRW(path) to get a
 // second RW handle. After the fix, server-side writes are impossible
 // because there is no helper to open a writable connection.
 func TestServerDBConnIsReadOnly(t *testing.T) {
@@ -139,7 +140,7 @@ func TestServerDBConnIsReadOnly(t *testing.T) {
 // onto *PacketStore in cmd/server. Both executed UPDATEs on
 // nodes/inactive_nodes from a mode=ro DB handle — impossible since #1289.
 // After relocation the persistence lives in cmd/ingestor/*Store; the
-// server only publishes a snapshot via internal/mbcapqueue. This test
+// server only publishes a snapshot to mbcap_snapshot (D27). This test
 // fails if a future change re-introduces these methods on *PacketStore.
 func TestPacketStoreHasNoMultibytePersistMethods(t *testing.T) {
 	forbidden := []string{
@@ -186,18 +187,19 @@ func nodeTableWritePattern(verb, trailer string) *regexp.Regexp {
 
 // TestUsersOpenIsTheOnlyServerWritePath pins the single exception to the
 // read-only invariant (user management, opt-in): cmd/server may open a
-// writable store only via users.Open, exactly once, and always passing the
-// measurement DB path as forbidden; or, on Postgres, via users.OpenPostgres,
-// exactly once, always confined to the users schema (its search_path then
-// cannot name the analyzer's tables).
+// writable store only via users.OpenPostgres, exactly once, always confined
+// to the users schema (its search_path then cannot name the analyzer's
+// tables).
 func TestUsersOpenIsTheOnlyServerWritePath(t *testing.T) {
+	if usersSchema != users.PostgresSchema {
+		t.Fatalf("usersSchema = %q; want users.PostgresSchema", usersSchema)
+	}
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ call, want, what string }{
-		{`users\.Open\(`, `users\.Open\(set\.dbPath, measurementDBPath\)`, "users.Open calls with the measurement DB forbidden"},
-		{`users\.OpenPostgres\(`, `users\.OpenPostgres\(dsn, users\.PostgresSchema\)`, "users.OpenPostgres calls confined to users.PostgresSchema"},
+		{`users\.OpenPostgres\(`, `users\.OpenPostgres\(dsn, usersSchema\)`, "users.OpenPostgres calls confined to usersSchema"},
 	} {
 		call, want := regexp.MustCompile(c.call), regexp.MustCompile(c.want)
 		calls, good := 0, 0

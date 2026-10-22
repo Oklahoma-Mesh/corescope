@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +47,8 @@ type MQTTLegacy struct {
 
 // Config holds the ingestor configuration, compatible with the Node.js config.json format.
 type Config struct {
+	// DBPath is the retired SQLite file path: read only so startup can say it
+	// is ignored (Postgres only).
 	DBPath               string                      `json:"dbPath"`
 	MQTT                 *MQTTLegacy                 `json:"mqtt,omitempty"`
 	MQTTSources          []MQTTSource                `json:"mqttSources,omitempty"`
@@ -108,14 +109,14 @@ type Config struct {
 	NeighborEdgesMaxAgeDays int `json:"neighborEdgesMaxAgeDays,omitempty"`
 
 	// IngestBufferSize caps the in-memory queue (number of MQTT messages) held
-	// while the single SQLite writer is blocked by startup migrations/prunes
+	// while the single writer is busy with startup prunes
 	// (#1608). Received messages are drained once the write path is ready.
 	// 0 / unset => default. Bounded memory.
 	IngestBufferSize int `json:"ingestBufferSize,omitempty"`
 
 	// UserManagement is the part of the shared userManagement block the
-	// ingestor reads: where users.db is and whether approved hashtag channels
-	// are decrypted. Everything else in the block belongs to the server.
+	// ingestor reads: whether user management and approved hashtag channels
+	// are on. Everything else in the block belongs to the server.
 	UserManagement *UserManagementConfig `json:"userManagement,omitempty"`
 }
 
@@ -365,33 +366,8 @@ type RuntimeConfig struct {
 	MaxMemoryMB int `json:"maxMemoryMB"`
 }
 
-// DBConfig is the shared SQLite vacuum/maintenance config (#919, #921).
+// DBConfig is the shared config.json "db" section.
 type DBConfig = dbconfig.DBConfig
-
-// IncrementalVacuumPages returns the configured pages per vacuum or 1024 default.
-func (c *Config) IncrementalVacuumPages() int {
-	if c.DB != nil && c.DB.IncrementalVacuumPages > 0 {
-		return c.DB.IncrementalVacuumPages
-	}
-	return 1024
-}
-
-// AnalysisLimit returns the per-index row cap for the planner stats refresh
-// (#2058). A negative setting disables the refresh; zero means unset, matching
-// IncrementalVacuumPages above.
-//
-// 10000 rather than the 400 SQLite's documentation offers: measured on the
-// 9.4 GB staging database, 400 and 1000 leave the channel-query plan exactly as
-// it was, 10000 produces the same plan as an unbounded ANALYZE, and it costs 2.0s
-// against that ANALYZE's 242.9s, both timed warm. The full ladder, and the cold
-// figure that matters at startup, are in Store.RefreshPlannerStats and
-// Store.EnsurePlannerStats.
-func (c *Config) AnalysisLimit() int {
-	if c.DB != nil && c.DB.AnalysisLimit != 0 {
-		return c.DB.AnalysisLimit
-	}
-	return 10000
-}
 
 // ShouldValidateSignatures returns true (default) unless explicitly disabled.
 func (c *Config) ShouldValidateSignatures() bool {
@@ -590,9 +566,6 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	// Env var overrides
-	if v := os.Getenv("DB_PATH"); v != "" {
-		cfg.DBPath = v
-	}
 	if v := os.Getenv("MQTT_BROKER"); v != "" {
 		// Single broker from env â€” create a source
 		topic := os.Getenv("MQTT_TOPIC")
@@ -604,11 +577,6 @@ func LoadConfig(path string) (*Config, error) {
 			Broker: v,
 			Topics: []string{topic},
 		}}
-	}
-
-	// Default DB path
-	if cfg.DBPath == "" {
-		cfg.DBPath = "data/meshcore.db"
 	}
 
 	// Normalize: convert legacy single mqtt config to mqttSources
@@ -687,7 +655,6 @@ const autoRegionKeysDefaultRefreshMinutes = 15
 // UserManagementConfig is the ingestor's view of userManagement.
 type UserManagementConfig struct {
 	Enabled          bool                    `json:"enabled"`
-	DBPath           string                  `json:"dbPath,omitempty"`
 	ChannelProposals *ChannelProposalsConfig `json:"channelProposals,omitempty"`
 }
 
@@ -701,13 +668,13 @@ type ChannelProposalsConfig struct {
 const defaultMaxApprovedChannels = 128
 
 // ApprovedChannelsEnabled reports whether approved hashtag channels from
-// users.db are decrypted: user management and channel proposals both on.
+// the users schema are decrypted: user management and channel proposals both on.
 func (c *Config) ApprovedChannelsEnabled() bool {
 	u := c.UserManagement
 	return u != nil && u.Enabled && u.ChannelProposals != nil && u.ChannelProposals.Enabled
 }
 
-// ApprovedChannelsMax caps the approved keys read from users.db; absent,
+// ApprovedChannelsMax caps the approved keys read from the users schema; absent,
 // zero or negative means the default, as on the server.
 func (c *Config) ApprovedChannelsMax() int {
 	u := c.UserManagement
@@ -715,17 +682,6 @@ func (c *Config) ApprovedChannelsMax() int {
 		return defaultMaxApprovedChannels
 	}
 	return u.ChannelProposals.MaxApproved
-}
-
-// UsersDBPath resolves users.db with the server's rule: userManagement.dbPath,
-// else users.db next to the analyzer database.
-func (c *Config) UsersDBPath() string {
-	if c.UserManagement != nil {
-		if p := strings.TrimSpace(c.UserManagement.DBPath); p != "" {
-			return p
-		}
-	}
-	return filepath.Join(filepath.Dir(c.DBPath), "users.db")
 }
 
 // AutoRegionKeysEnabled reports whether region keys may be derived from

@@ -39,22 +39,18 @@ type Values struct {
 
 // NewWriter prepares the upsert, which runs on every metrics message.
 func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
-	q := `INSERT OR REPLACE INTO observer_metrics (observer_id, timestamp, ` + sampleCols + `)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if d == dialect.Postgres {
-		// INSERT OR REPLACE replaces the whole row, NULLs included, so every
-		// column is taken from the new row rather than merged.
-		q = `INSERT INTO observer_metrics (observer_id, timestamp, ` + sampleCols + `)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (observer_id, timestamp) DO UPDATE SET
-				noise_floor = EXCLUDED.noise_floor,
-				tx_air_secs = EXCLUDED.tx_air_secs,
-				rx_air_secs = EXCLUDED.rx_air_secs,
-				recv_errors = EXCLUDED.recv_errors,
-				battery_mv = EXCLUDED.battery_mv,
-				packets_sent = EXCLUDED.packets_sent,
-				packets_recv = EXCLUDED.packets_recv`
-	}
+	// The new row replaces the whole stored one, NULLs included: every
+	// column is taken from it rather than merged.
+	q := `INSERT INTO observer_metrics (observer_id, timestamp, ` + sampleCols + `)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (observer_id, timestamp) DO UPDATE SET
+			noise_floor = EXCLUDED.noise_floor,
+			tx_air_secs = EXCLUDED.tx_air_secs,
+			rx_air_secs = EXCLUDED.rx_air_secs,
+			recv_errors = EXCLUDED.recv_errors,
+			battery_mv = EXCLUDED.battery_mv,
+			packets_sent = EXCLUDED.packets_sent,
+			packets_recv = EXCLUDED.packets_recv`
 	st, err := db.Prepare(d.Rebind(q))
 	if err != nil {
 		return nil, err
@@ -83,7 +79,7 @@ func (w *Writer) Prune(ex Execer, cutoff string) (int64, error) {
 // Close releases the prepared statement.
 func (w *Writer) Close() error { return w.upsert.Close() }
 
-// nullable turns a nil pointer into an untyped nil so both drivers bind NULL,
+// nullable turns a nil pointer into an untyped nil so the driver binds NULL,
 // and dereferences anything else.
 func nullable[T any](p *T) interface{} {
 	if p == nil {
@@ -92,9 +88,7 @@ func nullable[T any](p *T) interface{} {
 	return *p
 }
 
-// PostgresDDL creates observer_metrics on Postgres with the same columns,
-// key and index the ingestor's SQLite migrations produce. REAL in SQLite is an
-// 8-byte float, hence DOUBLE PRECISION.
+// PostgresDDL creates observer_metrics with its key and index.
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS observer_metrics (
 	observer_id  TEXT NOT NULL,

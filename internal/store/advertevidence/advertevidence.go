@@ -1,22 +1,15 @@
 // Package advertevidence owns advert_route_evidence, the per-transmission
-// record of which advert routes (flood, direct) a transmission was heard by,
-// on both databases: the ingestor's insert, the Postgres schema and the copy.
-// The table is a feed (the server tails it by id), so ids are never reused and
-// a duplicate insert must not consume one. The one-time history backfill is a
-// SQLite migration and is not ported (D16); its progress row is copied so a
-// Postgres database starts with the backfill complete.
+// record of which advert routes (flood, direct) a transmission was heard by:
+// the ingestor's insert and the schema. The table is a feed (the server tails
+// it by id), so ids are never reused and a duplicate insert must not consume
+// one. The one-time history backfill is not ported (D16); its progress row
+// comes across with the data migration (cmd/topostgres), so a migrated
+// database starts with the backfill complete.
 package advertevidence
 
-import (
-	"database/sql"
-
-	"github.com/meshcore-analyzer/store/pgcopy"
-)
-
 // InsertSQL records one evidence bit for a transmission unless it is already
-// recorded. Arguments: tx_id, bit, tx_id, bit. Unlike INSERT OR IGNORE (or ON
-// CONFLICT DO NOTHING on Postgres), a duplicate writes nothing, so it consumes
-// no id. The statement is the same on both databases: Postgres types the
+// recorded. Arguments: tx_id, bit, tx_id, bit. Unlike ON CONFLICT DO NOTHING,
+// a duplicate writes nothing, so it consumes no id. Postgres types the
 // selected placeholders from the target columns.
 const InsertSQL = `INSERT INTO advert_route_evidence(tx_id,bit)
 	SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM advert_route_evidence WHERE tx_id=? AND bit=?)`
@@ -35,26 +28,3 @@ CREATE TABLE IF NOT EXISTS advert_evidence_backfill (
 	obs_cursor BIGINT NOT NULL DEFAULT 0
 );
 `
-
-// CopyToPostgres copies both tables from a SQLite analyzer DB into empty
-// Postgres tables created from PostgresDDL (after transmissions), keeping ids
-// and moving the feed's sequence on. Returns the rows copied.
-func CopyToPostgres(src, dst *sql.DB) (int64, error) {
-	tx, err := dst.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	n, err := pgcopy.Table(src, tx, "advert_route_evidence", "id, tx_id, bit", "iii", "id")
-	if err != nil {
-		return n, err
-	}
-	if err := pgcopy.MoveSequence(tx, "advert_route_evidence", "id"); err != nil {
-		return n, err
-	}
-	m, err := pgcopy.Table(src, tx, "advert_evidence_backfill", "id, tx_cursor, obs_cursor", "iii", "id")
-	if err != nil {
-		return n + m, err
-	}
-	return n + m, tx.Commit()
-}

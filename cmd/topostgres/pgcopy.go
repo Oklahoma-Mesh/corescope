@@ -1,7 +1,4 @@
-// Package pgcopy copies tables from a SQLite analyzer DB into Postgres for the
-// one-time data migration (see docs/postgres-migration.md, "Data migration").
-// Storage packages describe their tables; this package moves the rows.
-package pgcopy
+package main
 
 import (
 	"database/sql"
@@ -9,48 +6,77 @@ import (
 	"strings"
 )
 
-// Table copies every row of table from src into the same-named Postgres table
-// inside tx. cols is the column list, used for both the SELECT and the INSERT;
-// kinds has one letter per column: 's' text, 'i' integer, 'f' float, every one
-// nullable. Rows are read in orderBy order. Returns the rows copied.
-func Table(src *sql.DB, tx *sql.Tx, table, cols, kinds, orderBy string) (int64, error) {
-	return TableAs(src, tx, table, cols, cols, kinds, orderBy)
+// table is one table's copy: SQLite select expressions and Postgres columns,
+// position for position (selects empty means the same as cols), with one kind
+// letter per column: 's' text, 'i' integer, 'f' float, every one nullable.
+// Rows are read in order (a SQLite ORDER BY). identity, if set, is the
+// Postgres identity column whose sequence the copy moves past the copied
+// values. An optional table is copied only when the source has it: older
+// databases may lack it.
+type table struct {
+	name, selects, cols, kinds, order, identity string
+	optional                                    bool
 }
 
-// TableAs is Table with separate SQLite select expressions and Postgres
-// columns, position for position: e.g. selecting SQLite's implicit "rowid"
-// into Postgres's explicit "idx" (D9).
-func TableAs(src *sql.DB, tx *sql.Tx, table, selectExprs, cols, kinds, orderBy string) (int64, error) {
-	if n := len(strings.Split(cols, ",")); n != len(kinds) || n != len(strings.Split(selectExprs, ",")) {
-		return 0, fmt.Errorf("%s: %d columns, %d select expressions, %d kinds", table, n, len(strings.Split(selectExprs, ",")), len(kinds))
+func (t table) sourceSelects() string {
+	if t.selects == "" {
+		return t.cols
 	}
-	if err := checkKinds(tx, table, cols, kinds); err != nil {
+	return t.selects
+}
+
+// targetOrder is order on the Postgres side, where SQLite's implicit rowid
+// is the identity column it was copied into (D9).
+func (t table) targetOrder() string {
+	if t.order == "rowid" {
+		return t.identity
+	}
+	return t.order
+}
+
+// copyTable copies every row of t from src into the same-named Postgres
+// table inside tx, then moves its identity sequence on. Returns the rows
+// copied.
+func copyTable(src *sql.DB, tx *sql.Tx, t table) (int64, error) {
+	n, err := copyRows(src, tx, t)
+	if err != nil || t.identity == "" {
+		return n, err
+	}
+	return n, moveSequence(tx, t.name, t.identity)
+}
+
+func copyRows(src *sql.DB, tx *sql.Tx, t table) (int64, error) {
+	sel := t.sourceSelects()
+	if n := len(strings.Split(t.cols, ",")); n != len(t.kinds) || n != len(strings.Split(sel, ",")) {
+		return 0, fmt.Errorf("%s: %d columns, %d select expressions, %d kinds", t.name, n, len(strings.Split(sel, ",")), len(t.kinds))
+	}
+	if err := checkKinds(tx, t.name, t.cols, t.kinds); err != nil {
 		return 0, err
 	}
-	rows, err := src.Query("SELECT " + selectExprs + " FROM " + table + " ORDER BY " + orderBy)
+	rows, err := src.Query("SELECT " + sel + " FROM " + t.name + " ORDER BY " + t.order)
 	if err != nil {
-		return 0, fmt.Errorf("%s: read sqlite: %w", table, err)
+		return 0, fmt.Errorf("%s: read sqlite: %w", t.name, err)
 	}
 	defer rows.Close()
-	ins, err := tx.Prepare("INSERT INTO " + table + " (" + cols + ") VALUES (" + dollarList(len(kinds)) + ")")
+	ins, err := tx.Prepare("INSERT INTO " + t.name + " (" + t.cols + ") VALUES (" + dollarList(len(t.kinds)) + ")")
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w", table, err)
+		return 0, fmt.Errorf("%s: %w", t.name, err)
 	}
 	defer ins.Close()
-	scan := scanNullable(kinds)
+	scan := scanNullable(t.kinds)
 	var n int64
 	for rows.Next() {
 		vals, err := scan(rows)
 		if err != nil {
-			return n, fmt.Errorf("%s: read sqlite row: %w", table, err)
+			return n, fmt.Errorf("%s: read sqlite row: %w", t.name, err)
 		}
 		if _, err := ins.Exec(vals...); err != nil {
-			return n, fmt.Errorf("%s: insert row %d: %w", table, n+1, err)
+			return n, fmt.Errorf("%s: insert row %d: %w", t.name, n+1, err)
 		}
 		n++
 	}
 	if err := rows.Err(); err != nil {
-		return n, fmt.Errorf("%s: %w", table, err)
+		return n, fmt.Errorf("%s: %w", t.name, err)
 	}
 	return n, nil
 }
@@ -99,10 +125,10 @@ func checkKinds(tx *sql.Tx, table, cols, kinds string) error {
 	return nil
 }
 
-// MoveSequence moves table's identity sequence on column past the highest
+// moveSequence moves table's identity sequence on column past the highest
 // copied value, so new rows do not collide. An empty table leaves it so the
 // first row gets 1.
-func MoveSequence(tx *sql.Tx, table, column string) error {
+func moveSequence(tx *sql.Tx, table, column string) error {
 	_, err := tx.Exec(fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', '%s'),
 		COALESCE(MAX(%s), 1), MAX(%s) IS NOT NULL) FROM %s`, table, column, column, column, table))
 	if err != nil {

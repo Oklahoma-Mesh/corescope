@@ -4,7 +4,7 @@
 #  - Pull requests: image build only (the Dockerfile compiles server, ingestor, decrypt). Nothing is pushed.
 #  - Push to main: same, then push git.witgaming.net/tyler/corescope:main-<sha7>-<UTC ts>;
 #    Flux deploys it to corescope-dev.tulsa-mesh.com (kubes apps/tulsa-mesh/corescope-dev.yaml).
-# The Go test suites run on the dev box before every push to main (they need Postgres + cgo).
+# The Go test suites run on the dev box before every push to main (they need Postgres).
 name: build
 on:
   pull_request:

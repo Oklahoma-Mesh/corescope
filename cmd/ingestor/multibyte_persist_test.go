@@ -5,15 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/meshcore-analyzer/mbcapqueue"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // publishMbcap stores snap the way the server publishes it: the
-// mbcap_snapshot table on Postgres (D27).
-func publishMbcap(t *testing.T, s *Store, snap mbcapqueue.Snapshot) {
+// mbcap_snapshot table (D27).
+func publishMbcap(t *testing.T, s *Store, snap []mbcapEntry) {
 	t.Helper()
-	entries, err := json.Marshal(snap.Entries)
+	entries, err := json.Marshal(snap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +25,7 @@ func publishMbcap(t *testing.T, s *Store, snap mbcapqueue.Snapshot) {
 // invariant from #1289 + #1322 + #1324 follow-up: the multi-byte
 // capability columns (multibyte_sup / multibyte_evidence) on
 // nodes / inactive_nodes MUST be written by the ingestor, NEVER by the
-// read-only server. The server publishes a snapshot file via
+// read-only server. The server publishes a snapshot in
 // the mbcap_snapshot table; the ingestor's maintenance loop applies it here.
 //
 // Pre-relocation (PR #1324 as-shipped), the server held a write handle
@@ -53,11 +52,11 @@ func TestRunMultibyteCapPersist_AppliesSnapshot(t *testing.T) {
 		t.Fatalf("seed cc33: %v", err)
 	}
 
-	snap := mbcapqueue.Snapshot{Entries: []mbcapqueue.Entry{
+	snap := []mbcapEntry{
 		{PublicKey: "aa11", Status: "confirmed", Evidence: "advert"},
 		{PublicKey: "bb22", Status: "suspected", Evidence: "path"},
 		{PublicKey: "cc33", Status: "unknown"}, // must NOT overwrite
-	}}
+	}
 	publishMbcap(t, store, snap)
 
 	stats, err := store.RunMultibyteCapPersist()
@@ -139,10 +138,10 @@ func TestRunMultibyteCapPersist_RoundTrip(t *testing.T) {
 		VALUES ('ee55', 'Echo', 'companion', '2025-12-01T00:00:00Z', 0, NULL)`); err != nil {
 		t.Fatalf("seed inactive: %v", err)
 	}
-	snap := mbcapqueue.Snapshot{Entries: []mbcapqueue.Entry{
+	snap := []mbcapEntry{
 		{PublicKey: "dd44", Status: "confirmed", Evidence: "advert"},
 		{PublicKey: "ee55", Status: "suspected", Evidence: "path"},
-	}}
+	}
 	publishMbcap(t, store, snap)
 	if _, err := store.RunMultibyteCapPersist(); err != nil {
 		t.Fatalf("RunMultibyteCapPersist: %v", err)
@@ -243,10 +242,10 @@ func TestRunMultibyteCapPersist_PreservesConfirmedOnUnknown(t *testing.T) {
 	}
 
 	// Snapshot has only "unknown" entries for both — must skip both.
-	snap := mbcapqueue.Snapshot{Entries: []mbcapqueue.Entry{
+	snap := []mbcapEntry{
 		{PublicKey: "gg77", Status: "unknown"},
 		{PublicKey: "hh88", Status: "unknown"},
-	}}
+	}
 	publishMbcap(t, store, snap)
 
 	stats, err := store.RunMultibyteCapPersist()

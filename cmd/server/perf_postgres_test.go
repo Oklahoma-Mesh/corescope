@@ -31,14 +31,17 @@ func TestPerfReportsPostgresDatabase(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 	var body struct {
-		Sqlite   *SqliteStats   `json:"sqlite"`
 		Database *DatabaseStats `json:"database"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Sqlite != nil {
-		t.Errorf("sqlite block on Postgres: %+v", body.Sqlite)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["sqlite"]; ok {
+		t.Errorf("sqlite block in /api/perf: %s", keys["sqlite"])
 	}
 	db := body.Database
 	if db == nil {
@@ -63,7 +66,7 @@ func TestPerfReportsPostgresDatabase(t *testing.T) {
 	}
 }
 
-func TestPerfSqliteEndpointIsNotFoundOnPostgres(t *testing.T) {
+func TestPerfSqliteEndpointIsGone(t *testing.T) {
 	router := postgresPerfRouter(t)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest("GET", "/api/perf/sqlite", nil))

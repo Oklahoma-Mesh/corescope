@@ -5,7 +5,7 @@ import "testing"
 func TestPostgresDSN(t *testing.T) {
 	t.Setenv(PostgresEnv, "")
 	if got := PostgresDSN(nil); got != "" {
-		t.Fatalf("nil config: %q, want SQLite", got)
+		t.Fatalf("nil config: %q, want none", got)
 	}
 	c := &DBConfig{Postgres: "postgres://from-config/db"}
 	if got := PostgresDSN(c); got != c.Postgres {

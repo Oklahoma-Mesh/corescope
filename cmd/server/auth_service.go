@@ -1,9 +1,9 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +28,7 @@ type authService struct {
 	companion   *rateLimiter // companion challenge + link, per IP and per user
 
 	// approved is the snapshot of approved hashtag channel names, filled at
-	// construction and reloaded from users.db after every proposal decision.
+	// construction and reloaded from the store after every proposal decision.
 	// approvedMu serialises the reloads so an older read never replaces a
 	// newer one.
 	approvedMu sync.Mutex
@@ -60,28 +60,30 @@ func newAuthService(set *userMgmtSettings, st *users.Store, m mailer.Mailer) *au
 	return a
 }
 
+// usersSchema is the Postgres schema the accounts live in (D24). A variable
+// only so tests can use a schema of their own.
+var usersSchema = users.PostgresSchema
+
 // initUserManagement builds s.auth when the feature is on. Call it after
-// NewServer and before RegisterRoutes. measurementDBPath is passed to
-// users.Open as a forbidden path, so users.db can never be the analyzer DB.
-func (s *Server) initUserManagement(measurementDBPath string) error {
+// NewServer and before RegisterRoutes. The accounts live in usersSchema of
+// the analyzer's Postgres database, through a pool of their own that cannot
+// name the analyzer's tables.
+func (s *Server) initUserManagement() error {
 	if !s.cfg.UserManagementEnabled() {
 		if s.cfg.ClientRxRequireLinkedCompanionSet() {
 			log.Printf("[users] clientRxCoverage.requireLinkedCompanion is set but userManagement is off: the setting is ignored")
 		}
 		return nil
 	}
-	set, err := resolveUserManagement(s.cfg.UserManagement, measurementDBPath, os.Getenv)
+	set, err := resolveUserManagement(s.cfg.UserManagement, os.Getenv)
 	if err != nil {
 		return err
 	}
-	// Accounts live beside the analyzer tables when those are on Postgres,
-	// in their own schema; otherwise in users.db.
-	var st *users.Store
-	if dsn := dbconfig.PostgresDSN(s.cfg.DB); dsn != "" {
-		st, err = users.OpenPostgres(dsn, users.PostgresSchema)
-	} else {
-		st, err = users.Open(set.dbPath, measurementDBPath)
+	dsn := dbconfig.PostgresDSN(s.cfg.DB)
+	if dsn == "" {
+		return errors.New("userManagement needs the Postgres database: set db.postgres or " + dbconfig.PostgresEnv)
 	}
+	st, err := users.OpenPostgres(dsn, usersSchema)
 	if err != nil {
 		return err
 	}
@@ -114,7 +116,7 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 	return nil
 }
 
-// closeUserManagement stops the janitor and closes users.db. Safe when off.
+// closeUserManagement stops the janitor and closes the store. Safe when off.
 func (s *Server) closeUserManagement() {
 	if s.auth == nil {
 		return
@@ -130,8 +132,8 @@ func (s *Server) closeUserManagement() {
 }
 
 func (a *authService) logStartup() {
-	log.Printf("[users] user management enabled: db=%s, %d config admin(s), webhook=%v",
-		absForLog(a.set.dbPath), len(a.set.adminEmails), a.set.webhookSecret != "")
+	log.Printf("[users] user management enabled: Postgres schema %s, %d config admin(s), webhook=%v",
+		usersSchema, len(a.set.adminEmails), a.set.webhookSecret != "")
 	admins, err := a.st.List(users.ListFilter{Role: users.RoleAdmin})
 	if err != nil {
 		log.Printf("[users] list admins: %v", err)
@@ -189,7 +191,7 @@ func (a *authService) prune() {
 
 func (a *authService) isConfigAdmin(email string) bool { return a.set.adminEmails[email] }
 
-// refreshApproved reloads the approved hashtag channel names from users.db,
+// refreshApproved reloads the approved hashtag channel names from the store,
 // oldest approval first and capped at maxApproved like the ingestor. The
 // mutex spans the read and the store, so concurrent decisions cannot leave
 // an older read in place. A failure is logged and keeps the previous
@@ -231,7 +233,7 @@ func (a *authService) audit(actor *int64, action string, target *int64, detail m
 }
 
 // auditAsync writes an audit row in the background, so neither the write
-// nor a locked users.db delays the response. Best-effort: a failure is
+// nor a locked account table delays the response. Best-effort: a failure is
 // logged by a.audit, and a row is lost if the process stops first.
 func (a *authService) auditAsync(actor *int64, action string, target *int64, detail map[string]string) {
 	a.auditWG.Add(1)
@@ -256,13 +258,4 @@ func (a *authService) invalidateTokens(op string, uid int64, ps ...users.Purpose
 		}
 	}
 	return nil
-}
-
-// absForLog resolves path for a log line, so a relative users.db path shows
-// which file it means; the path as given when it cannot be resolved.
-func absForLog(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		return abs
-	}
-	return path
 }

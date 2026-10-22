@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/dbconfig"
 	"github.com/meshcore-analyzer/mailer"
 	"github.com/meshcore-analyzer/users"
 )
@@ -94,7 +94,7 @@ type notifyFixture struct {
 }
 
 // newNotifyFixture is newAuthFixture with notifications set to ns, a fake
-// analyzer source and one fixed clock for the notifier and users.db.
+// analyzer source and one fixed clock for the notifier and the store.
 // admin@example.org is a config admin.
 func newNotifyFixture(t *testing.T, ns notifySettings) *notifyFixture {
 	t.Helper()
@@ -283,7 +283,7 @@ func TestNotifierRestartAndNewWatchStaySilent(t *testing.T) {
 	if len(f.notifyMails()) != 1 {
 		t.Fatal("no mail for the change")
 	}
-	restarted := newNotifier(f.srv.auth, f.src, f.clk.Now) // the states live in users.db
+	restarted := newNotifier(f.srv.auth, f.src, f.clk.Now) // the states live in the store
 	f.setNode(evPkB, "Bravo", "companion", 48*time.Hour, nil)
 	if _, _, _, err := f.st.AddWatches(pat.me.ID, []string{evPkB}, 0); err != nil {
 		t.Fatal(err)
@@ -319,13 +319,15 @@ func TestNotifierStateWriteFailureSendsNothing(t *testing.T) {
 	f.watcher(t, "pat@example.org", "Pat", evPkA)
 	f.setNode(evPkA, "Alpha", "companion", time.Hour, nil)
 	f.tick()
-	f.execDB(t, `CREATE TRIGGER notify_state_fail BEFORE UPDATE ON notification_state BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+	f.execDB(t, `CREATE FUNCTION notify_state_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'boom'; END $$;
+		CREATE TRIGGER notify_state_fail BEFORE UPDATE ON notification_state FOR EACH ROW EXECUTE FUNCTION notify_state_fail()`)
 	f.clk.Advance(25 * time.Hour)
 	f.tick()
 	if m := f.notifyMails(); len(m) != 0 {
 		t.Fatalf("mailed although the states were not written: %+v", m)
 	}
-	f.execDB(t, `DROP TRIGGER notify_state_fail`)
+	f.execDB(t, `DROP TRIGGER notify_state_fail ON notification_state`)
 	f.tick()
 	if m := f.notifyMails(); len(m) != 1 {
 		t.Fatalf("mails after the write works again = %d; want 1", len(m))
@@ -511,8 +513,8 @@ func TestInitUserManagementStartsTheNotifierOnlyWhenEnabled(t *testing.T) {
 		if on {
 			um.Notifications = &NotificationsConfig{Enabled: true}
 		}
-		srv := &Server{cfg: &Config{UserManagement: um}}
-		if err := srv.initUserManagement(filepath.Join(t.TempDir(), "meshcore.db")); err != nil {
+		srv := &Server{cfg: &Config{UserManagement: um, DB: &dbconfig.DBConfig{Postgres: useTestUsersSchema(t)}}}
+		if err := srv.initUserManagement(); err != nil {
 			t.Fatal(err)
 		}
 		if (srv.auth.notify != nil) != on {
@@ -683,7 +685,7 @@ func TestNotifierGraceWhenStaleAtStartup(t *testing.T) {
 	f := newNotifyFixture(t, defaultNotifySettings())
 	f.watcher(t, "pat@example.org", "Pat", evPkA)
 	f.setNode(evPkA, "Alpha", "companion", time.Hour, nil)
-	f.tick()                                   // baseline: online (states persist in users.db)
+	f.tick()                                   // baseline: online (states persist in the store)
 	f.n = newNotifier(f.n.a, f.src, f.clk.Now) // restart
 	f.clk.Advance(25 * time.Hour)
 	old := f.clk.t.Add(-25 * time.Hour)

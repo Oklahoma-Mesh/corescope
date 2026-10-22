@@ -22,7 +22,7 @@ package main
 //     logging / tests.
 //
 // Concurrency: each chunk acquires s.mu.Lock() ONLY while merging the
-// chunk's rows into store-shared maps. SQLite reads run lock-free so
+// chunk's rows into store-shared maps. Database reads run lock-free so
 // HTTP handlers (which take s.mu.RLock) stay responsive.
 
 import (
@@ -102,7 +102,7 @@ func (s *PacketStore) chunkedLoadInit() {
 
 // StartupLoadDone returns a channel closed once RunStartupLoad has
 // returned: LoadChunked AND the background fill loader are finished,
-// whether they succeeded or not. Nothing more is loaded from SQLite
+// whether they succeeded or not. Nothing more is loaded from the database
 // after it closes. LoadComplete() is not a substitute: it flips at the
 // end of the hot window, before the background fill starts.
 func (s *PacketStore) StartupLoadDone() <-chan struct{} {
@@ -265,7 +265,7 @@ func (s *PacketStore) RunStartupLoad(chunkSize int) error {
 	return nil
 }
 
-// LoadChunked streams transmissions + observations from SQLite into
+// LoadChunked streams transmissions + observations from the database into
 // the in-memory store in id-ordered chunks of `chunkSize` rows. Pass
 // 0 to use the default (10000).
 //
@@ -315,34 +315,22 @@ func (s *PacketStore) LoadChunked(chunkSize int) error {
 		hotCutoffHours = s.hotStartupHours
 	}
 	var hotCutoffStr string
-	var hotCutoffUnix int64
 	if hotCutoffHours > 0 {
 		hotCutoffT := time.Now().UTC().Add(-time.Duration(hotCutoffHours * float64(time.Hour)))
 		hotCutoffStr = hotCutoffT.Format(time.RFC3339)
-		hotCutoffUnix = hotCutoffT.Unix()
-		_ = hotCutoffUnix
+		hotCutoffUnix := hotCutoffT.Unix()
 		// #1690: filter on the denormalized last_seen (effective recency)
 		// rather than first_seen, so long-lived hashes with recent traffic
 		// load on cold-start. first_seen is set once and never updated, so
 		// the prior `t2.first_seen >= cutoff` query loaded only hashes
 		// first-inserted within the window (0.3% of DB on prod).
-		//
-		// Test/legacy DBs without the column (PRAGMA-detected as
-		// hasLastSeen=false) fall back to the legacy first_seen axis to
-		// keep existing fixtures green. Production goes through
-		// dbschema.AssertReady which fail-fasts when the column is
-		// missing — so the fallback is only ever hit in tests.
-		if s.db.hasLastSeen {
-			loadConditions = append(loadConditions, fmt.Sprintf("t2.last_seen >= %d", hotCutoffUnix))
-		} else {
-			loadConditions = append(loadConditions, fmt.Sprintf("t2.first_seen >= '%s'", hotCutoffStr))
-		}
+		loadConditions = append(loadConditions, fmt.Sprintf("t2.last_seen >= %d", hotCutoffUnix))
 	}
 
 	// COUNT honours the same retention/hot-startup filter the chunk
 	// loop applies, so the logged "DB total" matches the rows the
 	// loop will actually walk. Use a `t2` alias to share the WHERE
-	// builder above. If the count fails (e.g. empty DB, locked WAL),
+	// builder above. If the count fails,
 	// fall through with -1 — it's only used for the post-load log line.
 	totalInDB := -1
 	countSQL := "SELECT COUNT(*) FROM transmissions t2"
@@ -377,13 +365,13 @@ func (s *PacketStore) LoadChunked(chunkSize int) error {
 	// 0 silently excluded that row, leaving the page with no
 	// tr[data-hash] and timing out the playwright wait. Legacy Load()
 	// had no id cursor and loaded id=0 unconditionally — we restore
-	// that semantic by starting one below SQLite's minimum rowid (-1).
+	// that semantic by starting one below the minimum id (-1).
 	var cursorID int64 = -1
 
 	// Relay-hop fallback inputs, fetched ONCE before the chunk-query loop.
 	// getCachedNodesAndPM issues its own DB query, so calling it while a
-	// chunk cursor is open would deadlock on a single-connection SQLite
-	// pool. resolved_path is never persisted post-#1287, so scanAndMergeChunk
+	// chunk cursor is open would hold a second pool connection.
+	// resolved_path is never persisted post-#1287, so scanAndMergeChunk
 	// re-resolves relay hops from path_json using these snapshots.
 	// PR #1643 R1 munger #1: cold load uses unique_prefix-only gate, so
 	// the neighbor graph is no longer consulted here (affinity-tier
@@ -398,41 +386,16 @@ func (s *PacketStore) LoadChunked(chunkSize int) error {
 		conds = append(conds, fmt.Sprintf("t2.id > %d", cursorID))
 		whereClause := "WHERE " + strings.Join(conds, " AND ")
 
-		rpCol := ""
-		if s.db.hasResolvedPath {
-			rpCol = ", o.resolved_path"
-		}
-		obsRawHexCol := ""
-		if s.db.hasObsRawHex {
-			obsRawHexCol = ", o.raw_hex"
-		}
-		// #1751: scope_name is on the transmission row, so appending it as the
-		// last selected column is safe regardless of the observation fan-out.
-		scopeNameCol := ""
-		if s.db.hasScopeName {
-			scopeNameCol = ", t.scope_name"
-		}
-
-		var chunkSQL string
-		if s.db.isV3 {
-			chunkSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-					t.payload_type, t.payload_version, t.decoded_json,
-					o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-					o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + obsRawHexCol + rpCol + scopeNameCol + `
-				FROM (SELECT * FROM transmissions t2 ` + whereClause + ` ORDER BY t2.id ASC LIMIT ` + fmt.Sprintf("%d", chunkSize) + `) AS t
-				LEFT JOIN observations o ON o.transmission_id = t.id
-				LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
-				ORDER BY t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
-		} else {
-			chunkSQL = `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
-					t.payload_type, t.payload_version, t.decoded_json,
-					o.id, o.observer_id, o.observer_name, COALESCE(obs.iata, ''), o.direction,
-					o.snr, o.rssi, o.score, o.path_json, o.timestamp` + obsRawHexCol + rpCol + scopeNameCol + `
-				FROM (SELECT * FROM transmissions t2 ` + whereClause + ` ORDER BY t2.id ASC LIMIT ` + fmt.Sprintf("%d", chunkSize) + `) AS t
-				LEFT JOIN observations o ON o.transmission_id = t.id
-				LEFT JOIN observers obs ON obs.id = o.observer_id
-				ORDER BY t.id ASC, o.timestamp DESC`
-		}
+		// #1751: scope_name is on the transmission row, so selecting it is
+		// safe regardless of the observation fan-out.
+		chunkSQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
+				t.payload_type, t.payload_version, t.decoded_json,
+				o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
+				o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex, o.resolved_path, t.scope_name
+			FROM (SELECT * FROM transmissions t2 ` + whereClause + ` ORDER BY t2.id ASC LIMIT ` + fmt.Sprintf("%d", chunkSize) + `) AS t
+			LEFT JOIN observations o ON o.transmission_id = t.id
+			LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+			ORDER BY t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
 		// Acquire before opening the cursor: a feed waiting for the same
 		// connection must never hold this gate while we hold its cursor.
@@ -555,16 +518,7 @@ func (s *PacketStore) scanAndMergeChunk(rows *sql.Rows, relayPM *prefixMap, cold
 	scanArgs := []interface{}{&txID, &rawHex, &hash, &firstSeen, &routeType, &payloadType,
 		&payloadVersion, &decodedJSON,
 		&obsID, &observerID, &observerName, &observerIATA, &direction,
-		&snr, &rssi, &score, &pathJSON, &obsTimestamp}
-	if s.db.hasObsRawHex {
-		scanArgs = append(scanArgs, &obsRawHex)
-	}
-	if s.db.hasResolvedPath {
-		scanArgs = append(scanArgs, &resolvedPathStr)
-	}
-	if s.db.hasScopeName {
-		scanArgs = append(scanArgs, &scopeName)
-	}
+		&snr, &rssi, &score, &pathJSON, &obsTimestamp, &obsRawHex, &resolvedPathStr, &scopeName}
 
 	for rows.Next() {
 		if err := rows.Scan(scanArgs...); err != nil {
@@ -626,7 +580,7 @@ func (s *PacketStore) scanAndMergeChunk(rows *sql.Rows, relayPM *prefixMap, cold
 				RSSI:           nullFloatPtr(rssi),
 				Score:          nullIntPtr(score),
 				PathJSON:       obsPJ,
-				// Raw frames stay in SQLite; hash equality does not imply route
+				// Raw frames stay in the database; hash equality does not imply route
 				// equality. Only compact advert evidence is retained per tx.
 				// Packet-detail queries can read the original observation raw.
 				Timestamp: normalizeTimestamp(nullStrVal(obsTimestamp)),

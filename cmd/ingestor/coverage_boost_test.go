@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -630,12 +629,7 @@ func TestDecryptChannelMessageBadCiphertextHex(t *testing.T) {
 	}
 }
 
-// --- db.go: Checkpoint and LogStats ---
-
-func TestCheckpointDoesNotPanic(t *testing.T) {
-	store := newTestStore(t)
-	store.Checkpoint()
-}
+// --- db.go: LogStats ---
 
 func TestLogStatsDoesNotPanic(t *testing.T) {
 	store := newTestStore(t)
@@ -1003,12 +997,11 @@ func TestHandleMessageStatusNoOrigin(t *testing.T) {
 	}
 }
 
-// --- db.go: OpenPostgresStore creates the schema on a fresh database ---
+// --- db.go: OpenStore creates the schema on a fresh database ---
 
 func TestApplySchemaMigrationsOnFreshDB(t *testing.T) {
 	store := newTestStore(t)
-	// No SQLite migration runs on Postgres (D16), so _migrations stays empty
-	// and the legacy packets_v view is not created; the tables are.
+	// A database is created at the final schema (D16): the tables exist.
 	for _, table := range []string{"observations", "inactive_nodes"} {
 		if !tableExists(t, store, table) {
 			t.Errorf("%s table should exist", table)
@@ -1016,15 +1009,15 @@ func TestApplySchemaMigrationsOnFreshDB(t *testing.T) {
 	}
 }
 
-// Test OpenPostgresStore runs successfully on an existing database (re-open)
+// Test OpenStore runs successfully on an existing database (re-open)
 func TestOpenStoreExistingDB(t *testing.T) {
 	dsn := testStoreDSN(t)
 	for i := 0; i < 2; i++ {
-		s, err := OpenPostgresStore(dsn, filepath.Join(t.TempDir(), "meshcore.db"), 300)
+		s, err := OpenStore(dsn, 300)
 		if err != nil {
 			t.Fatalf("open %d: %v", i+1, err)
 		}
-		s.WaitForAsyncMigrations()
+		s.WaitForBackfills()
 		s.Close()
 	}
 }

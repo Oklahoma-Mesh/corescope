@@ -7,15 +7,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
-	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/advertevidence"
@@ -76,17 +73,13 @@ func (s *DBStats) SnapshotBackfills() map[string]int64 {
 	return out
 }
 
-// Store wraps the SQLite database for packet ingestion.
+// Store wraps the Postgres database for packet ingestion.
 type Store struct {
 	db    *sql.DB
-	path  string // filesystem path to the SQLite DB (used to resolve queue dirs)
 	Stats DBStats
 	// savedGeoFilter is the geo_filter saved in the database, nil until
 	// RefreshGeoFilter finds one (GeoFilter).
 	savedGeoFilter atomic.Pointer[savedGeoFilter]
-	// plannerStatsAt is when RefreshPlannerStats last succeeded in this
-	// process, in Unix nanoseconds (0: not yet).
-	plannerStatsAt atomic.Int64
 
 	// linkedCompanions is the linked-only ingest filter
 	// (linked_companions.go); nil means off.
@@ -100,14 +93,10 @@ type Store struct {
 	nodesWriter              *nodestore.Writer
 	observersWriter          *observerstore.Writer
 	txWriter                 *txstore.Writer
-	dialect                  dialect.Dialect // SQL flavour of db; the zero value is SQLite
-
-	stmtGetLegacyAdvertObservation *sql.Stmt
+	dialect                  dialect.Dialect // always dialect.Postgres; the store packages still take it
 
 	sampleIntervalSec int
 	backfillWg        sync.WaitGroup
-
-	advertEvidenceComplete atomic.Bool // restored from durable migration status
 
 	// prefixIdx holds the prefix → pubkey index used by the
 	// resolved_path writer (#1547). Rebuilt on startup and once per
@@ -138,19 +127,11 @@ const relayTouchDebounce = 5 * time.Minute
 // an extra UPDATE, never a missed one.
 const relayTouchedMaxEntries = 50000
 
-// OpenStore opens or creates a SQLite DB at the given path, applying the
-// v3 schema that is compatible with the Node.js server.
-func OpenStore(dbPath string) (*Store, error) {
-	return OpenStoreWithInterval(dbPath, 300)
-}
-
-// OpenPostgresStore opens a Postgres analyzer database for ingest, creating
-// any missing table (migrate.PostgresSchema). None of the SQLite migrations
-// run: a Postgres database is created at the final schema, empty or copied
-// from a migrated SQLite file (D16). The database must order text byte by
-// byte (D15). dataPath is the configured dbPath: the file handoffs from the
-// server (prunequeue, mbcapqueue) live in its directory.
-func OpenPostgresStore(dsn, dataPath string, sampleIntervalSec int) (*Store, error) {
+// OpenStore opens the Postgres analyzer database for ingest, creating any
+// missing table (migrate.PostgresSchema). A database is created at the final
+// schema, empty or copied from a migrated SQLite file (D16), so there are no
+// migrations to run. The database must order text byte by byte (D15).
+func OpenStore(dsn string, sampleIntervalSec int) (*Store, error) {
 	db, err := pgconn.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening db: %w", err)
@@ -159,8 +140,7 @@ func OpenPostgresStore(dsn, dataPath string, sampleIntervalSec int) (*Store, err
 		db.Close()
 		return nil, fmt.Errorf("pinging db: %w", err)
 	}
-	// One connection, as on SQLite: every write already queues on writerMu,
-	// and the single-connection shape keeps behaviour the same (D7, D11).
+	// One connection: every write already queues on writerMu (D7, D11).
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := pgconn.CheckCollation(db); err != nil {
@@ -171,14 +151,8 @@ func OpenPostgresStore(dsn, dataPath string, sampleIntervalSec int) (*Store, err
 		db.Close()
 		return nil, fmt.Errorf("applying schema: %w", err)
 	}
-	// With no history there is nothing for the advert evidence backfill to
-	// recover; a copied database brings its own (finished) record.
-	if _, err := db.Exec(`INSERT INTO _async_migrations (name, status) VALUES ('advert_route_evidence_v1', 'done') ON CONFLICT DO NOTHING`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("recording the evidence backfill: %w", err)
-	}
 
-	s := &Store{db: db, path: dataPath, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
+	s := &Store{db: db, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
 	if err := s.prepareStatements(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing statements: %w", err)
@@ -186,820 +160,7 @@ func OpenPostgresStore(dsn, dataPath string, sampleIntervalSec int) (*Store, err
 	if err := s.LoadScopeMatchTotals(); err != nil {
 		log.Printf("[regions] restoring scope-match tally: %v", err)
 	}
-	var evidenceStatus string
-	_ = db.QueryRow(`SELECT status FROM _async_migrations WHERE name='advert_route_evidence_v1'`).Scan(&evidenceStatus)
-	s.advertEvidenceComplete.Store(evidenceStatus == "done")
 	return s, nil
-}
-
-// OpenStoreWithInterval opens or creates a SQLite DB with a configurable sample interval.
-func OpenStoreWithInterval(dbPath string, sampleIntervalSec int) (*Store, error) {
-	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("creating data dir: %w", err)
-	}
-
-	db, err := sql.Open("sqlite3", dbschema.WriterDSN(dbPath))
-	if err != nil {
-		return nil, fmt.Errorf("opening db: %w", err)
-	}
-
-	if err := db.Ping(); err != nil {
-		return nil, fmt.Errorf("pinging db: %w", err)
-	}
-
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	log.Printf("SQLite config: busy_timeout=5000ms, max_open_conns=1, max_idle_conns=1, journal=WAL, synchronous=FULL")
-
-	if err := applySchema(db); err != nil {
-		return nil, fmt.Errorf("applying schema: %w", err)
-	}
-
-	// Apply the additional server-originated migrations (now owned by
-	// the ingestor per #1287). Adds the indexes/columns that used to live
-	// in cmd/server/ensure_*.go: server now ASSERTS these exist.
-	if err := dbschema.Apply(db, log.Printf); err != nil {
-		return nil, fmt.Errorf("dbschema.Apply: %w", err)
-	}
-
-	s := &Store{db: db, path: dbPath, sampleIntervalSec: sampleIntervalSec}
-	if err := s.prepareStatements(); err != nil {
-		return nil, fmt.Errorf("preparing statements: %w", err)
-	}
-
-	// Continue the scope-match tally from where the previous process left
-	// off. Not fatal: a tally that cannot be read costs an observability
-	// number, and refusing to ingest over it would be the worse trade.
-	if err := s.LoadScopeMatchTotals(); err != nil {
-		log.Printf("[regions] restoring scope-match tally: %v", err)
-	}
-
-	// Schedule async migrations. These must NOT block boot. See
-	// async_migration.go for the convention.
-	// PREFLIGHT: async=true reason="composite index build on observations (1.9M+ rows in prod) — converted from sync after v3.8.3"
-	var idxDone int
-	if s.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'obs_observer_ts_idx_v1'").Scan(&idxDone) != nil {
-		if err := s.RunAsyncMigration(context.Background(), "obs_observer_ts_idx_v1",
-			func(ctx context.Context, d *sql.DB) error {
-				log.Println("[migration/async] Building (observer_idx, timestamp) composite index on observations...")
-				if _, err := d.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_observations_observer_idx_timestamp ON observations(observer_idx, timestamp)`); err != nil {
-					return err
-				}
-				if _, err := d.ExecContext(ctx, `INSERT OR IGNORE INTO _migrations (name) VALUES ('obs_observer_ts_idx_v1')`); err != nil {
-					return err
-				}
-				log.Println("[migration/async] observations(observer_idx, timestamp) index created")
-				return nil
-			}); err != nil {
-			log.Printf("[migration/async] scheduling obs_observer_ts_idx_v1 failed: %v", err)
-		}
-	}
-
-	// #1690: backfill transmissions.last_seen from MAX(observations.timestamp)
-	// per transmission. The column is added inline by dbschema.Apply (cheap
-	// metadata-only ALTER); the populate query is potentially expensive
-	// (full obs scan + group) so we run it async. Subsequent observation
-	// inserts maintain the column inline (see InsertTransmission below).
-	// PREFLIGHT: async=true reason="full-table backfill JOIN (1.9M+ obs × 86k+ tx in prod) — must not block ingestor boot"
-	if err := s.RunAsyncMigration(context.Background(), "tx_last_seen_backfill_v1",
-		func(ctx context.Context, d *sql.DB) error {
-			log.Println("[migration/async] Backfilling transmissions.last_seen from MAX(observations.timestamp)...")
-			res, err := d.ExecContext(ctx, `
-				UPDATE transmissions
-				SET last_seen = COALESCE((
-					SELECT MAX(timestamp) FROM observations WHERE transmission_id = transmissions.id
-				), last_seen)
-				WHERE last_seen = 0
-			`)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			log.Printf("[migration/async] transmissions.last_seen backfill complete: %d rows updated", n)
-			return nil
-		}); err != nil {
-		log.Printf("[migration/async] scheduling tx_last_seen_backfill_v1 failed: %v", err)
-	}
-
-	// A missing/failed completion lookup leaves preservation enabled. This
-	// lifecycle state is restored on restart, independently of main's startup.
-	var evidenceStatus string
-	_ = db.QueryRow(`SELECT status FROM _async_migrations WHERE name='advert_route_evidence_v1'`).Scan(&evidenceStatus)
-	s.advertEvidenceComplete.Store(evidenceStatus == "done")
-	// The observation_hops backfill is deliberately NOT scheduled here; see
-	// ScheduleObservationHopsBackfill (called from main once ingest is live).
-
-	return s, nil
-}
-
-func applySchema(db *sql.DB) error {
-	// auto_vacuum=INCREMENTAL is set via DSN pragma (must be before journal_mode).
-	// Logging of current mode is handled by CheckAutoVacuum — no duplicate log here.
-
-	schema := `
-		CREATE TABLE IF NOT EXISTS nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT,
-			role TEXT,
-			lat REAL,
-			lon REAL,
-			last_seen TEXT,
-			first_seen TEXT,
-			advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER,
-			temperature_c REAL,
-			foreign_advert INTEGER DEFAULT 0
-		);
-
-		CREATE TABLE IF NOT EXISTS scope_match_totals (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			since_unix INTEGER NOT NULL,
-			unique_matches INTEGER NOT NULL,
-			explicit_over_derived INTEGER NOT NULL,
-			ambiguous INTEGER NOT NULL,
-			none_matches INTEGER NOT NULL,
-			updated_unix INTEGER NOT NULL
-		);
-
-		CREATE TABLE IF NOT EXISTS observers (
-			id TEXT PRIMARY KEY,
-			name TEXT,
-			iata TEXT,
-			last_seen TEXT,
-			first_seen TEXT,
-			packet_count INTEGER DEFAULT 0,
-			model TEXT,
-			firmware TEXT,
-			client_version TEXT,
-			radio TEXT,
-			battery_mv INTEGER,
-			uptime_secs INTEGER,
-			noise_floor REAL,
-			inactive INTEGER DEFAULT 0,
-			last_packet_at TEXT DEFAULT NULL,
-			clock_skew_seconds INTEGER DEFAULT NULL,
-			clock_skew_count_24h INTEGER DEFAULT 0,
-			clock_last_naive_at TEXT DEFAULT NULL,
-			can_relay INTEGER DEFAULT 1,
-			can_relay_seen INTEGER DEFAULT 0
-		);
-
-		CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes(last_seen);
-		CREATE INDEX IF NOT EXISTS idx_observers_last_seen ON observers(last_seen);
-
-		CREATE TABLE IF NOT EXISTS inactive_nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT,
-			role TEXT,
-			lat REAL,
-			lon REAL,
-			last_seen TEXT,
-			first_seen TEXT,
-			advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER,
-			temperature_c REAL,
-			foreign_advert INTEGER DEFAULT 0
-		);
-
-		CREATE INDEX IF NOT EXISTS idx_inactive_nodes_last_seen ON inactive_nodes(last_seen);
-
-		CREATE TABLE IF NOT EXISTS transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			payload_version INTEGER,
-			decoded_json TEXT,
-			from_pubkey TEXT,
-			last_seen INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT DEFAULT (datetime('now')),
-			code1 TEXT,
-			code2 TEXT
-		);
-
-		CREATE INDEX IF NOT EXISTS idx_transmissions_hash ON transmissions(hash);
-		CREATE INDEX IF NOT EXISTS idx_transmissions_first_seen ON transmissions(first_seen);
-		CREATE INDEX IF NOT EXISTS idx_transmissions_payload_type ON transmissions(payload_type);
-		-- idx_tx_code1 is created by the transport_codes_v1 migration below,
-		-- after the ALTER runs — same reasoning as idx_transmissions_from_pubkey
-		-- and idx_tx_last_seen_zero above: a legacy DB (table-exists,
-		-- column-missing) would trip on this CREATE INDEX referencing code1
-		-- before the column exists, since CREATE TABLE IF NOT EXISTS is a
-		-- no-op against a pre-existing table.
-		-- idx_transmissions_from_pubkey is created by the from_pubkey_v1
-		-- migration after the column is added on legacy DBs (#1143).
-		-- idx_tx_last_seen_zero (partial, WHERE last_seen=0) is created by
-		-- dbschema.Apply after ensuring the last_seen column exists (#1690,
-		-- partial-index swap #1740) — keep it OUT of this base schema block
-		-- so legacy DBs (table-exists, column-missing) don't trip on the
-		-- CREATE INDEX before the ALTER runs.
-
-		-- Mobile client RX coverage: a roaming companion = a mobile observer
-		-- with a moving GPS position, so it gets its own table rather than
-		-- observations (which assumes a fixed observer/location).
-		CREATE TABLE IF NOT EXISTS client_receptions (
-			id            INTEGER PRIMARY KEY AUTOINCREMENT,
-			rx_pubkey     TEXT NOT NULL,
-			heard_key     TEXT NOT NULL,
-			heard_keylen  INTEGER NOT NULL,
-			rssi          INTEGER,
-			snr           REAL,
-			lat           REAL NOT NULL,
-			lon           REAL NOT NULL,
-			pos_acc_m     REAL,
-			rx_at         TEXT NOT NULL,
-			ingested_at   TEXT NOT NULL,
-			src           TEXT NOT NULL,
-			UNIQUE(rx_pubkey, heard_key, rx_at)
-		);
-		-- Coverage queries filter by bbox AND match the heard node either by full
-		-- key (heard_keylen=32 AND heard_key=?) or by 2-3 byte prefix. The composite
-		-- (heard_key, heard_keylen, lat, lon) serves the heard_key-equality seek and
-		-- carries lat/lon so the bbox range is satisfied from the index; it also
-		-- supersedes the old single-column heard_key index. idx_client_recept_latlon
-		-- lets the planner instead drive from a selective bbox. (#5, #18)
-		CREATE INDEX IF NOT EXISTS idx_client_recept_heard_geo ON client_receptions(heard_key, heard_keylen, lat, lon);
-		CREATE INDEX IF NOT EXISTS idx_client_recept_latlon ON client_receptions(lat, lon);
-		-- rx_at backs both the retention reaper (DELETE WHERE rx_at < ?) and the
-		-- leaderboard, which range-scans WHERE rx_at >= ? and aggregates per
-		-- rx_pubkey in Go (see rxLeaderboard's frontier-weighted scoring). Without
-		-- this index either would full-scan the table under the writer lock
-		-- (verified by an EXPLAIN test). A dedicated rx_pubkey index stays
-		-- redundant — the leaderboard no longer groups by rx_pubkey in SQL.
-		CREATE INDEX IF NOT EXISTS idx_client_recept_rxat ON client_receptions(rx_at);
-		DROP INDEX IF EXISTS idx_client_recept_rxpk;
-
-		-- Self-reported name of each mobile client (companion), from the SELF_INFO
-		-- name the app sends as "origin". Lets the leaderboard show a name even
-		-- when the companion never advertised (so it isn't in the nodes table).
-		CREATE TABLE IF NOT EXISTS client_observers (
-			pubkey    TEXT PRIMARY KEY,
-			name      TEXT,
-			last_seen TEXT
-		);
-
-		-- Diagnostic RF observations from mobile clients. Unlike client_receptions
-		-- this holds EVERY decodable packet, attributable or not, so it must never
-		-- be used for coverage. pkt_hash is ComputeContentHash() — identical to
-		-- transmissions.hash — so dark-traffic queries are a plain equality join.
-		CREATE TABLE IF NOT EXISTS client_rx_observations (
-			id            INTEGER PRIMARY KEY AUTOINCREMENT,
-			rx_pubkey     TEXT NOT NULL,
-			rx_at         TEXT NOT NULL,
-			ingested_at   TEXT NOT NULL,
-			pkt_hash      TEXT NOT NULL,
-			route_type    INTEGER NOT NULL,
-			payload_type  INTEGER NOT NULL,
-			code1         TEXT,
-			code2         TEXT,
-			scope_name    TEXT,
-			hash_size     INTEGER NOT NULL,
-			hop_count     INTEGER NOT NULL,
-			path_json     TEXT,
-			forwarder     TEXT,
-			snr           REAL,
-			rssi          INTEGER,
-			lat           REAL NOT NULL,
-			lon           REAL NOT NULL,
-			pos_acc_m     REAL,
-			UNIQUE(rx_pubkey, pkt_hash, rx_at)
-		);
-		CREATE INDEX IF NOT EXISTS idx_cro_prune     ON client_rx_observations(rx_at);
-		CREATE INDEX IF NOT EXISTS idx_cro_hash      ON client_rx_observations(pkt_hash, rx_at);
-		CREATE INDEX IF NOT EXISTS idx_cro_forwarder ON client_rx_observations(forwarder, rx_at);
-		CREATE INDEX IF NOT EXISTS idx_cro_scope     ON client_rx_observations(scope_name, rx_at);
-
-		-- RF environment samples from mobile clients: radio counters paired with
-		-- a GPS point. Absolutes only — deltas are computed at query time, and a
-		-- decrease in uptime_secs (reboot) or any counter (wrap) breaks the chain.
-		CREATE TABLE IF NOT EXISTS client_rf_samples (
-			id           INTEGER PRIMARY KEY AUTOINCREMENT,
-			rx_pubkey    TEXT NOT NULL,
-			sampled_at   TEXT NOT NULL,
-			ingested_at  TEXT NOT NULL,
-			lat          REAL NOT NULL,
-			lon          REAL NOT NULL,
-			pos_acc_m    REAL,
-			stationary   INTEGER NOT NULL DEFAULT 0,
-			uptime_secs  INTEGER NOT NULL,
-			battery_mv   INTEGER,
-			queue_len    INTEGER,
-			errors       INTEGER,
-			noise_floor  INTEGER,
-			last_rssi    INTEGER,
-			last_snr     REAL,
-			tx_air_secs  INTEGER,
-			rx_air_secs  INTEGER,
-			recv         INTEGER,
-			sent         INTEGER,
-			flood_rx     INTEGER,
-			direct_rx    INTEGER,
-			flood_tx     INTEGER,
-			direct_tx    INTEGER,
-			recv_errors  INTEGER,
-			UNIQUE(rx_pubkey, sampled_at)
-		);
-		CREATE INDEX IF NOT EXISTS idx_crf_prune ON client_rf_samples(sampled_at);
-		CREATE INDEX IF NOT EXISTS idx_crf_track ON client_rf_samples(rx_pubkey, sampled_at);
-
-		-- Declared region lists reported by repeaters via ANON_REQ_TYPE_REGIONS.
-		-- Observations, never state: "current" is the greatest observed_at for a
-		-- target, NOT the greatest ingested_at — a drive buffered offline can
-		-- arrive days late and must not overwrite a fresher reading.
-		CREATE TABLE IF NOT EXISTS node_declared_regions (
-			id             INTEGER PRIMARY KEY AUTOINCREMENT,
-			target         TEXT NOT NULL,
-			rx_pubkey      TEXT NOT NULL,
-			observed_at    TEXT NOT NULL,
-			ingested_at    TEXT NOT NULL,
-			regions_csv    TEXT NOT NULL,
-			truncated      INTEGER NOT NULL DEFAULT 0,
-			lat            REAL,
-			lon            REAL,
-			pos_acc_m      REAL,
-			repeater_clock INTEGER,
-			UNIQUE(target, rx_pubkey, observed_at)
-		);
-		CREATE INDEX IF NOT EXISTS idx_ndr_target ON node_declared_regions(target, observed_at);
-		CREATE INDEX IF NOT EXISTS idx_ndr_prune  ON node_declared_regions(observed_at);
-
-		-- Node names reported by repeaters themselves via ANON_REQ_TYPE_OWNER,
-		-- asked by a mobile companion for a node this instance had no name for.
-		-- Observations, never state, like node_declared_regions: "current" is the
-		-- greatest observed_at for a target. The server falls back to it when
-		-- nodes has no name (cmd/server/client_names.go).
-		CREATE TABLE IF NOT EXISTS client_node_names (
-			id             INTEGER PRIMARY KEY AUTOINCREMENT,
-			target         TEXT NOT NULL,
-			rx_pubkey      TEXT NOT NULL,
-			observed_at    TEXT NOT NULL,
-			ingested_at    TEXT NOT NULL,
-			name           TEXT NOT NULL,
-			lat            REAL,
-			lon            REAL,
-			pos_acc_m      REAL,
-			repeater_clock INTEGER,
-			UNIQUE(target, rx_pubkey, observed_at)
-		);
-		CREATE INDEX IF NOT EXISTS idx_cnn_target ON client_node_names(target, observed_at);
-		CREATE INDEX IF NOT EXISTS idx_cnn_prune  ON client_node_names(observed_at);
-	`
-	if _, err := db.Exec(schema); err != nil {
-		return fmt.Errorf("base schema: %w", err)
-	}
-
-	// Create observations table (v3 schema)
-	obsExists := false
-	row := db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='observations'")
-	var dummy string
-	if row.Scan(&dummy) == nil {
-		obsExists = true
-	}
-
-	if !obsExists {
-		obs := `
-			CREATE TABLE observations (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-				observer_idx INTEGER,
-				direction TEXT,
-				snr REAL,
-				rssi REAL,
-				score INTEGER,
-				path_json TEXT,
-				timestamp INTEGER NOT NULL
-			);
-			CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
-			CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
-			CREATE INDEX idx_observations_timestamp ON observations(timestamp);
-			CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_dedup ON observations(transmission_id, observer_idx, COALESCE(path_json, ''));
-		`
-		if _, err := db.Exec(obs); err != nil {
-			return fmt.Errorf("observations schema: %w", err)
-		}
-	}
-
-	// Create/rebuild packets_v view (v3 schema: observer_idx → observers.rowid)
-	// The Go server reads this view; without it fresh installs get "no such table: packets_v".
-	db.Exec(`DROP VIEW IF EXISTS packets_v`)
-	_, vErr := db.Exec(`
-		CREATE VIEW packets_v AS
-			SELECT o.id, COALESCE(o.raw_hex, t.raw_hex) AS raw_hex,
-				   datetime(o.timestamp, 'unixepoch') AS timestamp,
-				   obs.id AS observer_id, obs.name AS observer_name,
-				   o.direction, o.snr, o.rssi, o.score, t.hash, t.route_type,
-				   t.payload_type, t.payload_version, o.path_json, t.decoded_json,
-				   t.created_at
-			FROM observations o
-			JOIN transmissions t ON t.id = o.transmission_id
-			LEFT JOIN observers obs ON obs.rowid = o.observer_idx AND (obs.inactive IS NULL OR obs.inactive = 0)
-	`)
-	if vErr != nil {
-		return fmt.Errorf("packets_v view: %w", vErr)
-	}
-
-	// One-time migration: recalculate advert_count to count unique transmissions only
-	db.Exec(`CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY)`)
-	var migDone int
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'advert_count_unique_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Recalculating advert_count (unique transmissions only)...")
-		// Note: this migration is gated on a one-shot _migrations row, so it
-		// runs at most once per DB. The historical version used a LIKE-on-JSON
-		// substring match (#1143). Switching to from_pubkey here is safe even
-		// though the column may not yet be backfilled on legacy DBs: the
-		// migration is already marked done on those DBs and won't re-run.
-		db.Exec(`
-			UPDATE nodes SET advert_count = (
-				SELECT COUNT(*) FROM transmissions t
-				WHERE t.payload_type = 4
-				  AND t.from_pubkey = nodes.public_key
-			)
-		`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('advert_count_unique_v1')`)
-		log.Println("[migration] advert_count recalculated")
-	}
-
-	// One-time migration: change noise_floor from INTEGER to REAL affinity.
-	// SQLite doesn't support ALTER COLUMN, but existing float values are stored
-	// as REAL regardless of column affinity. New table definition already uses REAL.
-	// This migration casts any integer-stored noise_floor values to real.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'noise_floor_real_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Ensuring noise_floor values are stored as REAL...")
-		db.Exec(`UPDATE observers SET noise_floor = CAST(noise_floor AS REAL) WHERE noise_floor IS NOT NULL AND typeof(noise_floor) = 'integer'`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('noise_floor_real_v1')`)
-		log.Println("[migration] noise_floor migration complete")
-	}
-
-	// One-time migration: add telemetry columns to nodes and inactive_nodes tables.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'node_telemetry_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding telemetry columns to nodes/inactive_nodes...")
-
-		// checkAndAddColumn checks whether `column` already exists in `table`
-		// using PRAGMA table_info, and adds it if missing. All call sites pass
-		// hardcoded table/column/type literals so there is no SQL injection risk.
-		checkAndAddColumn := func(table, column, colType string) error {
-			rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
-			if err != nil {
-				return fmt.Errorf("querying table info for %s: %w", table, err)
-			}
-			defer rows.Close()
-
-			exists := false
-			for rows.Next() {
-				var cid int
-				var name, ctype string
-				var notnull, pk int
-				var dfltValue sql.NullString
-				if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-					return fmt.Errorf("scanning table info for %s: %w", table, err)
-				}
-				if name == column {
-					exists = true
-					break
-				}
-			}
-			if err := rows.Err(); err != nil {
-				return fmt.Errorf("iterating table info for %s: %w", table, err)
-			}
-			if exists {
-				return nil
-			}
-			if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colType)); err != nil {
-				return fmt.Errorf("adding column %s to %s: %w", column, table, err)
-			}
-			return nil
-		}
-
-		if err := checkAndAddColumn("nodes", "battery_mv", "INTEGER"); err != nil {
-			return err
-		}
-		if err := checkAndAddColumn("nodes", "temperature_c", "REAL"); err != nil {
-			return err
-		}
-		if err := checkAndAddColumn("inactive_nodes", "battery_mv", "INTEGER"); err != nil {
-			return err
-		}
-		if err := checkAndAddColumn("inactive_nodes", "temperature_c", "REAL"); err != nil {
-			return err
-		}
-		if _, err := db.Exec(`INSERT INTO _migrations (name) VALUES ('node_telemetry_v1')`); err != nil {
-			return fmt.Errorf("recording node_telemetry_v1 migration: %w", err)
-		}
-		log.Println("[migration] node telemetry columns added")
-	}
-
-	// One-time migration: add timestamp index on observations for fast stats queries.
-	// Older databases created before this index was added suffer from full table scans
-	// on COUNT(*) WHERE timestamp > ?, causing /api/stats to take 30s+.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'obs_timestamp_index_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding timestamp index on observations...")
-		db.Exec(`CREATE INDEX IF NOT EXISTS idx_observations_timestamp ON observations(timestamp)`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('obs_timestamp_index_v1')`)
-		log.Println("[migration] observations timestamp index created")
-	}
-
-	// #1481 P0-3: covering index for GetObserverPacketCounts. The query
-	// joins observations → observers and GROUP BYs observer_idx with a
-	// timestamp WHERE filter; a composite (observer_idx, timestamp)
-	// index lets SQLite resolve the grouping + range filter from the
-	// index alone instead of a 1.9M-row scan.
-	//
-	// CONVERTED TO ASYNC (preflight-async-migration-gate). Scheduling
-	// happens in OpenStore() once the real *Store exists so the
-	// backfill WaitGroup is shared with the rest of the ingestor.
-	// The legacy `_migrations` gate is preserved by the async fn so
-	// DBs that already completed the sync build stay no-op.
-
-	// #1483: normalize nodes.public_key to lowercase. The server's
-	// GetNodeLocationsByKeys lookup dropped LOWER(public_key) for perf
-	// (#1481 P0-3) and now relies on stored keys being lowercase. The
-	// decoder writes lowercase today, but legacy/admin/API inserts may
-	// have left mixed-case rows. Idempotent: counts and lowers any
-	// non-lowercase rows on every boot, runs once via _migrations gate
-	// for the bulk fix. Re-running stays cheap because subsequent
-	// passes match zero rows.
-	if r := db.QueryRow("SELECT COUNT(*) FROM nodes WHERE public_key != lower(public_key)"); r != nil {
-		var n int64
-		_ = r.Scan(&n)
-		if n > 0 {
-			log.Printf("[migration] Normalizing %d nodes.public_key row(s) to lowercase (#1483)...", n)
-			if _, err := db.Exec(`UPDATE nodes SET public_key = lower(public_key) WHERE public_key != lower(public_key)`); err != nil {
-				log.Printf("[migration] public_key lowercase normalize failed: %v", err)
-			} else {
-				log.Printf("[migration] public_key lowercase normalize complete (%d rows)", n)
-			}
-		}
-	}
-
-	// observer_metrics table for RF health dashboard
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observer_metrics_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Creating observer_metrics table...")
-		_, err := db.Exec(`
-			CREATE TABLE IF NOT EXISTS observer_metrics (
-				observer_id TEXT NOT NULL,
-				timestamp TEXT NOT NULL,
-				noise_floor REAL,
-				tx_air_secs INTEGER,
-				rx_air_secs INTEGER,
-				recv_errors INTEGER,
-				battery_mv INTEGER,
-				PRIMARY KEY (observer_id, timestamp)
-			)
-		`)
-		if err != nil {
-			return fmt.Errorf("observer_metrics schema: %w", err)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observer_metrics_v1')`)
-		log.Println("[migration] observer_metrics table created")
-	}
-
-	// Migration: add timestamp index for cross-observer time-range queries
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observer_metrics_ts_idx'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Creating observer_metrics timestamp index...")
-		_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_observer_metrics_timestamp ON observer_metrics(timestamp)`)
-		if err != nil {
-			return fmt.Errorf("observer_metrics timestamp index: %w", err)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observer_metrics_ts_idx')`)
-		log.Println("[migration] observer_metrics timestamp index created")
-	}
-
-	// Migration: add inactive column to observers for soft-delete retention
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observers_inactive_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding inactive column to observers...")
-		_, err := db.Exec(`ALTER TABLE observers ADD COLUMN inactive INTEGER DEFAULT 0`)
-		if err != nil {
-			// Column may already exist (e.g. fresh install with schema above)
-			log.Printf("[migration] observers.inactive: %v (may already exist)", err)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observers_inactive_v1')`)
-		log.Println("[migration] observers.inactive column added")
-	}
-
-	// Migration: add packets_sent and packets_recv columns to observer_metrics
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observer_metrics_packets_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding packets_sent/packets_recv columns to observer_metrics...")
-		db.Exec(`ALTER TABLE observer_metrics ADD COLUMN packets_sent INTEGER`)
-		db.Exec(`ALTER TABLE observer_metrics ADD COLUMN packets_recv INTEGER`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observer_metrics_packets_v1')`)
-		log.Println("[migration] packets_sent/packets_recv columns added")
-	}
-
-	// Migration: add channel_hash column for fast channel queries (#762)
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'channel_hash_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding channel_hash column to transmissions...")
-		db.Exec(`ALTER TABLE transmissions ADD COLUMN channel_hash TEXT DEFAULT NULL`)
-		db.Exec(`CREATE INDEX IF NOT EXISTS idx_tx_channel_hash ON transmissions(channel_hash) WHERE payload_type = 5`)
-		// Backfill: extract channel name for decrypted (CHAN) packets
-		res, err := db.Exec(`UPDATE transmissions SET channel_hash = json_extract(decoded_json, '$.channel') WHERE payload_type = 5 AND channel_hash IS NULL AND json_extract(decoded_json, '$.type') = 'CHAN'`)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			log.Printf("[migration] Backfilled channel_hash for %d CHAN packets", n)
-		}
-		// Backfill: extract channelHashHex for encrypted (GRP_TXT) packets, prefixed with 'enc_'
-		res, err = db.Exec(`UPDATE transmissions SET channel_hash = 'enc_' || json_extract(decoded_json, '$.channelHashHex') WHERE payload_type = 5 AND channel_hash IS NULL AND json_extract(decoded_json, '$.type') = 'GRP_TXT'`)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			log.Printf("[migration] Backfilled channel_hash for %d GRP_TXT packets", n)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('channel_hash_v1')`)
-		log.Println("[migration] channel_hash column added and backfilled")
-	}
-
-	// Migration: dropped_packets table for signature validation failures (#793)
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'dropped_packets_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Creating dropped_packets table...")
-		_, err := db.Exec(`
-			CREATE TABLE IF NOT EXISTS dropped_packets (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				hash TEXT,
-				raw_hex TEXT,
-				reason TEXT NOT NULL,
-				observer_id TEXT,
-				observer_name TEXT,
-				node_pubkey TEXT,
-				node_name TEXT,
-				dropped_at DATETIME DEFAULT CURRENT_TIMESTAMP
-			);
-			CREATE INDEX IF NOT EXISTS idx_dropped_observer ON dropped_packets(observer_id);
-			CREATE INDEX IF NOT EXISTS idx_dropped_node ON dropped_packets(node_pubkey);
-		`)
-		if err != nil {
-			return fmt.Errorf("dropped_packets schema: %w", err)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('dropped_packets_v1')`)
-		log.Println("[migration] dropped_packets table created")
-	}
-
-	// Migration: observations.raw_hex (#881) is now owned by
-	// internal/dbschema/dbschema.go (#1321). The server PRAGMA-detects
-	// this column as hasObsRawHex; keeping a single canonical Apply
-	// path closes the startup race where the server's detector ran
-	// before this ALTER finished.
-
-	// Migration: transmissions.scope_name (#899) is now owned by
-	// internal/dbschema/dbschema.go (#1321). See above.
-
-	// Migration: add last_packet_at column to observers (#last-packet-at)
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observers_last_packet_at_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding last_packet_at column to observers...")
-		_, alterErr := db.Exec(`ALTER TABLE observers ADD COLUMN last_packet_at TEXT DEFAULT NULL`)
-		if alterErr != nil && !strings.Contains(alterErr.Error(), "duplicate column") {
-			return fmt.Errorf("observers last_packet_at ALTER: %w", alterErr)
-		}
-		// Backfill: set last_packet_at = last_seen only for observers that actually have
-		// observation rows (packet_count alone is unreliable — UpsertObserver sets it to 1
-		// on INSERT even for status-only observers).
-		res, err := db.Exec(`UPDATE observers SET last_packet_at = last_seen
-			WHERE last_packet_at IS NULL
-			AND rowid IN (SELECT DISTINCT observer_idx FROM observations WHERE observer_idx IS NOT NULL)`)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			log.Printf("[migration] Backfilled last_packet_at for %d observers with packets", n)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observers_last_packet_at_v1')`)
-		log.Println("[migration] observers.last_packet_at column added")
-	}
-
-	// Migration: per-observer naive-clock skew tracking (#1478).
-	// When the ingestor clamps a packet's envelope timestamp because the
-	// observer emitted a zone-less local-time string off from UTC by >15min
-	// (resolveRxTime in main.go), we record the event here so the UI can
-	// surface a ⚠️ chip + banner. Decays after 24h via server-side read sweep.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'observers_clock_naive_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding clock-naive columns to observers (#1478)...")
-		// Each ALTER is independent — ignore "duplicate column" so reruns are safe.
-		for _, stmt := range []string{
-			`ALTER TABLE observers ADD COLUMN clock_skew_seconds INTEGER DEFAULT NULL`,
-			`ALTER TABLE observers ADD COLUMN clock_skew_count_24h INTEGER DEFAULT 0`,
-			`ALTER TABLE observers ADD COLUMN clock_last_naive_at TEXT DEFAULT NULL`,
-		} {
-			if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-				return fmt.Errorf("clock_naive migration: %w", err)
-			}
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('observers_clock_naive_v1')`)
-		log.Println("[migration] observers.clock_naive columns added")
-	}
-
-	// Migration: backfill observations.path_json from raw_hex (#888)
-	// NOTE: This runs ASYNC via BackfillPathJSONAsync() to avoid blocking MQTT startup.
-	// See staging outage where ~502K rows blocked ingest for 15+ hours.
-
-	// One-time cleanup: delete legacy packets with empty hash or empty first_seen (#994)
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'cleanup_legacy_null_hash_ts'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Cleaning up legacy packets with empty hash/timestamp...")
-		db.Exec(`DELETE FROM observations WHERE transmission_id IN (SELECT id FROM transmissions WHERE hash = '' OR first_seen = '')`)
-		res, err := db.Exec(`DELETE FROM transmissions WHERE hash = '' OR first_seen = ''`)
-		if err == nil {
-			deleted, _ := res.RowsAffected()
-			log.Printf("[migration] deleted %d legacy packets with empty hash/timestamp", deleted)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('cleanup_legacy_null_hash_ts')`)
-	}
-
-	// Migration: foreign_advert column on nodes/inactive_nodes (#730)
-	// Marks nodes whose ADVERT GPS lies outside the configured geofilter polygon.
-	// Default 0; set to 1 by the ingestor when GeoFilter is configured and
-	// PassesFilter() returns false. Allows operators to surface bridged/leaked
-	// adverts without silently dropping them.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'foreign_advert_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding foreign_advert column to nodes/inactive_nodes...")
-		if _, err := db.Exec(`ALTER TABLE nodes ADD COLUMN foreign_advert INTEGER DEFAULT 0`); err != nil {
-			log.Printf("[migration] nodes.foreign_advert: %v (may already exist)", err)
-		}
-		if _, err := db.Exec(`ALTER TABLE inactive_nodes ADD COLUMN foreign_advert INTEGER DEFAULT 0`); err != nil {
-			log.Printf("[migration] inactive_nodes.foreign_advert: %v (may already exist)", err)
-		}
-		db.Exec(`CREATE INDEX IF NOT EXISTS idx_nodes_foreign_advert ON nodes(foreign_advert) WHERE foreign_advert = 1`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('foreign_advert_v1')`)
-		log.Println("[migration] foreign_advert column added")
-	}
-
-	// Migration: from_pubkey column on transmissions (#1143).
-	// Replaces the unsound `decoded_json LIKE '%pubkey%'` attribution path with
-	// an exact-match indexed column. Synchronously adds the column + index;
-	// row-level backfill is run by the SERVER asynchronously
-	// (cmd/server/from_pubkey_migration.go) so we don't block ingestor boot.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'from_pubkey_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Adding from_pubkey column + index to transmissions (#1143)...")
-		if _, err := db.Exec(`ALTER TABLE transmissions ADD COLUMN from_pubkey TEXT`); err != nil {
-			log.Printf("[migration] transmissions.from_pubkey: %v (may already exist)", err)
-		}
-		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_transmissions_from_pubkey ON transmissions(from_pubkey)`); err != nil {
-			log.Printf("[migration] idx_transmissions_from_pubkey: %v", err)
-		}
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('from_pubkey_v1')`)
-		log.Println("[migration] from_pubkey column + index added")
-	}
-
-	// Migration: nodes.default_scope (#899 Feature 3) is now owned by
-	// internal/dbschema/dbschema.go (#1321). The server PRAGMA-detects
-	// this column as hasDefaultScope; keeping a single canonical Apply
-	// path closes the startup race that #1321 documented.
-
-	// Migration: normalize known channel_hash values for existing rows.
-	// Before this PR, config key "public" was stored as channel_hash="public".
-	// After this PR, new rows use channel_hash="Public". Without backfill,
-	// channel grouping queries split into two buckets across the upgrade boundary.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'channel_hash_casing_v1'")
-	if row.Scan(&migDone) != nil {
-		log.Println("[migration] Normalizing known channel_hash values...")
-		res, err := db.Exec(`UPDATE transmissions SET channel_hash = 'Public' WHERE channel_hash = 'public' AND payload_type = 5`)
-		if err != nil {
-			log.Printf("[migration] ERROR: failed to normalize channel_hash: %v", err)
-			return fmt.Errorf("migration channel_hash_casing_v1 UPDATE failed: %w", err)
-		}
-		n, _ := res.RowsAffected()
-		log.Printf("[migration] Normalized %d channel_hash rows from 'public' to 'Public'", n)
-		if _, err := db.Exec(`INSERT OR IGNORE INTO _migrations (name) VALUES ('channel_hash_casing_v1')`); err != nil {
-			log.Printf("[migration] WARNING: failed to record migration: %v", err)
-		}
-		log.Println("[migration] channel_hash casing normalization complete")
-	}
-
-	// Migration: transmissions.code1/code2 — the transport codes were decoded
-	// and discarded; storing them makes scope forwarding queryable per repeater.
-	row = db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'transport_codes_v1'")
-	if row.Scan(new(int)) != nil {
-		log.Println("[migration] Adding code1/code2 columns to transmissions...")
-		// Each ALTER is independent — ignore "duplicate column" so reruns (and
-		// the fresh-database path, where the base schema already created the
-		// columns) are safe. Any other failure must stop before the guard row
-		// is inserted, or prepareStatements' code1/code2 INSERT fails forever
-		// on every subsequent restart with no way to retry the migration.
-		for _, stmt := range []string{
-			`ALTER TABLE transmissions ADD COLUMN code1 TEXT DEFAULT NULL`,
-			`ALTER TABLE transmissions ADD COLUMN code2 TEXT DEFAULT NULL`,
-		} {
-			if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-				return fmt.Errorf("transport_codes_v1 migration: %w", err)
-			}
-		}
-		db.Exec(`CREATE INDEX IF NOT EXISTS idx_tx_code1 ON transmissions(code1) WHERE code1 IS NOT NULL`)
-		db.Exec(`INSERT INTO _migrations (name) VALUES ('transport_codes_v1')`)
-		log.Println("[migration] code1/code2 columns added")
-	}
-
-	return nil
 }
 
 func (s *Store) prepareStatements() error {
@@ -1008,19 +169,11 @@ func (s *Store) prepareStatements() error {
 	if err != nil {
 		return err
 	}
-	s.stmtGetLegacyAdvertObservation, err = s.db.Prepare(legacyAdvertObservationSQL)
-	if err != nil {
-		return err
-	}
 
 	// #1690: bump transmissions.last_seen to MAX(current, ?) on every
 	// observation insert so cold-load can filter on effective recency.
-	// This is NOT a migration — it's the steady-state writer path. The
-	// one-time backfill (BackfillPathJSONAsync-shaped) runs via
-	// RunAsyncMigration above; txstore's BumpLastSeen is the
-	// per-row maintenance that keeps the column current after the
-	// backfill completes. Recorded in _migrations under
-	// "tx_last_seen_backfill_v1".
+	// This is NOT a migration — it's the steady-state writer path:
+	// txstore's BumpLastSeen keeps the column current per row.
 	// PREFLIGHT: async=true reason="prepared-statement row-level UPDATE BY PRIMARY KEY (transmissions.id) — single-row touch per observation, indexed by PK, constant-time at any scale. Not a migration."
 	s.txWriter, err = txstore.NewWriter(s.db, s.dialect)
 	if err != nil {
@@ -1056,7 +209,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// Wait/hold instrumentation (#1340). The hot path uses prepared
 	// statements that auto-commit; gate the whole function under
 	// writerMu so concurrent mqtt_handler inserts queue behind any
-	// other writer (vacuum, prune, neighbor-builder) and the wait is
+	// other writer (prune, neighbor-builder) and the wait is
 	// Go-visible.
 	mqttWaitStart := time.Now()
 	writerMu.Lock()
@@ -1132,17 +285,6 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 			// Per-packet rxTime is stored separately on observations/transmissions
 			// using envelope time (see InsertTransmission above). See #1465.
 			_ = s.observersWriter.Touch(key, ingestNow)
-		}
-	}
-
-	// Until backfill commits this observation's evidence, preserve its old
-	// frame before UPSERT can destroy it. writerMu also guards checkpoints.
-	// Run even for malformed incoming raw: the surviving old frame is valid
-	// evidence independently of whether the new frame contributes a bit.
-	if !isNew && data.PayloadType == 4 && observerIdx != nil && data.RawHex != "" {
-		if err := s.preserveLegacyAdvertObservation(txID, *observerIdx, data.PathJSON); err != nil {
-			s.Stats.WriteErrors.Add(1)
-			log.Printf("[db] preserve legacy advert evidence (non-fatal): %v", err)
 		}
 	}
 
@@ -1362,7 +504,14 @@ func observerMetaColumns(meta *ObserverMeta) (m observerstore.Meta) {
 	return m
 }
 
-// Close checkpoints the WAL and closes the database.
+// WaitForBackfills blocks until the backfills started so far finish. For
+// tests and the startup gate; the long hop index backfill is cancelled by
+// Close instead.
+func (s *Store) WaitForBackfills() {
+	s.backfillWg.Wait()
+}
+
+// Close stops the backfills and closes the database.
 func (s *Store) Close() error {
 	// Long resumable backfills must not hold shutdown hostage; they pick up
 	// from their stored progress on the next boot.
@@ -1370,7 +519,6 @@ func (s *Store) Close() error {
 		s.hopBackfillCancel()
 	}
 	s.backfillWg.Wait()
-	s.Checkpoint()
 	return s.db.Close()
 }
 
@@ -1430,370 +578,6 @@ func (s *Store) PruneOldMetrics(retentionDays int) (int64, error) {
 	return n, nil
 }
 
-// CheckAutoVacuum inspects the current auto_vacuum mode and logs a warning
-// if not INCREMENTAL. Performs opt-in full VACUUM if db.vacuumOnStartup is set (#919).
-func (s *Store) CheckAutoVacuum(cfg *Config) {
-	if s.dialect == dialect.Postgres {
-		return // Postgres runs autovacuum itself
-	}
-	var autoVacuum int
-	if err := s.db.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
-		log.Printf("[db] warning: could not read auto_vacuum: %v", err)
-		return
-	}
-
-	if autoVacuum == 2 {
-		log.Printf("[db] auto_vacuum=INCREMENTAL")
-		return
-	}
-
-	modes := map[int]string{0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
-	mode := modes[autoVacuum]
-	if mode == "" {
-		mode = fmt.Sprintf("UNKNOWN(%d)", autoVacuum)
-	}
-
-	log.Printf("[db] auto_vacuum=%s — DB needs one-time VACUUM to enable incremental auto-vacuum. "+
-		"Set db.vacuumOnStartup: true in config to migrate (will block startup for several minutes on large DBs). "+
-		"See https://github.com/Kpa-clawbot/CoreScope/issues/919", mode)
-
-	if cfg.DB != nil && cfg.DB.VacuumOnStartup {
-		// WARNING: Full VACUUM creates a temporary copy of the entire DB file.
-		// Requires ~2× the DB file size in free disk space or it will fail.
-		log.Printf("[db] vacuumOnStartup=true — starting one-time full VACUUM (ensure 2x DB size free disk space)...")
-		start := time.Now()
-
-		if _, err := s.instrumentedExec("vacuum", "PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
-			log.Printf("[db] VACUUM failed: could not set auto_vacuum: %v", err)
-			return
-		}
-		if _, err := s.instrumentedExec("vacuum", "VACUUM"); err != nil {
-			log.Printf("[db] VACUUM failed: %v", err)
-			return
-		}
-
-		elapsed := time.Since(start)
-		log.Printf("[db] VACUUM complete in %v — auto_vacuum is now INCREMENTAL", elapsed.Round(time.Millisecond))
-	}
-}
-
-// RunIncrementalVacuum returns free pages to the OS (#919).
-// Safe to call on auto_vacuum=NONE databases (noop).
-func (s *Store) RunIncrementalVacuum(pages int) {
-	if s.dialect == dialect.Postgres {
-		return
-	}
-	// Tagged for /api/perf writer-lock visibility (#1340).
-	if _, err := s.instrumentedExec("vacuum", fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages)); err != nil {
-		log.Printf("[vacuum] incremental_vacuum error: %v", err)
-	}
-}
-
-// RefreshPlannerStats rebuilds the query planner's cardinality statistics
-// (#2058).
-//
-// Without a sqlite_stat1 table the planner works from built-in guesses, and on
-// the channel queries it guesses wrong: it drives from the plain
-// idx_transmissions_payload_type rather than idx_tx_channel_hash, the partial
-// index (WHERE payload_type = 5) this schema already carries for that exact
-// filter.
-//
-// Measured on the 9.4 GB staging database (1,250,489 transmissions, 14,169,329
-// observations), region-filtered GetChannels, counting page-cache misses
-// because wall time there is dominated by the OS page cache (56.7s cold, 0.80s
-// warm, for the same query and plan):
-//
-//	analysis_limit   ANALYZE    driving index                     page misses
-//	none (no stats)  -          idx_transmissions_payload_type     143,442
-//	400              171ms      idx_transmissions_payload_type     143,449
-//	1000             171ms      idx_transmissions_payload_type     143,450
-//	10000            2.0s*      idx_tx_channel_hash                107,429
-//	0 (unbounded)    242.9s     idx_tx_channel_hash                107,429
-//
-// (*) Every ANALYZE duration in that table was timed on a warm page cache, one
-// after another. The same statement at limit 10000 took 3m43.9s cold, on a
-// freshly started container. See EnsurePlannerStats.
-//
-// So 10000 buys the whole plan change, and the four-minute unbounded ANALYZE
-// buys nothing beyond it. 400, the value SQLite's documentation offers for the
-// bounded form, changes nothing at all on this data: it samples too few rows to
-// separate the 126,336-row partial index from the 920,700-row plain one.
-//
-// ANALYZE, not PRAGMA optimize. Measured on the same database: optimize is a
-// no-op here, because it only analyzes tables that the calling connection has
-// itself queried during the session, and a maintenance call has queried none.
-// PRAGMA optimize(0x03) returned no statements and sqlite_stat1 was not
-// created.
-//
-// Note that analysis_limit=0 means *no* limit to SQLite, not "use a default".
-// Config.AnalysisLimit maps an unset config to 10000 for that reason, and a
-// negative value here disables the refresh.
-//
-// Returns whether the statistics were refreshed. This function owns its
-// logging; callers need add nothing.
-func (s *Store) RefreshPlannerStats(analysisLimit int) bool {
-	if analysisLimit < 0 || s.dialect == dialect.Postgres { // autoanalyze keeps Postgres's statistics
-		return false
-	}
-	first := !s.hasPlannerStats()
-	start := time.Now()
-	// Tagged for /api/perf writer-lock visibility (#1340).
-	if _, err := s.instrumentedExec("analyze", fmt.Sprintf("PRAGMA analysis_limit=%d", analysisLimit)); err != nil {
-		log.Printf("[analyze] could not set analysis_limit: %v", err)
-		return false
-	}
-	if _, err := s.instrumentedExec("analyze", "ANALYZE"); err != nil {
-		log.Printf("[analyze] ANALYZE failed: %v", err)
-		return false
-	}
-	elapsed := time.Since(start).Round(time.Millisecond)
-	s.recordPlannerStatsRefresh(time.Now())
-	if first {
-		log.Printf("[analyze] planner statistics built in %v (analysis_limit=%d, first run against this database)", elapsed, analysisLimit)
-	} else {
-		log.Printf("[analyze] planner statistics refreshed in %v (analysis_limit=%d)", elapsed, analysisLimit)
-	}
-	return true
-}
-
-// EnsurePlannerStats builds planner statistics when the database has none, and
-// reports whether it did (#2058).
-//
-// This exists to close the window the startup stagger opens. The refresh ticker
-// waits 2 minutes before its first run, and a query arriving in that window
-// against a database with no statistics at all gets the plan measured in
-// RefreshPlannerStats above: 143,442 pages read, which timed at 56.7s cold on
-// the 9.4 GB staging file.
-//
-// It fires once per database, not once per restart. sqlite_stat1 is an ordinary
-// table, so once written it stays in the file and a fresh read-only connection
-// reads it back (verified across connection close, and through a mode=ro
-// handle). Every later start therefore costs one query against sqlite_master and
-// leaves the work to the ticker.
-//
-// The trade is a one-time ANALYZE early in startup, and it is not cheap on a
-// cold page cache. Observed on staging at 9.4 GB: 3m43.9s, against the 2.0s the
-// same statement takes warm. For those 3m44s it holds the store's single write
-// connection (SetMaxOpenConns(1), db.go:142), so ingest stalls and buffers: the
-// observations table took zero rows for four minutes and then 1027 in the minute
-// the ANALYZE finished, against about 130 a minute either side, with nothing
-// dropped. Hence the warning below, so an operator watching a first deploy can
-// tell this apart from a hang.
-//
-// That cost belongs to the first ANALYZE, not to running it here. The daily
-// refresh would otherwise pay exactly the same 3m44s two minutes later; this
-// moves it earlier, where it overlaps the startup burst the ingest buffer is
-// already sized for. It also records the refresh time, so the daily refresh
-// then waits 24 hours (#2146).
-func (s *Store) EnsurePlannerStats(analysisLimit int) bool {
-	// On Postgres there is no sqlite_stat1 to find, so without this every start
-	// warned of an ANALYZE that RefreshPlannerStats then skips.
-	if s.dialect == dialect.Postgres || s.hasPlannerStats() {
-		return false
-	}
-	log.Printf("[analyze] this database has no planner statistics; building them now. " +
-		"ANALYZE holds the single write connection until it finishes (3m43.9s measured on 9.4 GB, cold), " +
-		"so ingest will buffer and catch up. Once per database, not once per restart.")
-	return s.RefreshPlannerStats(analysisLimit)
-}
-
-// plannerStatsInterval is how often the planner statistics are refreshed, and
-// plannerStatsStagger how long after startup the first refresh waits at least.
-const (
-	plannerStatsInterval = 24 * time.Hour
-	plannerStatsStagger  = 2 * time.Minute
-)
-
-// nextPlannerStatsRefresh returns how long to wait before the next refresh,
-// given when the previous one succeeded (zero if never): until it is
-// plannerStatsInterval old, but at least plannerStatsStagger and at most
-// plannerStatsInterval.
-//
-// Before #2146 the first refresh ran plannerStatsStagger after every start.
-// On a cold page cache that ANALYZE took 6 to 9 minutes on a 10-11 GB
-// database, holding the single write connection, so each restart stalled
-// ingest that long for statistics that were hours old at most.
-func nextPlannerStatsRefresh(last, now time.Time) time.Duration {
-	if last.IsZero() {
-		return plannerStatsStagger
-	}
-	d := last.Add(plannerStatsInterval).Sub(now)
-	if d < plannerStatsStagger {
-		return plannerStatsStagger
-	}
-	if d > plannerStatsInterval {
-		return plannerStatsInterval
-	}
-	return d
-}
-
-// plannerStatsStampPath is the file next to the database that records when
-// the planner statistics were last refreshed.
-func (s *Store) plannerStatsStampPath() string {
-	return s.path + ".planner-stats-refreshed"
-}
-
-// lastPlannerStatsRefresh returns when RefreshPlannerStats last succeeded on
-// this database, or the zero time when that is not known: the later of the
-// time this process remembers and the time recorded in the file.
-func (s *Store) lastPlannerStatsRefresh() time.Time {
-	var last time.Time
-	if ns := s.plannerStatsAt.Load(); ns != 0 {
-		last = time.Unix(0, ns)
-	}
-	b, err := os.ReadFile(s.plannerStatsStampPath())
-	if err != nil {
-		return last
-	}
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b)))
-	if err != nil || t.Before(last) {
-		return last
-	}
-	return t
-}
-
-// recordPlannerStatsRefresh remembers when the statistics were refreshed and
-// writes it next to the database for the next start. If the write fails, this
-// process still waits the full interval; only the first refresh after the
-// next restart comes early.
-func (s *Store) recordPlannerStatsRefresh(at time.Time) {
-	s.plannerStatsAt.Store(at.UnixNano())
-	tmp := s.plannerStatsStampPath() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(at.UTC().Format(time.RFC3339)), 0o644); err != nil {
-		log.Printf("[analyze] could not record the refresh time: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, s.plannerStatsStampPath()); err != nil {
-		log.Printf("[analyze] could not record the refresh time: %v", err)
-	}
-}
-
-// hasPlannerStats reports whether ANALYZE has ever run against this database.
-// A query error reads as "no stats", which is the safe direction for both
-// callers: it costs the log line a wrong word, and costs EnsurePlannerStats one
-// ANALYZE that was not needed, rather than skipping one that was.
-func (s *Store) hasPlannerStats() bool {
-	var n int
-	if err := s.db.QueryRow(
-		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'`).Scan(&n); err != nil {
-		return false
-	}
-	return n > 0
-}
-
-// Checkpoint runs a WAL checkpoint (TRUNCATE mode).
-// Returns the number of WAL frames checkpointed (0 if WAL was already empty).
-// TRUNCATE resets the WAL file to zero bytes when all frames are checkpointed;
-// if active readers hold frames, it checkpoints what it can and leaves the rest.
-func (s *Store) Checkpoint() int {
-	if s.dialect == dialect.Postgres {
-		return 0 // no WAL file to fold back
-	}
-	var busy, walFrames, checkpointed int
-	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &walFrames, &checkpointed); err != nil {
-		log.Printf("[db] WAL checkpoint error: %v", err)
-		return 0
-	}
-	if walFrames > 0 {
-		log.Printf("[db] WAL checkpoint: %d/%d frames checkpointed (blocked=%v)", checkpointed, walFrames, busy != 0)
-	}
-	return checkpointed
-}
-
-// BackfillPathJSONAsync launches the path_json backfill in a background goroutine.
-// It processes observations with NULL/empty path_json that have raw_hex available,
-// decoding hop paths and updating the column. Safe to run concurrently with ingest
-// because new observations get path_json at write time; this only touches NULL rows.
-// Idempotent: skips if migration already recorded.
-func (s *Store) BackfillPathJSONAsync() {
-	if s.dialect == dialect.Postgres {
-		return // SQLite history: a Postgres database starts migrated (D16)
-	}
-	s.backfillWg.Add(1)
-	go func() {
-		defer s.backfillWg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[backfill] path_json async panic recovered: %v", r)
-			}
-		}()
-
-		var migDone int
-		row := s.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'")
-		if row.Scan(&migDone) == nil {
-			return // already done
-		}
-
-		log.Println("[backfill] Starting async path_json backfill from raw_hex...")
-		updated := 0
-		errored := false
-		const batchSize = 1000
-		batchNum := 0
-		for {
-			rows, err := s.db.Query(`
-				SELECT o.id, o.raw_hex
-				FROM observations o
-				JOIN transmissions t ON o.transmission_id = t.id
-				WHERE o.raw_hex IS NOT NULL AND o.raw_hex != ''
-				-- NB: '[]' is the "already attempted, no hops" sentinel; excluded
-				-- to prevent the infinite re-UPDATE loop fixed in #1119.
-				AND (o.path_json IS NULL OR o.path_json = '')
-				AND t.payload_type != 9
-				LIMIT ?`, batchSize)
-			if err != nil {
-				log.Printf("[backfill] path_json query error: %v", err)
-				errored = true
-				break
-			}
-			type pendingRow struct {
-				id     int64
-				rawHex string
-			}
-			var batch []pendingRow
-			for rows.Next() {
-				var r pendingRow
-				if err := rows.Scan(&r.id, &r.rawHex); err == nil {
-					batch = append(batch, r)
-				}
-			}
-			rows.Close()
-			if len(batch) == 0 {
-				break
-			}
-			for _, r := range batch {
-				hops, err := packetpath.DecodePathFromRawHex(r.rawHex)
-				if err != nil || len(hops) == 0 {
-					if _, execErr := s.db.Exec(`UPDATE observations SET path_json = '[]' WHERE id = ?`, r.id); execErr != nil {
-						log.Printf("[backfill] write error (id=%d): %v", r.id, execErr)
-					} else {
-						s.Stats.IncBackfill("path_json")
-					}
-					continue
-				}
-				b, _ := json.Marshal(hops)
-				if _, execErr := s.db.Exec(`UPDATE observations SET path_json = ? WHERE id = ?`, string(b), r.id); execErr != nil {
-					log.Printf("[backfill] write error (id=%d): %v", r.id, execErr)
-				} else {
-					updated++
-					s.Stats.IncBackfill("path_json")
-				}
-			}
-			batchNum++
-			if batchNum%50 == 0 {
-				log.Printf("[backfill] progress: %d observations updated so far (%d batches)", updated, batchNum)
-			}
-			// Throttle: yield to ingest writers between batches
-			time.Sleep(50 * time.Millisecond)
-		}
-		log.Printf("[backfill] Async path_json backfill complete: %d observations updated", updated)
-		if !errored {
-			s.db.Exec(`INSERT INTO _migrations (name) VALUES ('backfill_path_json_from_raw_hex_v1')`)
-		} else {
-			log.Printf("[backfill] NOT recording migration due to errors — will retry on next restart")
-		}
-	}()
-}
-
 // BackfillDefaultScopeAsync populates default_scope for existing nodes that have
 // transport-scoped ADVERT rows (scope_name IS NOT NULL AND scope_name != “).
 // Runs in a background goroutine so it does not block MQTT startup.
@@ -1801,8 +585,7 @@ func (s *Store) BackfillPathJSONAsync() {
 //
 // Concurrency: the store uses SetMaxOpenConns(1) so all DB writes — including
 // MQTT packet inserts and any concurrent backfill goroutines — serialize through
-// the single connection pool. busy_timeout(5000) handles transient cross-process
-// contention with the read-only server process. No additional locking is needed.
+// the single connection pool. No additional locking is needed.
 func (s *Store) BackfillDefaultScopeAsync(regionSet *regionKeySet) {
 	// No region keys at all — every scope_name is NULL, nothing to backfill.
 	// The emptiness gate is read once here rather than per row: the loop below
@@ -1852,7 +635,7 @@ func (s *Store) BackfillDefaultScopeAsync(regionSet *regionKeySet) {
 // inserted before the transport_codes_v1 migration, by re-parsing raw_hex.
 // Runs in a background goroutine so it does not block MQTT startup.
 //
-// Batched: SQLite holds a single write connection (SetMaxOpenConns(1)), so a
+// Batched: the store holds a single write connection (SetMaxOpenConns(1)), so a
 // multi-million-row UPDATE in one transaction would stall live ingest for the
 // whole run. 5k-row batches keep each transaction short.
 func (s *Store) BackfillTransportCodesAsync() {
@@ -1986,9 +769,9 @@ func (s *Store) LogStats() {
 // carries the requirement for future callers.
 //
 // Ownership (#1283/#1287/#1289): nodes is written by the ingestor only.
-// The server opens SQLite mode=ro; its former touchRelayLastSeen has been
-// failing on every call since that refactor and is removed in this change.
-// cmd/server/readonly_invariant_test.go now guards against reintroduction.
+// The server never writes measurement data; its former touchRelayLastSeen
+// was removed, and cmd/server/readonly_invariant_test.go guards against
+// reintroduction.
 //
 // Callers pass the resolved pubkeys already computed for
 // observations.resolved_path (#1547/#1560) — only unambiguously resolved
@@ -2101,7 +884,7 @@ func (s *Store) RemoveStaleObservers(observerDays int) (int64, error) {
 // the second stage of observer retention: the soft-delete hides the observer,
 // this reclaims the row after its packets have aged out via packetDays.
 //
-// observations.observer_idx is a bare rowid with no foreign key, so deleting a
+// observations.observer_idx is a bare observer key with no foreign key, so deleting a
 // still-referenced observer silently orphans history — packets_v stops resolving
 // the observer and the packets are mis-attributed. The three NOT EXISTS guards
 // are what make the delete safe; they are correctness, not defensive padding.
@@ -2446,11 +1229,11 @@ func BuildPacketData(msg *MQTTPacketMessage, decoded *DecodedPacket, observerID,
 
 // ─── Writer-lock instrumentation (issue #1340) ────────────────────────────
 //
-// Make SQLite writer-lock starvation visible to operators. Per-component
+// Make writer-lock starvation visible to operators. Per-component
 // wait_ms / hold_ms / contention_total histograms, surfaced via
 // /api/perf/write-sources under the "writer_perf" key. Component tags:
 // neighbor_builder, mqtt_handler, prune_packets, prune_observers,
-// prune_metrics, mbcap_persist (deferred — see PR body), vacuum.
+// prune_metrics, mbcap_persist (deferred — see PR body).
 //
 // The single writer connection (SetMaxOpenConns(1)) means writes serialise
 // inside the driver and the wait is invisible to Go. writerMu measures the
@@ -2458,7 +1241,7 @@ func BuildPacketData(msg *MQTTPacketMessage, decoded *DecodedPacket, observerID,
 // every wrapped call site through the same package-level mutex.
 
 // WriterStatsSnapshot is a per-component wait/hold latency snapshot
-// surfaced via /api/perf to make SQLite writer-lock starvation visible
+// surfaced via /api/perf to make writer-lock starvation visible
 // to operators (issue #1340). Times are in milliseconds.
 type WriterStatsSnapshot struct {
 	Count           int64   `json:"count"`
@@ -2673,10 +1456,10 @@ func recordWriterTiming(component string, wait, hold time.Duration, queryForLog 
 }
 
 // writerMu serialises every wrapped writer call so the wait the next
-// caller sees is the wait the perf snapshot can attribute. The
-// SQLite driver also enforces serial writes (SetMaxOpenConns(1)),
-// but the wait inside the driver is invisible to Go — writerMu makes
-// it Go-visible.
+// caller sees is the wait the perf snapshot can attribute. The single
+// connection (SetMaxOpenConns(1)) also serialises writes, but the wait
+// for it inside database/sql is invisible to Go — writerMu makes it
+// Go-visible.
 var writerMu sync.Mutex
 
 // WriterExec wraps s.db.Exec with per-component wait/hold/contention
@@ -2726,8 +1509,8 @@ func (s *Store) WriterTx(component string, fn func(*sql.Tx) error) error {
 // instrumentation out of the hot-path business logic.
 
 // instrumentedExec is the package-internal pass-through used by call
-// sites already inside db.go (PruneOldMetrics, RemoveStaleObservers,
-// vacuum). Equivalent to WriterExec, kept short for readability.
+// sites already inside db.go (PruneOldMetrics, RemoveStaleObservers).
+// Equivalent to WriterExec, kept short for readability.
 func (s *Store) instrumentedExec(component, query string, args ...interface{}) (sql.Result, error) {
 	return s.WriterExec(component, query, args...)
 }

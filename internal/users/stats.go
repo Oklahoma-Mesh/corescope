@@ -2,8 +2,6 @@ package users
 
 import (
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Admin overview thresholds (docs/specs/2026-10-07-admin-dashboard-design.md).
@@ -58,8 +56,7 @@ type Stats struct {
 
 func secs(d time.Duration) int64 { return int64(d / time.Second) }
 
-// Stats computes the overview figures at now: a handful of COUNT queries
-// on users.db.
+// Stats computes the overview figures at now: a handful of COUNT queries.
 func (s *Store) Stats(now time.Time) (Stats, error) {
 	const day = 24 * time.Hour
 	t := unix(now)
@@ -85,14 +82,8 @@ func (s *Store) Stats(now time.Time) (Stats, error) {
 		return Stats{}, err
 	}
 	st.NewPerDay = perDay
-	// The later of two non-NULL values: two-argument MAX on SQLite, GREATEST
-	// on Postgres.
-	later := "MAX"
-	if s.d == dialect.Postgres {
-		later = "GREATEST"
-	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FILTER (WHERE last >= ?), COUNT(*) FROM (
-			SELECT `+later+`(COALESCE(u.last_login_at, 0),
+			SELECT GREATEST(COALESCE(u.last_login_at, 0),
 				COALESCE((SELECT MAX(last_seen_at) FROM sessions s WHERE s.user_id = u.id), 0)) AS last
 			FROM users u
 		) AS a WHERE last >= ?`, t-secs(7*day), t-secs(30*day)).

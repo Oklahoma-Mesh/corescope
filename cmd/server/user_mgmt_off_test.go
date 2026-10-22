@@ -2,12 +2,12 @@ package main
 
 import (
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/dbconfig"
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 func TestUserManagementOffIsUnchanged(t *testing.T) {
@@ -28,9 +28,10 @@ func TestUserManagementOffIsUnchanged(t *testing.T) {
 		t.Fatal("client config mentions userManagement while off")
 	}
 	// An explicit {"enabled": false} block is byte-identical to no block.
-	dir := t.TempDir()
+	dsn := useTestUsersSchema(t)
+	srv.cfg.DB = &dbconfig.DBConfig{Postgres: dsn}
 	srv.cfg.UserManagement = &UserManagementConfig{Enabled: false}
-	if err := srv.initUserManagement(filepath.Join(dir, "meshcore.db")); err != nil || srv.auth != nil {
+	if err := srv.initUserManagement(); err != nil || srv.auth != nil {
 		t.Fatalf("initUserManagement off: auth=%v err=%v", srv.auth, err)
 	}
 	off := httptest.NewRecorder()
@@ -38,9 +39,24 @@ func TestUserManagementOffIsUnchanged(t *testing.T) {
 	if off.Body.String() != base.Body.String() {
 		t.Fatal("client config differs between absent and disabled block")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "users.db")); !os.IsNotExist(err) {
-		t.Fatalf("users.db created next to the measurement DB with the feature off: %v", err)
+	if n := countUsersSchemas(t, dsn); n != 0 {
+		t.Fatalf("account schema created with the feature off (%d)", n)
 	}
+}
+
+// countUsersSchemas counts the schemas named usersSchema in the database.
+func countUsersSchemas(t *testing.T, dsn string) int {
+	t.Helper()
+	db, err := pgconn.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?`, usersSchema).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func TestClientConfigAdvertisesUserManagement(t *testing.T) {
@@ -72,31 +88,32 @@ func TestAuthRoutesThroughRealRouterAreNoStore(t *testing.T) {
 	}
 }
 
-func TestInitUserManagementRefusesMeasurementDB(t *testing.T) {
-	dir := t.TempDir()
-	measurement := filepath.Join(dir, "meshcore.db")
-	os.WriteFile(measurement, nil, 0o644)
-	srv := &Server{cfg: &Config{UserManagement: &UserManagementConfig{
-		Enabled: true, DBPath: measurement, PublicBaseURL: testBase,
-		Mail: UserMailConfig{BrevoAPIKey: "k", FromEmail: "noreply@example.org"},
-	}}}
-	err := srv.initUserManagement(measurement)
-	if err == nil || !strings.Contains(err.Error(), "measurement database") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestInitUserManagementCreatesUsersDB(t *testing.T) {
-	dir := t.TempDir()
+func TestInitUserManagementNeedsPostgres(t *testing.T) {
+	t.Setenv(dbconfig.PostgresEnv, "")
 	srv := &Server{cfg: &Config{UserManagement: &UserManagementConfig{
 		Enabled: true, PublicBaseURL: testBase,
 		Mail: UserMailConfig{BrevoAPIKey: "k", FromEmail: "noreply@example.org"},
 	}}}
-	if err := srv.initUserManagement(filepath.Join(dir, "meshcore.db")); err != nil {
+	err := srv.initUserManagement()
+	if err == nil || !strings.Contains(err.Error(), "Postgres") || srv.auth != nil {
+		t.Fatalf("err = %v, auth = %v", err, srv.auth)
+	}
+}
+
+func TestInitUserManagementCreatesUsersSchema(t *testing.T) {
+	dsn := useTestUsersSchema(t)
+	srv := &Server{cfg: &Config{DB: &dbconfig.DBConfig{Postgres: dsn}, UserManagement: &UserManagementConfig{
+		Enabled: true, PublicBaseURL: testBase,
+		Mail: UserMailConfig{BrevoAPIKey: "k", FromEmail: "noreply@example.org"},
+	}}}
+	if err := srv.initUserManagement(); err != nil {
 		t.Fatal(err)
 	}
 	defer srv.closeUserManagement()
-	if _, err := os.Stat(filepath.Join(dir, "users.db")); err != nil {
-		t.Fatalf("users.db not created next to the measurement DB: %v", err)
+	if n := countUsersSchemas(t, dsn); n != 1 {
+		t.Fatalf("account schema %s not created", usersSchema)
+	}
+	if _, err := srv.auth.st.CreatePending("new@example.org", "New", "h"); err != nil {
+		t.Fatalf("store not usable: %v", err)
 	}
 }

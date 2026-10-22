@@ -1,12 +1,12 @@
-// Package handoff holds what the server and the ingestor hand each other on
-// Postgres, in tables instead of the files they share on SQLite (M3):
+// Package handoff holds what the server and the ingestor hand each other, in
+// tables instead of the files they shared before (M3):
 //
 //   - prune_requests: a confirmed geo-prune, from the server; the ingestor
-//     deletes the nodes and records the result (internal/prunequeue's files).
+//     deletes the nodes and records the result.
 //   - mbcap_snapshot: the multi-byte capability the server derives in its
-//     analytics cycle, which the ingestor writes to nodes (internal/mbcapqueue).
+//     analytics cycle, which the ingestor writes to nodes.
 //   - ingestor_stats: the ingestor's counters, read by the server's perf and
-//     health endpoints (the stats file in /tmp).
+//     health endpoints.
 //   - settings: values an admin changes at run time, read by both: the
 //     geo_filter the server used to write back into config.json.
 //
@@ -28,7 +28,7 @@ import (
 // The statements are Postgres only, so they use $n placeholders.
 
 // PostgresDDL creates the handoff tables. Times are timestamptz: nothing
-// else reads them, and none of them comes from a SQLite file.
+// else reads them, and none of them comes across in the data migration.
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS prune_requests (
 	id           TEXT PRIMARY KEY,

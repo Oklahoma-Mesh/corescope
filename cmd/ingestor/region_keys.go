@@ -74,11 +74,8 @@ func regionNameAcceptable(name string) (string, bool) {
 // merges, so the derived tier sees exactly what the audit sees:
 //
 //   - nodes.configured_scope, written by the observer /neighbors ingestion
-//     (#1865). Always present; the column is part of the schema.
-//   - node_declared_regions, an optional table a deployment may fill by other
-//     means. Absent on a stock install, so its absence is not an error: the
-//     probe below asks sqlite_master first rather than letting "no such table"
-//     abort a refresh that the first source could still answer.
+//     (#1865).
+//   - node_declared_regions, filled by client declared-region reports.
 //
 // A node counts once per name however many times it declares it, so the
 // ranking below reflects how widely a region is claimed rather than how
@@ -117,14 +114,12 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		count(r.Scope, r.ReportedAt)
 	}
 
-	if ndr := declregions.NewReader(s.db, s.dialect); ndr.Present() {
-		latest, err := ndr.LatestPerTarget()
-		if err != nil {
-			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
-		}
-		for _, l := range latest {
-			count(l.RegionsCSV, l.ObservedAt)
-		}
+	latest, err := declregions.NewReader(s.db, s.dialect).LatestPerTarget()
+	if err != nil {
+		return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
+	}
+	for _, l := range latest {
+		count(l.RegionsCSV, l.ObservedAt)
 	}
 
 	out := make([]declaredRegionStat, 0, len(agg))

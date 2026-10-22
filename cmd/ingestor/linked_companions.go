@@ -3,7 +3,6 @@ package main
 import (
 	"database/sql"
 	"log"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,8 +15,9 @@ import (
 // "Linked-only ingest"). With clientRxCoverage.requireLinkedCompanion and
 // userManagement.enabled, every meshcore/client/<pubkey>/... message whose
 // pubkey no user linked is dropped before any client handler runs. The set
-// comes from users.db, read-only, with raw SQL (AGENTS.md: the ingestor never
-// imports internal/users and never writes users.db). It is a filter for
+// comes from the server's users schema, in read-only sessions, with raw SQL
+// (AGENTS.md: the ingestor never imports internal/users and never writes
+// account data). It is a filter for
 // honest clients, not a security boundary: all RX clients share one broker
 // account.
 
@@ -36,8 +36,7 @@ const linkedCompanionsQuery = `SELECT pubkey FROM companion_links`
 // pubkeys. Snapshots are never mutated after they are stored, so a hit is
 // lock-free. Reads (refresh, or a miss after the gap) are serialized by mu.
 type linkedCompanionSet struct {
-	path  string
-	pgDSN string // when set: read the server's users schema in this Postgres database instead of path
+	pgDSN string // the Postgres database whose users schema is read
 	now   func() time.Time
 	cur   atomic.Pointer[map[string]struct{}]
 
@@ -51,17 +50,17 @@ type linkedCompanionSet struct {
 }
 
 // newLinkedCompanionSet starts unloaded: until the first successful read of
-// companion_links, every pubkey passes. A users.db that is missing, unreadable
-// or older than companion linking must not cost the data of linked companions.
-func newLinkedCompanionSet(usersDBPath string) *linkedCompanionSet {
-	s := &linkedCompanionSet{path: usersDBPath, now: time.Now}
+// companion_links, every pubkey passes. An account schema that is missing or
+// unreadable must not cost the data of linked companions.
+func newLinkedCompanionSet(pgDSN string) *linkedCompanionSet {
+	s := &linkedCompanionSet{pgDSN: pgDSN, now: time.Now}
 	empty := map[string]struct{}{}
 	s.cur.Store(&empty)
 	return s
 }
 
 // Allow reports whether pubkey (the topic segment, any case) is linked. A
-// miss re-reads users.db when the last read is at least
+// miss re-reads the table when the last read is at least
 // linkedCompanionsMissGap old, so a companion linked a moment ago is accepted
 // within seconds while a flood of unknown pubkeys costs one read per gap.
 func (s *linkedCompanionSet) Allow(pubkey string) bool {
@@ -99,8 +98,8 @@ func (s *linkedCompanionSet) readCount() int {
 }
 
 // readLocked swaps in a fresh snapshot and marks the set loaded. A missing
-// companion_links table (a server older than companion linking) is warned once
-// and leaves the set unloaded, so data still passes. Any other failure keeps
+// companion_links table (the server has not created the account schema yet)
+// is warned once and leaves the set unloaded, so data still passes. Any other failure keeps
 // the current snapshot (or pass-through, before the first success) and is
 // logged once per streak.
 func (s *linkedCompanionSet) readLocked() {
@@ -109,7 +108,7 @@ func (s *linkedCompanionSet) readLocked() {
 	keys, err := s.query()
 	if isMissingTable(err) {
 		if !s.noTable {
-			log.Printf("[companions] %s has no companion_links table (a server older than companion linking); passing client data until it appears", s.path)
+			log.Printf("[companions] the users schema has no companion_links table yet (the server creates it); passing client data until it appears")
 			s.noTable = true
 		}
 		return
@@ -122,7 +121,7 @@ func (s *linkedCompanionSet) readLocked() {
 		return
 	}
 	if s.failing {
-		log.Printf("[companions] linked companions readable again from %s", s.path)
+		log.Printf("[companions] linked companions readable again")
 		s.failing = false
 	}
 	next := make(map[string]struct{}, len(keys))
@@ -135,7 +134,7 @@ func (s *linkedCompanionSet) readLocked() {
 
 func (s *linkedCompanionSet) query() ([]string, error) {
 	if s.db == nil {
-		db, err := openUsersReadOnly(s.path, s.pgDSN)
+		db, err := openUsersReadOnly(s.pgDSN)
 		if err != nil {
 			return nil, err
 		}
@@ -190,15 +189,8 @@ func newLinkedCompanionFilter(cfg *Config) *linkedCompanionSet {
 		log.Printf("[companions] WARNING: clientRxCoverage.requireLinkedCompanion is ignored: it needs userManagement.enabled")
 		return nil
 	}
-	shown := cfg.UsersDBPath()
-	if abs, err := filepath.Abs(shown); err == nil {
-		shown = abs
-	}
-	s := newLinkedCompanionSet(cfg.UsersDBPath())
-	if s.pgDSN = dbconfig.PostgresDSN(cfg.DB); s.pgDSN != "" {
-		shown = "the Postgres users schema"
-	}
-	log.Printf("[companions] only linked companions may publish client data; reading companion_links from %s", shown)
+	s := newLinkedCompanionSet(dbconfig.PostgresDSN(cfg.DB))
+	log.Printf("[companions] only linked companions may publish client data; reading companion_links from the Postgres users schema")
 	s.refresh()
 	return s
 }

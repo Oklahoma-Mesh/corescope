@@ -57,10 +57,6 @@ func TestLoadChunked_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *test
 	ts := time.Now().UTC().Format(time.RFC3339)
 	db := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, ts).open(t)
 
-	if !db.hasResolvedPath {
-		t.Fatalf("setup: fixture should expose resolved_path column; hasResolvedPath=false")
-	}
-
 	store := NewPacketStore(db, &PacketStoreConfig{RetentionHours: 72})
 	// Empty graph is sufficient: a single prefix candidate resolves without
 	// neighbor-affinity disambiguation. Mirrors a freshly restarted server

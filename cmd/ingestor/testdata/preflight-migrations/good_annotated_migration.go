@@ -3,7 +3,7 @@
 // because of the PREFLIGHT line directly above the migration.
 package fixtures
 
-// PREFLIGHT: async=true reason="fixture-only — ALTER ADD COLUMN is O(1) in sqlite"
+// PREFLIGHT: async=true reason="fixture-only — ALTER ADD COLUMN with a constant default is O(1)"
 const _ = `
 ALTER TABLE observations ADD COLUMN annotated_good_fixture_col INTEGER DEFAULT 0;
 `

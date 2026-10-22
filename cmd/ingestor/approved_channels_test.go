@@ -94,9 +94,7 @@ func (f *usersFixture) writeProposals(t *testing.T, rows ...testProposal) {
 
 // keySet is the ingestor's channel key set reading this fixture.
 func (f *usersFixture) keySet(configured map[string]string, max int) *channelKeySet {
-	s := newChannelKeySet(configured, "", max)
-	s.pgDSN = f.dsn
-	return s
+	return newChannelKeySet(configured, f.dsn, max)
 }
 
 func configuredKeys() map[string]string {

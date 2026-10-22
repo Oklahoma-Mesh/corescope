@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -4536,52 +4534,6 @@ func TestPutConfigGeoFilter(t *testing.T) {
 
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401, got %d", w.Code)
-		}
-	})
-}
-
-func TestSaveGeoFilter(t *testing.T) {
-	t.Run("saves and reads back", func(t *testing.T) {
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port":3000}`), 0644); err != nil {
-			t.Fatal(err)
-		}
-		gf := &GeoFilterConfig{
-			Polygon:  [][2]float64{{51.0, 4.0}, {51.0, 5.0}, {50.5, 4.0}},
-			BufferKm: 20,
-		}
-		if err := SaveGeoFilter(dir, gf); err != nil {
-			t.Fatalf("SaveGeoFilter: %v", err)
-		}
-		data, _ := os.ReadFile(filepath.Join(dir, "config.json"))
-		if !bytes.Contains(data, []byte("geo_filter")) {
-			t.Error("expected geo_filter in saved config")
-		}
-		if !bytes.Contains(data, []byte(`"bufferKm"`)) {
-			t.Error("expected bufferKm in saved config")
-		}
-	})
-
-	t.Run("removes geo_filter key when gf is nil", func(t *testing.T) {
-		dir := t.TempDir()
-		initial := `{"port":3000,"geo_filter":{"polygon":[[1,2],[3,4],[5,6]],"bufferKm":5}}`
-		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(initial), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := SaveGeoFilter(dir, nil); err != nil {
-			t.Fatalf("SaveGeoFilter: %v", err)
-		}
-		data, _ := os.ReadFile(filepath.Join(dir, "config.json"))
-		if bytes.Contains(data, []byte("geo_filter")) {
-			t.Error("expected geo_filter to be removed")
-		}
-	})
-
-	t.Run("returns error when config.json not found", func(t *testing.T) {
-		dir := t.TempDir()
-		err := SaveGeoFilter(dir, nil)
-		if err == nil {
-			t.Error("expected error when config.json not found")
 		}
 	})
 }

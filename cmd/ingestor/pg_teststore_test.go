@@ -5,7 +5,6 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/meshcore-analyzer/pgconn"
@@ -14,7 +13,7 @@ import (
 // The ingestor's tests run on Postgres: each store gets a schema of its own
 // in the database CORESCOPE_TEST_PG_DSN names (one the tests may create
 // schemas in, e.g. postgres://user:pass@localhost/corescope_test?sslmode=disable),
-// dropped after the test. OpenPostgresStore creates the tables in it.
+// dropped after the test. OpenStore creates the tables in it.
 
 // testStoreDSN creates an empty schema and returns a connection string whose
 // search_path is that schema. Open it with openTestStoreAt, again to reopen.
@@ -54,14 +53,10 @@ func testStoreDSN(t testing.TB) string {
 // after the test.
 func openTestStoreAt(t testing.TB, dsn string) *Store {
 	t.Helper()
-	s, err := OpenPostgresStore(dsn, filepath.Join(t.TempDir(), "meshcore.db"), 300)
+	s, err := OpenStore(dsn, 300)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// OpenStore's async boot migrations log while they run, and tests that
-	// capture the standard logger must not see them (#2065); waiting here
-	// keeps that guarantee wherever a store is opened.
-	s.WaitForAsyncMigrations()
 	t.Cleanup(func() { s.Close() })
 	return s
 }

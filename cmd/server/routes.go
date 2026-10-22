@@ -21,8 +21,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/meshcore-analyzer/prunequeue"
-	"github.com/meshcore-analyzer/store/dialect"
+
 	"github.com/meshcore-analyzer/store/handoff"
 	"golang.org/x/sync/singleflight"
 )
@@ -37,7 +36,6 @@ type Server struct {
 	cfg       *Config
 	hub       *Hub
 	store     *PacketStore // in-memory packet store (nil = fallback to DB)
-	configDir string       // directory containing config.json (for write-back via PUT /api/config/geo-filter)
 	startedAt time.Time
 	perfStats *PerfStats
 	version   string
@@ -306,7 +304,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/api/scope-audit", s.handleScopeAudit).Methods("GET") // #1975
 	r.HandleFunc("/api/perf", s.handlePerf).Methods("GET")
 	r.HandleFunc("/api/perf/io", s.handlePerfIO).Methods("GET")
-	r.HandleFunc("/api/perf/sqlite", s.handlePerfSqlite).Methods("GET")
+
 	r.HandleFunc("/api/perf/write-sources", s.handlePerfWriteSources).Methods("GET")
 	r.HandleFunc("/api/mqtt/status", s.handleMqttStatus).Methods("GET")
 	r.Handle("/api/perf/reset", s.requireAdmin(http.HandlerFunc(s.handlePerfReset))).Methods("POST")
@@ -1075,15 +1073,10 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		breakdownNote = memBreakdownNote
 	}
 
-	// Database stats: the Postgres block, or on SQLite the file's.
-	var sqliteStats *SqliteStats
 	var dbStats *DatabaseStats
-	if s.db != nil && s.db.dialect == dialect.Postgres {
+	if s.db != nil {
 		ds := s.db.GetPostgresStats()
 		dbStats = &ds
-	} else if s.db != nil {
-		ss := s.db.GetDBSizeStatsTyped()
-		sqliteStats = &ss
 	}
 
 	writeJSON(w, PerfResponse{
@@ -1094,7 +1087,6 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		SlowQueries:         slowQueries,
 		Cache:               perfCS,
 		PacketStore:         pktStoreStats,
-		Sqlite:              sqliteStats,
 		Database:            dbStats,
 		MemoryBreakdown:     memBreakdown,
 		MemoryBreakdownNote: breakdownNote,
@@ -1143,7 +1135,7 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 				cleaned = append(cleaned, pk)
 			}
 		}
-		// Each entry costs one SQLite lookup (resolveNodePubkey) while the
+		// Each entry costs one database lookup (resolveNodePubkey) while the
 		// packet store's read lock is held. A 1 MB URL fits ~15k pubkeys,
 		// which is seconds of work per request, so cap the list.
 		if len(cleaned) > maxMultiNodePubkeys {
@@ -1333,8 +1325,8 @@ func (s *Server) handlePacketDetail(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// DB fallback: in-memory PacketStore prunes old entries, but the SQLite
-	// DB retains them and is the source for /api/nodes recentAdverts. Without
+	// DB fallback: in-memory PacketStore prunes old entries, but the
+	// database retains them and is the source for /api/nodes recentAdverts. Without
 	// this fallback, links from node-detail pages 404 once the packet ages out.
 	if packet == nil && s.db != nil {
 		if isHash {
@@ -4001,10 +3993,10 @@ func (s *Server) handleScopeStats(w http.ResponseWriter, r *http.Request) {
 // geo_filter. Nodes with no GPS fix are always kept. Requires geo_filter to be
 // configured.
 //
-// Since #1283/#1289 the server opens SQLite read-only, so the actual DELETE is
-// performed by the ingestor. The server writes a request marker file (see
-// internal/prunequeue); the ingestor's maintenance loop consumes it and writes a
-// result marker. The confirm response is 202 Accepted with a request id;
+// Since #1283/#1289 the server's database sessions are read-only, so the
+// actual DELETE is performed by the ingestor. The server records the request
+// in prune_requests (D27, internal/store/handoff); the ingestor's maintenance
+// loop consumes it and records the result. The confirm response is 202 Accepted with a request id;
 // clients poll GET /api/admin/prune-geo-filter/status?id=<id> for completion.
 //
 // Confirm requires the pubkeys from the preview in the request body to prevent
@@ -4078,18 +4070,13 @@ func (s *Server) handlePruneGeoFilter(w http.ResponseWriter, r *http.Request) {
 		pubkeys = append(pubkeys, n.PubKey)
 	}
 
-	id := prunequeue.NewID()
-	req := prunequeue.Request{
+	id := newPruneID()
+	err = s.db.handoff.EnqueuePrune(handoff.PruneRequest{
 		ID:          id,
 		RequestedAt: time.Now().UTC(),
 		Reason:      "geo-prune",
 		Pubkeys:     pubkeys,
-	}
-	if s.db.handoff != nil {
-		err = s.db.handoff.EnqueuePrune(handoff.PruneRequest(req))
-	} else {
-		err = prunequeue.WriteRequest(s.db.path, req)
-	}
+	})
 	if err != nil {
 		log.Printf("[geo-prune] failed to enqueue request %s: %v", id, err)
 		writeError(w, http.StatusInternalServerError, "failed to enqueue prune request")
@@ -4110,10 +4097,10 @@ func (s *Server) handlePruneGeoFilter(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePruneGeoFilterStatus reports the state of a previously-enqueued
-// geo-prune request. While the request marker is still present the response is
-// {"status":"pending"}. Once the ingestor writes a result, the response is
+// geo-prune request. While the request is still pending the response is
+// {"status":"pending"}. Once the ingestor records a result, the response is
 // {"status":"done","deleted":N,"completedAt":...} (or "error" if the ingestor
-// failed). Returns 404 when neither marker nor result is found.
+// failed). Returns 404 for an unknown id.
 func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {
@@ -4121,38 +4108,7 @@ func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if s.db.handoff != nil {
-		s.pruneStatusFromDB(w, id)
-		return
-	}
-	res, err := prunequeue.ReadResult(s.db.path, id)
-	if err != nil {
-		if strings.Contains(err.Error(), "invalid prune request id") {
-			writeError(w, http.StatusBadRequest, "invalid id")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "status read failed")
-		return
-	}
-	if res != nil {
-		writeJSON(w, newPruneDone(res.ID, res.RequestedAt, res.CompletedAt, res.Deleted, res.Error))
-		return
-	}
-
-	pending, err := prunequeue.RequestExists(s.db.path, id)
-	if err != nil {
-		if strings.Contains(err.Error(), "invalid prune request id") {
-			writeError(w, http.StatusBadRequest, "invalid id")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "status read failed")
-		return
-	}
-	if pending {
-		writeJSON(w, pruneStatusPending{RequestID: id, Status: "pending"})
-		return
-	}
-	writeError(w, http.StatusNotFound, "unknown request id")
+	s.pruneStatusFromDB(w, id)
 }
 
 // handlePutConfigGeoFilter writes the geo_filter config to disk and updates the
@@ -4199,23 +4155,18 @@ func (s *Server) handlePutConfigGeoFilter(w http.ResponseWriter, r *http.Request
 		gf = &GeoFilterConfig{Polygon: body.Polygon, BufferKm: body.BufferKm}
 	}
 
+	if s.db == nil || s.db.handoff == nil {
+		writeError(w, http.StatusInternalServerError, "no database to save the geo filter to")
+		return
+	}
 	s.saveMu.Lock()
-	if s.db != nil && s.db.handoff != nil {
-		// Postgres: a setting every server and the ingestor read, not a
-		// config.json edit (which a read-only mounted config cannot take).
-		if err := s.db.handoff.SaveGeoFilter(gf); err != nil {
-			s.saveMu.Unlock()
-			log.Printf("[geofilter] save failed: %v", err)
-			writeError(w, http.StatusInternalServerError, "failed to save geo filter")
-			return
-		}
-	} else if s.configDir != "" {
-		if err := SaveGeoFilter(s.configDir, gf); err != nil {
-			s.saveMu.Unlock()
-			log.Printf("[geofilter] save failed: %v", err)
-			writeError(w, http.StatusInternalServerError, "failed to save config")
-			return
-		}
+	// A setting every server and the ingestor read (D27), not a config.json
+	// edit (which a read-only mounted config cannot take).
+	if err := s.db.handoff.SaveGeoFilter(gf); err != nil {
+		s.saveMu.Unlock()
+		log.Printf("[geofilter] save failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to save geo filter")
+		return
 	}
 	s.setGeoFilter(gf)
 	s.saveMu.Unlock()

@@ -87,7 +87,7 @@ func (s *Store) hopFloor() int64 {
 // index is on and its coverage does not yet reach back hopIndexDays: on first
 // install, after an interrupted run, and after the window was raised. It must
 // be called AFTER the ingest buffer is opened: main gates ingest on
-// WaitForAsyncMigrations(), and a backfill that long (15 minutes on a 13GB
+// WaitForBackfills(), and a backfill that long (15 minutes on a 13GB
 // database) scheduled earlier keeps live ingest dark the whole time. Run after
 // the gate, it shares the writer with ingest one short chunk at a time. Close()
 // cancels it; it resumes from the stored coverage mark on the next boot.

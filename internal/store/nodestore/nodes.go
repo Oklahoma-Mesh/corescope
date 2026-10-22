@@ -1,5 +1,5 @@
-// Package nodestore owns the SQL against nodes and inactive_nodes, for both
-// SQLite and Postgres (see docs/postgres-migration.md, D13).
+// Package nodestore owns the SQL against nodes and inactive_nodes (see
+// docs/postgres-migration.md, D13).
 //
 // nodes is the node directory: one row per public key, fed by adverts and
 // kept fresh by observed traffic. Retention moves rows not seen for a while
@@ -7,7 +7,7 @@
 // cmd/ingestor writes either table (#1283).
 //
 // last_seen and the other time columns are RFC 3339 TEXT (D3), compared as
-// text; on Postgres that needs the database's "C" collation (D15).
+// text, which needs the database's "C" collation (D15).
 package nodestore
 
 import (
@@ -16,16 +16,12 @@ import (
 	"strings"
 
 	"github.com/meshcore-analyzer/store/dialect"
-	"github.com/meshcore-analyzer/store/pgcopy"
 )
 
 // Columns lists the node columns in table order. nodes and inactive_nodes
 // share it, so a row moves between them column for column.
 const Columns = "public_key, name, role, lat, lon, last_seen, first_seen, advert_count, battery_mv, " +
 	"temperature_c, foreign_advert, default_scope, multibyte_sup, multibyte_evidence, configured_scope, configured_scope_at"
-
-// columnKinds are Columns' pgcopy kinds.
-const columnKinds = "sssffssiifisisss"
 
 // Upsert is one advert's view of a node.
 type Upsert struct {
@@ -47,14 +43,9 @@ type Writer struct {
 // NewWriter prepares the statements the ingest path runs on every packet.
 func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 	w := &Writer{db: db, d: d}
-	// SQLite's two-argument MIN/MAX are LEAST/GREATEST on Postgres. They
-	// differ only for NULL arguments (SQLite returns NULL, Postgres skips
-	// it), and none of these can be NULL: the stored value is COALESCEd and
-	// both parameters are always set.
-	lastSeen := "MAX(MIN(COALESCE(last_seen, ''), ?), ?)"
-	if d == dialect.Postgres {
-		lastSeen = "GREATEST(LEAST(COALESCE(nodes.last_seen, ''), ?), ?)"
-	}
+	// LEAST/GREATEST skip NULL arguments, and none of these can be NULL: the
+	// stored value is COALESCEd and both parameters are always set.
+	lastSeen := "GREATEST(LEAST(COALESCE(nodes.last_seen, ''), ?), ?)"
 	var err error
 	prep := func(q string) *sql.Stmt {
 		if err != nil {
@@ -181,17 +172,14 @@ func (w *Writer) SetConfiguredScope(pubKey, scope, reportedAt string) error {
 // replacing any row already there for the same key, in one transaction.
 // Returns the nodes moved.
 func (w *Writer) MoveStale(cutoff string) (int64, error) {
-	copySQL := `INSERT OR REPLACE INTO inactive_nodes SELECT * FROM nodes WHERE last_seen < ?`
-	if w.d == dialect.Postgres {
-		// OR REPLACE replaces the whole row; so does updating every column
-		// from EXCLUDED (D5). Columns are named, not positional (D13).
-		var set []string
-		for _, c := range strings.Split(Columns, ", ")[1:] {
-			set = append(set, c+" = EXCLUDED."+c)
-		}
-		copySQL = `INSERT INTO inactive_nodes (` + Columns + `) SELECT ` + Columns + ` FROM nodes WHERE last_seen < ?
-			ON CONFLICT (public_key) DO UPDATE SET ` + strings.Join(set, ", ")
+	// Updating every column from EXCLUDED replaces the whole row (D5).
+	// Columns are named, not positional (D13).
+	var set []string
+	for _, c := range strings.Split(Columns, ", ")[1:] {
+		set = append(set, c+" = EXCLUDED."+c)
 	}
+	copySQL := `INSERT INTO inactive_nodes (` + Columns + `) SELECT ` + Columns + ` FROM nodes WHERE last_seen < ?
+		ON CONFLICT (public_key) DO UPDATE SET ` + strings.Join(set, ", ")
 	tx, err := w.db.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("begin tx: %w", err)
@@ -212,7 +200,7 @@ func (w *Writer) MoveStale(cutoff string) (int64, error) {
 }
 
 // DeleteKeys deletes the nodes with these public keys (one batch: the caller
-// keeps each batch under SQLite's variable limit). Returns the rows deleted.
+// keeps each batch small). Returns the rows deleted.
 func (w *Writer) DeleteKeys(keys []string) (int64, error) {
 	if len(keys) == 0 {
 		return 0, nil
@@ -348,8 +336,8 @@ const tableDDL = `(
 	configured_scope_at TEXT DEFAULT NULL
 )`
 
-// PostgresDDL creates nodes and inactive_nodes on Postgres from one column
-// list, with the indexes the SQLite schema has.
+// PostgresDDL creates nodes and inactive_nodes from one column
+// list, with their indexes.
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS nodes ` + tableDDL + `;
 CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes (last_seen);
@@ -357,22 +345,3 @@ CREATE INDEX IF NOT EXISTS idx_nodes_foreign_advert ON nodes (foreign_advert) WH
 CREATE TABLE IF NOT EXISTS inactive_nodes ` + tableDDL + `;
 CREATE INDEX IF NOT EXISTS idx_inactive_nodes_last_seen ON inactive_nodes (last_seen);
 `
-
-// CopyToPostgres copies nodes and inactive_nodes from a SQLite analyzer DB
-// into empty Postgres tables created from PostgresDDL. Returns the rows copied.
-func CopyToPostgres(src, dst *sql.DB) (int64, error) {
-	tx, err := dst.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	var total int64
-	for _, table := range []string{"nodes", "inactive_nodes"} {
-		n, err := pgcopy.Table(src, tx, table, Columns, columnKinds, "public_key")
-		total += n
-		if err != nil {
-			return total, err
-		}
-	}
-	return total, tx.Commit()
-}

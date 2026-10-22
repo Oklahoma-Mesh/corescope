@@ -1,5 +1,5 @@
-// Package rewritefeed owns every SQL statement against tx_rewrite_feed (#2107),
-// for both SQLite and Postgres (see docs/postgres-migration.md).
+// Package rewritefeed owns every SQL statement against tx_rewrite_feed (#2107)
+// (see docs/postgres-migration.md).
 //
 // The feed is the ingestor's change log for transmissions it rewrote in place
 // (a GRP_TXT it can now decrypt, a transport scope it can now name). The
@@ -14,14 +14,12 @@ package rewritefeed
 import (
 	"context"
 	"database/sql"
-	"fmt"
 
 	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Rewrite is one feed row joined to the transmission's current values.
-// Decoded and Scope are NULL when the transmission is gone, and Scope is
-// always NULL when the caller has no scope_name column.
+// Decoded and Scope are NULL when the transmission is gone.
 type Rewrite struct {
 	ID      int64
 	TxID    int
@@ -37,16 +35,10 @@ type Reader struct {
 
 func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
 
-// Present reports whether the table exists. An older ingestor never creates
-// it, so callers re-probe while it is absent.
-func (r *Reader) Present() bool {
-	q := `SELECT 1 FROM sqlite_master WHERE type='table' AND name='tx_rewrite_feed'`
-	if r.d == dialect.Postgres {
-		q = `SELECT 1 WHERE to_regclass('tx_rewrite_feed') IS NOT NULL`
-	}
-	var one int
-	return r.db.QueryRow(q).Scan(&one) == nil
-}
+// Present reports whether the table exists. It always does: the ingestor
+// creates the whole schema at once (migrate.PostgresSchema, D16). Kept until
+// its callers drop the probe.
+func (r *Reader) Present() bool { return true }
 
 // MaxID returns the highest feed id, or 0 for an empty feed: the server's
 // starting cursor, captured before it loads transmissions.
@@ -57,14 +49,11 @@ func (r *Reader) MaxID() (int64, error) {
 }
 
 // Tail returns up to limit feed rows after cursor, oldest first, with the
-// transmission's current decoded_json and, when withScope is set, scope_name.
+// transmission's current decoded_json and scope_name. withScope is ignored
+// (scope_name always exists); kept until its callers drop it.
 func (r *Reader) Tail(cursor int64, limit int, withScope bool) ([]Rewrite, error) {
-	scopeCol := "NULL"
-	if withScope {
-		scopeCol = "t.scope_name"
-	}
 	rows, err := r.db.Query(r.d.Rebind(`
-		SELECT f.id, f.tx_id, t.decoded_json, `+scopeCol+`
+		SELECT f.id, f.tx_id, t.decoded_json, t.scope_name
 		FROM tx_rewrite_feed f LEFT JOIN transmissions t ON t.id = f.tx_id
 		WHERE f.id > ? ORDER BY f.id LIMIT ?`), cursor, limit)
 	if err != nil {
@@ -105,8 +94,7 @@ func (w *Writer) Prune(ctx context.Context, ex Execer, beforeUnix int64) error {
 	return err
 }
 
-// PostgresDDL creates tx_rewrite_feed on Postgres as internal/dbschema's
-// ensureKeyBackfill does on SQLite. created_at is Unix seconds there too. It
+// PostgresDDL creates tx_rewrite_feed. created_at is Unix seconds. It
 // references transmissions, which must exist first.
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS tx_rewrite_feed (
@@ -117,44 +105,3 @@ CREATE TABLE IF NOT EXISTS tx_rewrite_feed (
 CREATE INDEX IF NOT EXISTS idx_tx_rewrite_feed_created ON tx_rewrite_feed (created_at);
 CREATE INDEX IF NOT EXISTS idx_tx_rewrite_feed_tx ON tx_rewrite_feed (tx_id);
 `
-
-// CopyToPostgres copies every feed row from a SQLite analyzer DB into an empty
-// Postgres table created from PostgresDDL (its transmissions already copied),
-// keeping ids and created_at, then moves the identity sequence past the
-// copied ids. Returns the number of rows copied.
-func CopyToPostgres(src, dst *sql.DB) (int64, error) {
-	rows, err := src.Query(`SELECT id, tx_id, created_at FROM tx_rewrite_feed ORDER BY id`)
-	if err != nil {
-		return 0, fmt.Errorf("read sqlite: %w", err)
-	}
-	defer rows.Close()
-	tx, err := dst.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	ins, err := tx.Prepare(`INSERT INTO tx_rewrite_feed (id, tx_id, created_at) VALUES ($1, $2, $3)`)
-	if err != nil {
-		return 0, err
-	}
-	defer ins.Close()
-	var n int64
-	for rows.Next() {
-		var id, txID, created int64
-		if err := rows.Scan(&id, &txID, &created); err != nil {
-			return n, fmt.Errorf("read sqlite row: %w", err)
-		}
-		if _, err := ins.Exec(id, txID, created); err != nil {
-			return n, fmt.Errorf("insert id %d: %w", id, err)
-		}
-		n++
-	}
-	if err := rows.Err(); err != nil {
-		return n, err
-	}
-	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('tx_rewrite_feed', 'id'),
-		COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM tx_rewrite_feed`); err != nil {
-		return n, fmt.Errorf("move id sequence: %w", err)
-	}
-	return n, tx.Commit()
-}

@@ -10,7 +10,7 @@ import (
 
 func seedRetentionFanout(tb testing.TB, s *Store, transmissions, observations int) {
 	tb.Helper()
-	s.WaitForAsyncMigrations()
+	s.WaitForBackfills()
 	tx, err := s.db.Begin()
 	if err != nil {
 		tb.Fatal(err)

@@ -107,7 +107,7 @@ No proof = no merge.
 ### 1. No commit without tests
 Every change that touches logic MUST have tests. For Go backend: `cd cmd/server && go test ./...` and `cd cmd/ingestor && go test ./...`, or `make test` for all 14 modules. For frontend: `node tests/unit/test-packet-filter.js && node tests/unit/test-aging.js && node tests/unit/test-frontend-helpers.js`. If you add new logic, add tests. No exceptions.
 
-The SQLite driver (`github.com/mattn/go-sqlite3`) is cgo. **`CGO_ENABLED=0` still *builds*** — that is the trap. It links a stub, and the binary dies on the first query with `go-sqlite3 requires cgo to work. This is a stub`, so a green build proves nothing. A plain `GOOS=linux go build` likewise cannot cross-compile it. Use `make build` / `make crossbuild` — the latter needs [`zig`](https://ziglang.org/download/) as the cross C compiler and produces static musl binaries. Never re-add `CGO_ENABLED=0`.
+The database is Postgres only, and every binary is pure Go: build with `make build` / `make crossbuild` (`CGO_ENABLED=0`, static). The Go tests need a Postgres database they may create schemas in, named by `CORESCOPE_TEST_PG_DSN` (e.g. `postgres://user:pass@localhost/corescope_test?sslmode=disable`); each test gets a schema of its own. Never add a SQLite dependency back: `cmd/topostgres` is the only exception, a one-off copy of a SQLite database into Postgres.
 
 ### 2. No commit without browser validation
 After pushing, verify the change works in an actual browser. Use `browser profile=openclaw` against the running instance. Take a screenshot if the change is visual. If you can't validate it, say so — don't claim it works.

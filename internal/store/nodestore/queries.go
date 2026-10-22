@@ -7,11 +7,10 @@ import (
 	"github.com/meshcore-analyzer/store/dialect"
 )
 
-// The server reads nodes through these builders: each returns dialect-correct
-// SQL (and arguments) and the server keeps executing it, scanning rows into
-// its response shapes and preparing the hot counts. Statements whose only
-// difference between the databases is the placeholder style stay at their
-// call sites (D17); these are the ones that differ in substance.
+// The server reads nodes through these builders: each returns the SQL (and
+// arguments) and the server keeps executing it, scanning rows into its
+// response shapes and preparing the hot counts. Plain statements stay at
+// their call sites (D17).
 
 // ListFilter selects and orders the node list (GET /api/nodes).
 type ListFilter struct {
@@ -20,10 +19,11 @@ type ListFilter struct {
 	FirstSeenBefore string // first_seen <= this
 	LastSeenAfter   string // last_seen > this
 	// RegionCodes keeps nodes that sent an advert heard by an observer in
-	// one of these IATA codes (upper-case, trimmed). V3 selects the v3
-	// observations schema (observer_idx); otherwise observer_id.
+	// one of these IATA codes (upper-case, trimmed).
 	RegionCodes []string
-	V3          bool
+	// V3 is ignored: observations always point at observers by observer_idx.
+	// Kept until its callers stop setting it.
+	V3 bool
 	// RegionPubkeys, when non-nil, keeps only these keys; empty matches none.
 	RegionPubkeys []string
 	SortBy        string // "name", "lastSeen", "packetCount"; anything else is lastSeen
@@ -31,8 +31,8 @@ type ListFilter struct {
 }
 
 // List returns the count query and the page query for f, selecting cols.
-// Ties in the sort key break on public_key, so a page is the same on both
-// databases and does not depend on row order.
+// Ties in the sort key break on public_key, so a page does not depend on
+// row order.
 func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countArgs []interface{}, pageSQL string, pageArgs []interface{}, err error) {
 	var where []string
 	var args []interface{}
@@ -54,9 +54,6 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 	}
 	if len(f.RegionCodes) > 0 {
 		join := d.ObserverKey("obs") + " = o.observer_idx"
-		if !f.V3 {
-			join = "obs.id = o.observer_id"
-		}
 		// #1143: from_pubkey is indexed and filled at ingest for adverts, so
 		// this never parses decoded_json.
 		where = append(where, `public_key IN (
@@ -90,8 +87,8 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 		w = " WHERE " + strings.Join(where, " AND ")
 	}
 
-	// NULLs where SQLite has always put them: first for ascending, last for
-	// descending (Postgres's defaults are the other way round).
+	// NULLs first for ascending, last for descending, as the list has always
+	// sorted them (Postgres's defaults are the other way round).
 	order := d.DescNullsLast("last_seen")
 	switch f.SortBy {
 	case "name":
@@ -124,10 +121,9 @@ func ByPrefix(d dialect.Dialect, cols string) string {
 }
 
 // PrefixBatch resolves several key prefixes in one query, up to two nodes
-// each: the per-prefix LIMIT sits in a subquery because a bare LIMIT on a
-// UNION ALL term is a SQLite syntax error. Each prefix binds twice: the
-// prefix itself (returned as pfx) and "prefix%". The subquery is aliased,
-// which both databases accept.
+// each: the per-prefix LIMIT sits in an aliased subquery of each UNION ALL
+// term. Each prefix binds twice: the prefix itself (returned as pfx) and
+// "prefix%".
 func PrefixBatch(d dialect.Dialect, n int) string {
 	part := "SELECT * FROM (SELECT ? AS pfx, public_key, COALESCE(name,'') AS nm FROM nodes WHERE " +
 		d.Like("public_key") + " ORDER BY public_key LIMIT 2) AS p"

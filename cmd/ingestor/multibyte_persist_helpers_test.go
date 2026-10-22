@@ -26,8 +26,8 @@ func captureLogs(t *testing.T) *syncBuffer {
 
 // syncBuffer is a bytes.Buffer that may be read while a background goroutine
 // is still logging into it. log.Logger serialises its own writes, but the test
-// reading buf.String() sits outside that lock, and RunAsyncMigration keeps
-// logging after the call that started it returns. Without this the read and
+// reading buf.String() sits outside that lock, and a background goroutine
+// can keep logging after the call that started it returns. Without this the read and
 // the write race, which is a real data race and not a test artefact: it can
 // panic on a buffer grow, not merely trip -race.
 type syncBuffer struct {

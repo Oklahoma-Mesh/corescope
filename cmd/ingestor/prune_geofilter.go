@@ -1,19 +1,15 @@
-// Package main: ingestor-side processor for prune-request marker files
-// written by the read-only server (see internal/prunequeue).
+// Package main: ingestor-side processor for the prune requests queued by the
+// read-only server in prune_requests (D27).
 //
-// The server cannot DELETE because it opens SQLite mode=ro (#1283/#1289).
-// Instead, the server writes request-<id>.json under <dataDir>/prune-requests/
-// and the ingestor consumes it here.
+// The server never writes measurement data (#1283/#1289), so it queues the
+// request and the ingestor runs the DELETE here.
 package main
 
 import (
 	"fmt"
 	"log"
-	"os"
 	"time"
 
-	"github.com/meshcore-analyzer/prunequeue"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
@@ -23,7 +19,7 @@ func (s *Store) DeleteNodesByPubkeys(pubkeys []string) (int64, error) {
 	if len(pubkeys) == 0 {
 		return 0, nil
 	}
-	// Chunk to keep statements under SQLite's variable limit (default 999).
+	// Chunk to keep each statement's parameter list bounded.
 	const chunk = 500
 	var total int64
 	for start := 0; start < len(pubkeys); start += chunk {
@@ -52,61 +48,14 @@ func (s *Store) DeleteNodesByPubkeys(pubkeys []string) (int64, error) {
 	return total, nil
 }
 
-// RunPendingPruneRequests scans the prune-requests/ directory next to the
-// SQLite database and processes any request-<id>.json markers written by
-// the server. Each request is honored verbatim — the server is responsible
-// for the TOCTOU snapshot (only pubkeys that were still outside the
-// geofilter at confirm time). After running DELETE, the ingestor writes
-// result-<id>.json and removes the request file (atomic, via os.Rename in
-// prunequeue.WriteResult).
+// RunPendingPruneRequests processes the geo-prune requests the server
+// queued in prune_requests. Each request is honored verbatim — the server is
+// responsible for the TOCTOU snapshot (only pubkeys that were still outside
+// the geofilter at confirm time). After running DELETE, the ingestor records
+// the result on the request's row.
 //
-// Safe to call from a ticker — no-op when the queue is empty. On Postgres the
-// queue is the prune_requests table (runPendingPruneRequestsDB).
+// Safe to call from a ticker — no-op when the queue is empty.
 func (s *Store) RunPendingPruneRequests() {
-	if s.dialect == dialect.Postgres {
-		s.runPendingPruneRequestsDB()
-		return
-	}
-	paths, err := prunequeue.ListPending(s.path)
-	if err != nil {
-		log.Printf("[prune-queue] list pending failed: %v", err)
-		return
-	}
-	if len(paths) == 0 {
-		return
-	}
-	for _, p := range paths {
-		req, err := prunequeue.ReadRequest(p)
-		if err != nil {
-			log.Printf("[prune-queue] read %s failed: %v — removing", p, err)
-			_ = os.Remove(p)
-			continue
-		}
-		log.Printf("[prune-queue] processing request %s: %d pubkey(s) (%s)",
-			req.ID, len(req.Pubkeys), req.Reason)
-		start := time.Now()
-		deleted, derr := s.DeleteNodesByPubkeys(req.Pubkeys)
-		res := prunequeue.Result{
-			ID:          req.ID,
-			RequestedAt: req.RequestedAt,
-			CompletedAt: time.Now().UTC(),
-			Deleted:     deleted,
-		}
-		if derr != nil {
-			res.Error = derr.Error()
-			log.Printf("[prune-queue] request %s FAILED after %s: %v", req.ID, time.Since(start), derr)
-		} else {
-			log.Printf("[prune-queue] request %s deleted %d node(s) in %s", req.ID, deleted, time.Since(start))
-		}
-		if werr := prunequeue.WriteResult(s.path, res); werr != nil {
-			log.Printf("[prune-queue] write result for %s failed: %v", req.ID, werr)
-		}
-	}
-}
-
-// runPendingPruneRequestsDB is RunPendingPruneRequests on Postgres: the
-// server's requests come from prune_requests and each result goes back there.
-func (s *Store) runPendingPruneRequestsDB() {
 	reqs, err := handoff.PendingPrunes(s.db)
 	if err != nil {
 		log.Printf("[prune-queue] list pending failed: %v", err)

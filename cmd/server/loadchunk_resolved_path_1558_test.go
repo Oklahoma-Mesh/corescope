@@ -71,10 +71,6 @@ func TestLoadChunk_IndexesResolvedPathPubkeys_Issue1558(t *testing.T) {
 
 	db := openTestDBAt(t, createTestDBWithResolvedPath(t, 3, []string{relayPK1, relayPK2}))
 
-	if !db.hasResolvedPath {
-		t.Fatalf("setup: fixture should expose resolved_path column; hasResolvedPath=false")
-	}
-
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
 		HotStartupHours: 1, // initial Load should NOT pick up 48h-old fixture rows

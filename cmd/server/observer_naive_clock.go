@@ -25,7 +25,7 @@ func applyObserverNaiveClock(resp *ObserverResp, o *Observer, now time.Time) {
 		// Decayed — leave clock_naive=false and counters at zero. We
 		// intentionally do NOT clear the underlying row here (server is
 		// read-only; the next ingestor write or a future #1478 followup
-		// vacuum can rewrite). The response just shows zero/null.
+		// can rewrite it). The response just shows zero/null.
 		return
 	}
 	resp.ClockNaive = true

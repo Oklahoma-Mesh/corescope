@@ -72,7 +72,6 @@ incomplete, and the log says what is missing.
 |---|---|
 | `adminEmails` | Addresses that become admin on activation. They cannot be demoted, disabled or deleted from the UI. Remove an address here first. |
 | `publicBaseUrl` | The address visitors use. Every mail link is built from it, never from the request. It must match the browser origin, because state-changing requests from another origin are refused. |
-| `dbPath` | Where accounts are stored. Default: `users.db` next to the analyzer database. |
 | `sessionDays` | Login lifetime, extended while in use. Default 30, maximum 365. |
 | `trustedProxies` | CIDRs of your reverse proxy, so the per-IP login limits see real client IPs. Without it, behind a proxy every client shares the proxy's IP for the per-IP limits (they are switched off when that IP is loopback or private). Per-address and per-account limits apply either way. |
 | `mail.provider` | `brevo` (default) or `postal`. |
@@ -182,11 +181,8 @@ on the *Proposals* tab.
   decision.
 - `maxApproved` bounds the decryption work: every approved key is tried on every group
   message. `perUserPerDay` and `maxPending` limit proposals (HTTP 429).
-- The ingestor reads `users.db` read-only, from `userManagement.dbPath` or next to the
-  analyzer database. Set `dbPath` explicitly when the server and the ingestor are not
-  given the same analyzer database path (for example `DB_PATH` set for one of them).
-  Both log the absolute path they use at startup (server: `[users] user management
-  enabled: db=...`, ingestor: `[proposals] reading approved channels from ...`).
+- The ingestor reads the `users` schema of the same Postgres database, in read-only
+  sessions.
 - Names: at most 31 bytes including the `#` (MeshCore stores 32 with the terminator),
   no invisible or control characters (blank fillers such as U+3164 and spaces other than
   the plain space count as invisible), case-sensitive, not Public. Emoji work, except
@@ -215,7 +211,7 @@ watched node changes state. Admins can also watch the instance.
 - A check runs every `intervalMinutes` (the first one an interval after startup, and only
   after the startup load). All changes for one user in one check go into one
   mail. The first check of a newly watched node stores its state without a mail; states
-  are kept in `users.db`, so a restart does not mail again.
+  are kept in the `users` schema, so a restart does not mail again.
 - While ingest is stale (the newest packet in the packet store is older than 30 minutes,
   for example when the MQTT broker or the ingestor is down), the offline checks for
   nodes and observers pause: their states stay as they were and nothing is mailed for
@@ -272,7 +268,7 @@ The feed is JSON, at most 1 MB, fetched once per check while someone has the eve
 - A feed that cannot be fetched, does not decode or whose `generatedAt` is older than
   `maxAgeHours` (default 48) changes nothing: no alert is mailed and none is resolved.
   The server log says when the feed stops and starts being usable.
-- The server only reads the feed; the states live in `users.db` like the other events.
+- The server only reads the feed; the states live in the `users` schema like the other events.
 
 ### Companion linking (CoreDrive RX)
 
@@ -347,9 +343,9 @@ The audit log is replaced too, so note the deletions before you overwrite it.
    `psql`, also replaces the addresses in the mail history with a hash and records
    the deletion in the audit log.
 
-A snapshot made by a newer CoreScope version is refused at startup ("database schema
-version N is newer than this binary supports"): run that version or newer. Deleting
-`users.db` removes all accounts and nothing else.
+A backup from a CoreScope version with another account schema is refused at startup
+("database schema version N, this binary expects M"): run a matching version. Dropping
+the `users` schema removes all accounts and nothing else.
 
 ## For users
 

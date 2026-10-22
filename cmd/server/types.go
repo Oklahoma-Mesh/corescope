@@ -236,13 +236,13 @@ type PacketStoreIndexes struct {
 }
 
 type PerfPacketStoreStats struct {
-	TotalLoaded            int                `json:"totalLoaded"`
-	TotalObservations      int                `json:"totalObservations"`
-	Evicted                int                `json:"evicted"`
-	Inserts                int64              `json:"inserts"`
-	Queries                int64              `json:"queries"`
-	InMemory               int                `json:"inMemory"`
-	SqliteOnly             bool               `json:"sqliteOnly"`
+	TotalLoaded       int   `json:"totalLoaded"`
+	TotalObservations int   `json:"totalObservations"`
+	Evicted           int   `json:"evicted"`
+	Inserts           int64 `json:"inserts"`
+	Queries           int64 `json:"queries"`
+	InMemory          int   `json:"inMemory"`
+
 	MaxPackets             int                `json:"maxPackets"`
 	EstimatedMB            float64            `json:"estimatedMB"`
 	TrackedMB              float64            `json:"trackedMB"`
@@ -261,26 +261,12 @@ type PerfPacketStoreStats struct {
 	LoadCoverageRatio float64 `json:"loadCoverageRatio"`
 }
 
-type WalPages struct {
-	Total        int `json:"total"`
-	Checkpointed int `json:"checkpointed"`
-	Busy         int `json:"busy"`
-}
-
 // RowCounts are the row counts of the four main tables.
 type RowCounts struct {
 	Transmissions int `json:"transmissions"`
 	Observations  int `json:"observations"`
 	Nodes         int `json:"nodes"`
 	Observers     int `json:"observers"`
-}
-
-type SqliteStats struct {
-	DbSizeMB   float64    `json:"dbSizeMB"`
-	WalSizeMB  float64    `json:"walSizeMB"`
-	FreelistMB float64    `json:"freelistMB"`
-	WalPages   *WalPages  `json:"walPages"`
-	Rows       *RowCounts `json:"rows"`
 }
 
 // DatabaseStats is the Postgres database in /api/perf.
@@ -317,7 +303,6 @@ type PerfResponse struct {
 	SlowQueries   []SlowQuery                   `json:"slowQueries"`
 	Cache         PerfCacheStats                `json:"cache"`
 	PacketStore   *PerfPacketStoreStats         `json:"packetStore"`
-	Sqlite        *SqliteStats                  `json:"sqlite"`
 	Database      *DatabaseStats                `json:"database,omitempty"`
 	GoRuntime     *GoRuntimeStats               `json:"goRuntime,omitempty"`
 	// MemoryBreakdown is populated only for /api/perf?mem=1 (an O(tx+obs)

@@ -96,7 +96,6 @@ func TestObservationRawHexForHash(t *testing.T) {
 // back to the transmission's only where none are stored.
 func TestPacketDetailExposesPerObservationFrames(t *testing.T) {
 	srv, router := setupTestServer(t)
-	srv.db.hasObsRawHex = true
 
 	// Inserted after store.Load(), so this transmission is DB-only and the
 	// handler takes its DB-fallback path. Both paths converge on the same
@@ -166,7 +165,6 @@ func TestPacketDetailExposesPerObservationFrames(t *testing.T) {
 func TestPacketDetailExposesPerObservationFramesFromStore(t *testing.T) {
 	db := setupTestDB(t)
 	seedTestData(t, db)
-	db.hasObsRawHex = true
 
 	// Seed BEFORE the store loads, so the store holds this transmission and the
 	// handler never reaches its DB fallback.

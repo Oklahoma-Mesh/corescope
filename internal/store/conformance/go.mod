@@ -1,5 +1,5 @@
-// Conformance tests for internal/store, run against SQLite and Postgres.
-// A module of its own so the database drivers stay out of internal/store's
+// Conformance tests for internal/store, run against Postgres.
+// A module of its own so the database driver stays out of internal/store's
 // go.mod and therefore out of the server and ingestor builds.
 module github.com/meshcore-analyzer/store/conformance
 
@@ -7,7 +7,6 @@ go 1.25.0
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/meshcore-analyzer/store v0.0.0
 )
 

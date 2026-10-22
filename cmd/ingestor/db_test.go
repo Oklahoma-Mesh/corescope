@@ -2283,13 +2283,6 @@ func TestInsertClientRxObservation(t *testing.T) {
 	}
 }
 
-// NOTE: a TestTransportCodesV1MigrationFailsClosed regression test (forcing a
-// genuine ALTER failure to prove the migration doesn't record its guard row
-// on error) was attempted and removed — see final-fix-report.md for why the
-// failure mode isn't reachable from a black-box test of applySchema without
-// contorting production code. The fix itself (db.go, transport_codes_v1
-// block) still stands, matching the observers_clock_naive_v1 pattern.
-
 func TestInsertClientRfSample(t *testing.T) {
 	s := newTestStore(t)
 	posAcc := 12.5

@@ -129,7 +129,7 @@ func (s *Store) DeleteCompanionLink(userID int64, pubkey string) error {
 }
 
 // LinkedPubkeys returns every linked pubkey, sorted. (The ingestor does not
-// call this: it reads users.db read-only with raw SQL.)
+// call this: it reads the users schema read-only with raw SQL.)
 func (s *Store) LinkedPubkeys() ([]string, error) {
 	rows, err := s.db.Query(`SELECT pubkey FROM companion_links ORDER BY pubkey`)
 	if err != nil {

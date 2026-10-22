@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// The columns of companion_links in cmd/server's users.db (internal/users
+// The columns of companion_links in cmd/server's users schema (internal/users
 // schema v6); the ingestor reads pubkey only.
 const testCompanionLinksDDL = `CREATE TABLE IF NOT EXISTS companion_links (
 	pubkey TEXT PRIMARY KEY,
@@ -58,8 +58,7 @@ func setLinks(t testing.TB, f *usersFixture, pks ...string) {
 func newLinkedSetOn(t testing.TB, f *usersFixture) (*linkedCompanionSet, *linkClock) {
 	t.Helper()
 	clk := &linkClock{t: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
-	s := newLinkedCompanionSet("")
-	s.pgDSN = f.dsn
+	s := newLinkedCompanionSet(f.dsn)
 	s.now = clk.now
 	t.Cleanup(s.Close)
 	return s, clk
@@ -75,12 +74,12 @@ func newTestLinkedSet(t testing.TB, pks ...string) (*linkedCompanionSet, *usersF
 }
 
 func TestLinkedCompanionsTableIsInUsersSchema(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "internal", "users", "schema.go"))
+	src, err := os.ReadFile(filepath.Join("..", "..", "internal", "users", "postgres.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(src), "CREATE TABLE companion_links (") {
-		t.Fatalf("internal/users/schema.go no longer creates companion_links; %q reads it", linkedCompanionsQuery)
+		t.Fatalf("internal/users/postgres.go no longer creates companion_links; %q reads it", linkedCompanionsQuery)
 	}
 }
 
@@ -230,7 +229,7 @@ func BenchmarkLinkedCompanionAllowLinked(b *testing.B) {
 }
 
 // An unlinked companion inside the 5 s miss gap: the mutex and a clock
-// compare, no users.db read (the frozen test clock keeps it inside the gap).
+// compare, no read of the table (the frozen test clock keeps it inside the gap).
 func BenchmarkLinkedCompanionAllowUnlinkedWithinGap(b *testing.B) {
 	s, _ := benchLinkedSet(b, 1000)
 	b.ReportAllocs()
@@ -241,7 +240,7 @@ func BenchmarkLinkedCompanionAllowUnlinkedWithinGap(b *testing.B) {
 		}
 	}
 	if r := s.readCount(); r != 1 {
-		b.Fatalf("users.db read %d times, want only the initial read", r)
+		b.Fatalf("companion_links read %d times, want only the initial read", r)
 	}
 }
 
@@ -259,7 +258,7 @@ func BenchmarkLinkedCompanionAllowLinkedParallel(b *testing.B) {
 	})
 }
 
-// One re-read of users.db with 1000 links: what a miss costs at most once per
+// One re-read of companion_links with 1000 links: what a miss costs at most once per
 // 5 s, and the periodic refresh once a minute.
 func BenchmarkLinkedCompanionRefresh(b *testing.B) {
 	s, _ := benchLinkedSet(b, 1000)

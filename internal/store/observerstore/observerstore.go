@@ -1,11 +1,9 @@
-// Package observerstore owns the ingestor's SQL against observers, for both
-// SQLite and Postgres (see docs/postgres-migration.md, D9).
+// Package observerstore owns the ingestor's SQL against observers (see
+// docs/postgres-migration.md, D9).
 //
 // An observer is a station that reports the packets it hears. Observations
-// point at their observer by an integer key: SQLite's implicit rowid, which
-// on Postgres is the explicit identity column idx (D9). Key returns it, the
-// copy carries the rowids across unchanged, and dialect.ObserverKey renders
-// the column in joins.
+// point at their observer by an integer key, the identity column idx (D9).
+// Key returns it, and dialect.ObserverKey renders the column in joins.
 //
 // The server's observer reads are plain (counts, id lists, IATA filters) and
 // stay at their call sites (D17); only cmd/ingestor writes (#1283).
@@ -15,7 +13,6 @@ import (
 	"database/sql"
 
 	"github.com/meshcore-analyzer/store/dialect"
-	"github.com/meshcore-analyzer/store/pgcopy"
 )
 
 // Meta is an observer's self-reported metadata. Each field is nil when not
@@ -28,6 +25,11 @@ type Meta struct {
 	CanRelay interface{}
 }
 
+// relayIsNull tests the reported relay flag (a placeholder) for NULL. A bare
+// "? IS NULL" cannot be typed by Postgres ("could not determine data type of
+// parameter"), so it is cast.
+const relayIsNull = "CAST(? AS INTEGER) IS NULL"
+
 // Writer runs the observer writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db                 *sql.DB
@@ -38,18 +40,9 @@ type Writer struct {
 // NewWriter prepares the statements the ingest path runs per message.
 func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 	w := &Writer{db: db, d: d}
-	// See nodestore: SQLite's MIN/MAX are LEAST/GREATEST; no argument here can
-	// be NULL. A bare "? IS NULL" cannot be typed by Postgres ("could not
-	// determine data type of parameter"), so the relay flag is cast there.
+	// See nodestore: no LEAST/GREATEST argument here can be NULL.
 	minmax := func(col string) string {
-		if d == dialect.Postgres {
-			return "GREATEST(LEAST(COALESCE(observers." + col + ", ''), ?), ?)"
-		}
-		return "MAX(MIN(COALESCE(" + col + ", ''), ?), ?)"
-	}
-	relayIsNull := "? IS NULL"
-	if d == dialect.Postgres {
-		relayIsNull = "CAST(? AS INTEGER) IS NULL"
+		return "GREATEST(LEAST(COALESCE(observers." + col + ", ''), ?), ?)"
 	}
 	var err error
 	prep := func(q string) *sql.Stmt {
@@ -114,10 +107,6 @@ func (w *Writer) Upsert(id, name, iata, lastSeen, ingestNow string, m Meta) erro
 // UpdateRetained applies a retained status message's metadata to an existing
 // observer only: no insert, no last_seen, no packet_count, no reactivation.
 func (w *Writer) UpdateRetained(id, name, iata string, m Meta) error {
-	relayIsNull := "? IS NULL"
-	if w.d == dialect.Postgres {
-		relayIsNull = "CAST(? AS INTEGER) IS NULL"
-	}
 	_, err := w.db.Exec(w.d.Rebind(`
 		UPDATE observers SET
 			name = COALESCE(?, name),
@@ -207,8 +196,8 @@ func (w *Writer) RecordNaiveSkew(id string, deltaSec int64, now, windowStart str
 	return err
 }
 
-// PostgresDDL creates observers on Postgres with the SQLite columns plus idx,
-// the explicit key that takes the place of SQLite's rowid (D9).
+// PostgresDDL creates observers with idx, the integer key observations refer
+// to (D9).
 const PostgresDDL = `
 CREATE TABLE IF NOT EXISTS observers (
 	id                   TEXT PRIMARY KEY,
@@ -236,28 +225,3 @@ CREATE TABLE IF NOT EXISTS observers (
 CREATE INDEX IF NOT EXISTS idx_observers_last_seen ON observers (last_seen);
 CREATE INDEX IF NOT EXISTS idx_observers_iata_norm ON observers (UPPER(TRIM(iata)));
 `
-
-const copyCols = "id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, " +
-	"battery_mv, uptime_secs, noise_floor, inactive, last_packet_at, clock_skew_seconds, clock_skew_count_24h, " +
-	"clock_last_naive_at, can_relay, can_relay_seen"
-
-// CopyToPostgres copies observers from a SQLite analyzer DB into an empty
-// Postgres table created from PostgresDDL, writing each row's SQLite rowid
-// into idx so every observation keeps pointing at the same observer, then
-// moves the idx sequence on. Returns the rows copied.
-func CopyToPostgres(src, dst *sql.DB) (int64, error) {
-	tx, err := dst.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	n, err := pgcopy.TableAs(src, tx, "observers",
-		"rowid, "+copyCols, "idx, "+copyCols, "isssssissssiifisiisii", "rowid")
-	if err != nil {
-		return n, err
-	}
-	if err := pgcopy.MoveSequence(tx, "observers", "idx"); err != nil {
-		return n, err
-	}
-	return n, tx.Commit()
-}

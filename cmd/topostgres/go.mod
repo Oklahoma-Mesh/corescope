@@ -3,11 +3,11 @@ module github.com/corescope/topostgres
 go 1.25.0
 
 require (
-	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/meshcore-analyzer/dbconfig v0.0.0
-	github.com/meshcore-analyzer/dbschema v0.0.0
 	github.com/meshcore-analyzer/pgconn v0.0.0
 	github.com/meshcore-analyzer/store v0.0.0
+	github.com/meshcore-analyzer/users v0.0.0
+	modernc.org/sqlite v1.34.5
 )
 
 require (
@@ -27,17 +27,12 @@ require (
 	modernc.org/libc v1.55.3 // indirect
 	modernc.org/mathutil v1.6.0 // indirect
 	modernc.org/memory v1.8.0 // indirect
-	modernc.org/sqlite v1.34.5 // indirect
 )
 
 replace github.com/meshcore-analyzer/dbconfig => ../../internal/dbconfig
 
-replace github.com/meshcore-analyzer/dbschema => ../../internal/dbschema
-
 replace github.com/meshcore-analyzer/pgconn => ../../internal/pgconn
 
 replace github.com/meshcore-analyzer/store => ../../internal/store
-
-require github.com/meshcore-analyzer/users v0.0.0
 
 replace github.com/meshcore-analyzer/users => ../../internal/users

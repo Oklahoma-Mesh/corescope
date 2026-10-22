@@ -9,62 +9,8 @@ import (
 	"github.com/meshcore-analyzer/store/clientrx"
 )
 
-// rfSQLiteDDL is client_rf_samples and client_rx_observations as cmd/ingestor
-// creates them.
-const rfSQLiteDDL = `
-CREATE TABLE client_rx_observations (
-	id            INTEGER PRIMARY KEY AUTOINCREMENT,
-	rx_pubkey     TEXT NOT NULL,
-	rx_at         TEXT NOT NULL,
-	ingested_at   TEXT NOT NULL,
-	pkt_hash      TEXT NOT NULL,
-	route_type    INTEGER NOT NULL,
-	payload_type  INTEGER NOT NULL,
-	code1         TEXT,
-	code2         TEXT,
-	scope_name    TEXT,
-	hash_size     INTEGER NOT NULL,
-	hop_count     INTEGER NOT NULL,
-	path_json     TEXT,
-	forwarder     TEXT,
-	snr           REAL,
-	rssi          INTEGER,
-	lat           REAL NOT NULL,
-	lon           REAL NOT NULL,
-	pos_acc_m     REAL,
-	UNIQUE(rx_pubkey, pkt_hash, rx_at)
-);
-CREATE TABLE client_rf_samples (
-	id           INTEGER PRIMARY KEY AUTOINCREMENT,
-	rx_pubkey    TEXT NOT NULL,
-	sampled_at   TEXT NOT NULL,
-	ingested_at  TEXT NOT NULL,
-	lat          REAL NOT NULL,
-	lon          REAL NOT NULL,
-	pos_acc_m    REAL,
-	stationary   INTEGER NOT NULL DEFAULT 0,
-	uptime_secs  INTEGER NOT NULL,
-	battery_mv   INTEGER,
-	queue_len    INTEGER,
-	errors       INTEGER,
-	noise_floor  INTEGER,
-	last_rssi    INTEGER,
-	last_snr     REAL,
-	tx_air_secs  INTEGER,
-	rx_air_secs  INTEGER,
-	recv         INTEGER,
-	sent         INTEGER,
-	flood_rx     INTEGER,
-	direct_rx    INTEGER,
-	flood_tx     INTEGER,
-	direct_tx    INTEGER,
-	recv_errors  INTEGER,
-	UNIQUE(rx_pubkey, sampled_at)
-);
-`
-
 func eachRfBackend(t *testing.T, fn func(t *testing.T, b backend)) {
-	eachBackend(t, rfSQLiteDDL, clientrx.PostgresRfDDL, fn)
+	eachBackend(t, clientrx.PostgresRfDDL, fn)
 }
 
 func i64(v int64) *int64 { return &v }
@@ -196,8 +142,7 @@ func TestRxObservationsInsertAndPrune(t *testing.T) {
 	})
 }
 
-// allRows returns every row of a table as strings, ordered by id, so two
-// databases' copies can be compared column by column.
+// allRows returns every row of a table as strings, ordered by id.
 func allRows(t *testing.T, db *sql.DB, table string) [][]string {
 	t.Helper()
 	rows, err := db.Query(`SELECT * FROM ` + table + ` ORDER BY id`)
@@ -226,38 +171,4 @@ func allRows(t *testing.T, db *sql.DB, table string) [][]string {
 		out = append(out, row)
 	}
 	return out
-}
-
-func TestCopyClientRf(t *testing.T) {
-	bothBackends(t, rfSQLiteDDL, clientrx.PostgresRfDDL, func(t *testing.T, lite, pg backend) {
-		w := clientrx.NewWriter(lite.db, lite.d)
-		full := &clientrx.RfSample{RxPubkey: "aa", SampledAt: "2026-10-20T10:00:00.000Z", IngestedAt: "2026-10-20T10:00:01.000Z",
-			Lat: 36.125, Lon: -95.75, PosAccM: fp(4.5), Stationary: true, UptimeSecs: 86400,
-			BatteryMV: ip(4100), QueueLen: ip(0), Errors: ip(2), NoiseFloor: ip(-112), LastRSSI: ip(-80), LastSNR: fp(6.25),
-			TxAirSecs: i64(11), RxAirSecs: i64(22), Recv: i64(33), Sent: i64(44), FloodRx: i64(5), DirectRx: i64(6),
-			FloodTx: i64(7), DirectTx: i64(8), RecvErrors: i64(9)}
-		insertSamples(t, w, full, sample("bb", "2026-10-20T11:00:00.000Z", 1, false, 5, nil, nil))
-		if _, err := w.InsertRxObservation(&clientrx.RxObservation{RxPubkey: "aa", RxAt: "2026-10-20T10:00:00.123Z",
-			IngestedAt: "2026-10-20T10:00:01.000Z", PktHash: "abc", RouteType: 1, PayloadType: 5, Code1: sp("c1"),
-			ScopeName: sp("#tulsa"), HashSize: 2, HopCount: 3, PathJSON: sp(`["aa","bb"]`), Forwarder: sp("bb"),
-			SNR: fp(-4.5), RSSI: ip(-99), Lat: 36.1, Lon: -95.9, PosAccM: fp(3)}); err != nil {
-			t.Fatal(err)
-		}
-		n, err := clientrx.CopyRfToPostgres(lite.db, pg.db)
-		if err != nil || n != 3 {
-			t.Fatalf("copied %d, %v; want 3", n, err)
-		}
-		for _, table := range []string{"client_rf_samples", "client_rx_observations"} {
-			a, b := allRows(t, lite.db, table), allRows(t, pg.db, table)
-			if !reflect.DeepEqual(a, b) {
-				t.Fatalf("%s differs:\nsqlite   %v\npostgres %v", table, a, b)
-			}
-		}
-		// New samples continue after the copied ids.
-		insertSamples(t, clientrx.NewWriter(pg.db, pg.d), sample("cc", "2026-10-21T00:00:00.000Z", 1, false, 1, nil, nil))
-		var id int
-		if err := pg.db.QueryRow(`SELECT id FROM client_rf_samples WHERE rx_pubkey = 'cc'`).Scan(&id); err != nil || id != 3 {
-			t.Fatalf("id after copy = %d, %v; want 3", id, err)
-		}
-	})
 }

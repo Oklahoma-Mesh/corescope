@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -11,8 +9,8 @@ import (
 	"github.com/meshcore-analyzer/store/handoff"
 )
 
-// On Postgres the server's requests and snapshots come from the handoff
-// tables, and the ingestor's stats go to one (M3); no file is involved.
+// The server's requests and snapshots come from the handoff tables, and the
+// ingestor's stats go to one (M3).
 
 func TestPruneRequestsFromPostgres(t *testing.T) {
 	s := newTestStore(t)
@@ -42,9 +40,6 @@ func TestPruneRequestsFromPostgres(t *testing.T) {
 	if res2, _, _ := handoff.PruneStatus(s.db, "ab12"); !reflect.DeepEqual(res, res2) {
 		t.Errorf("the request ran twice: %+v then %+v", res, res2)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(s.path), "prune-requests")); err == nil {
-		t.Error("a prune-requests directory was created on Postgres")
-	}
 }
 
 func TestMultibyteCapFromPostgres(t *testing.T) {
@@ -72,7 +67,6 @@ func TestMultibyteCapFromPostgres(t *testing.T) {
 
 func TestStatsWriterToPostgres(t *testing.T) {
 	s := newTestStore(t)
-	t.Setenv("CORESCOPE_INGESTOR_STATS", filepath.Join(t.TempDir(), "stats.json"))
 	s.Stats.TransmissionsInserted.Store(5)
 	stop := StartStatsFileWriter(s, 20*time.Millisecond)
 	deadline := time.Now().Add(5 * time.Second)
@@ -91,9 +85,6 @@ func TestStatsWriterToPostgres(t *testing.T) {
 	var snap IngestorStatsSnapshot
 	if err := json.Unmarshal(doc, &snap); err != nil || snap.TxInserted != 5 || snap.SampledAt == "" {
 		t.Fatalf("stats = %s (%v)", doc, err)
-	}
-	if _, err := os.Stat(os.Getenv("CORESCOPE_INGESTOR_STATS")); err == nil {
-		t.Error("the stats file was written on Postgres")
 	}
 }
 

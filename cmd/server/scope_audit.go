@@ -92,34 +92,6 @@ func splitRegionsCSV(csv string) []string {
 	return regions
 }
 
-// CurrentDeclaredRegions returns pubkey's most recently declared region
-// list, or nil (not an error) when the repeater has never successfully
-// answered, or when node_declared_regions is absent (an older database that
-// predates this table).
-//
-// "Most recent" is ordered by the greatest observed_at, NEVER ingested_at —
-// mirrors the ingestor's own CurrentDeclaredRegions exactly: a drive
-// buffered offline can arrive days late, and ordering by arrival would let
-
-// declaredRegionsTablePresent reports whether node_declared_regions exists,
-// re-probing while it has not been seen. The startup probe alone is not
-// enough: the ingestor creates the table as part of its own schema setup, and
-// supervisord starts both processes together, so a server that probed first
-// would ignore every mobile-client region answer until its next restart.
-// Once seen the answer latches, so the steady state costs nothing; until
-// then it is one sqlite_master lookup per caller, and both callers sit
-// behind 30s caches.
-func (db *DB) declaredRegionsTablePresent() bool {
-	if db.hasDeclaredRegionsTable || db.declaredRegionsTableLate.Load() {
-		return true
-	}
-	if !declregions.NewReader(db.conn, db.dialect).Present() {
-		return false
-	}
-	db.declaredRegionsTableLate.Store(true)
-	return true
-}
-
 type DeclaredRegionsRow struct {
 	Target     string
 	ObservedAt string
@@ -161,41 +133,37 @@ func (db *DB) AllCurrentDeclaredRegions() ([]DeclaredRegionsRow, error) {
 		merged[r.Target] = r
 	}
 
-	if db.hasConfiguredScope {
-		rows, err := db.conn.Query(`
-			SELECT public_key, COALESCE(configured_scope_at, ''), configured_scope
-			FROM nodes
-			WHERE configured_scope IS NOT NULL
-		`)
-		if err != nil {
-			return nil, fmt.Errorf("declared regions from configured_scope: %w", err)
-		}
-		for rows.Next() {
-			var d DeclaredRegionsRow
-			if err := rows.Scan(&d.Target, &d.ObservedAt, &d.RegionsCSV); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("declared regions from configured_scope scan: %w", err)
-			}
-			// Truncated has no equivalent on this source: the /neighbors report
-			// has a size cap but does not say whether it fired, and claiming
-			// false would invent a fact. The page omits the caveat instead.
-			keep(d)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("declared regions from configured_scope rows: %w", err)
-		}
-		rows.Close()
+	rows, err := db.conn.Query(`
+		SELECT public_key, COALESCE(configured_scope_at, ''), configured_scope
+		FROM nodes
+		WHERE configured_scope IS NOT NULL
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("declared regions from configured_scope: %w", err)
 	}
+	for rows.Next() {
+		var d DeclaredRegionsRow
+		if err := rows.Scan(&d.Target, &d.ObservedAt, &d.RegionsCSV); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("declared regions from configured_scope scan: %w", err)
+		}
+		// Truncated has no equivalent on this source: the /neighbors report
+		// has a size cap but does not say whether it fired, and claiming
+		// false would invent a fact. The page omits the caveat instead.
+		keep(d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("declared regions from configured_scope rows: %w", err)
+	}
+	rows.Close()
 
-	if db.declaredRegionsTablePresent() {
-		latest, err := declregions.NewReader(db.conn, db.dialect).LatestPerTarget()
-		if err != nil {
-			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
-		}
-		for _, l := range latest {
-			keep(DeclaredRegionsRow{Target: l.Target, ObservedAt: l.ObservedAt, RegionsCSV: l.RegionsCSV, Truncated: l.Truncated})
-		}
+	latest, err := declregions.NewReader(db.conn, db.dialect).LatestPerTarget()
+	if err != nil {
+		return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
+	}
+	for _, l := range latest {
+		keep(DeclaredRegionsRow{Target: l.Target, ObservedAt: l.ObservedAt, RegionsCSV: l.RegionsCSV, Truncated: l.Truncated})
 	}
 
 	if len(merged) == 0 {
@@ -384,16 +352,12 @@ func (db *DB) observerRegionClause(q interface {
 	if len(codes) == 0 {
 		return "", nil, nil
 	}
-	col, obsCol := "o.observer_id", "id"
-	if db.isV3 {
-		col, obsCol = "o.observer_idx", db.dialect.ObserverKey("observers")
-	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(codes)), ",")
 	args := make([]interface{}, len(codes))
 	for i, c := range codes {
 		args[i] = c
 	}
-	rows, err := q.Query("SELECT "+obsCol+" FROM observers WHERE UPPER(TRIM(iata)) IN ("+placeholders+")", args...)
+	rows, err := q.Query("SELECT "+db.dialect.ObserverKey("observers")+" FROM observers WHERE UPPER(TRIM(iata)) IN ("+placeholders+")", args...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -412,11 +376,12 @@ func (db *DB) observerRegionClause(q interface {
 	if len(ids) == 0 { // 1 = 0, not a bare 0: Postgres wants a boolean
 		return " AND 1 = 0", nil, nil
 	}
-	// The unary + keeps SQLite off the observer index. Driven from it, the
-	// scan reads every observation the region's observers ever made and checks
-	// the window per row (13.4s for one region over 24h on a live-shaped database);
-	// driven from the first_seen window like the unfiltered scan, 0.25s.
-	return " AND +" + col + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")", ids, nil
+	// The unary + keeps the planner off the observer index. Driven from it,
+	// the scan reads every observation the region's observers ever made and
+	// checks the window per row (13.4s for one region over 24h on a
+	// live-shaped database); driven from the first_seen window like the
+	// unfiltered scan, 0.25s.
+	return " AND +o.observer_idx IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")", ids, nil
 }
 
 // scopeAuditWindowMetaQuery reads the two per-TRANSMISSION facts the hop scan
@@ -429,7 +394,7 @@ func (db *DB) observerRegionClause(q interface {
 // Measured on the live-shaped staging database on 2026-09-07, a 7d window
 // yields 3,470,188 hop rows against 79,652 transmissions: 43 hop rows per
 // transmission, each of which was re-reading the same scope_name and
-// first_seen. SQLite spends 2.7s of the 16.7s that window cost; the rest was
+// first_seen. The database spent 2.7s of the 16.7s that window cost; the rest was
 // the Go side scanning columns it already knew.
 //
 // Every SQL-side attempt to shrink the hop scan itself measured worse on that
@@ -470,7 +435,7 @@ func (db *DB) observerRegionClause(q interface {
 // Measured on the live-shaped staging database on 2026-09-07, a 7d window
 // yields 3,470,188 hop rows against 79,652 transmissions: 43 hop rows per
 // transmission, each of which was re-reading the same scope_name and
-// first_seen. SQLite spends 2.7s of the 16.7s that window cost; the rest was
+// first_seen. The database spent 2.7s of the 16.7s that window cost; the rest was
 // the Go side scanning columns it already knew.
 //
 // Every SQL-side attempt to shrink the hop scan itself measured worse on that
