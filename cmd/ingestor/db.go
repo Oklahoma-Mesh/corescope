@@ -1586,7 +1586,9 @@ func (s *Store) RefreshPlannerStats(analysisLimit int) bool {
 // already sized for. It also records the refresh time, so the daily refresh
 // then waits 24 hours (#2146).
 func (s *Store) EnsurePlannerStats(analysisLimit int) bool {
-	if s.hasPlannerStats() {
+	// On Postgres there is no sqlite_stat1 to find, so without this every start
+	// warned of an ANALYZE that RefreshPlannerStats then skips.
+	if s.dialect == dialect.Postgres || s.hasPlannerStats() {
 		return false
 	}
 	log.Printf("[analyze] this database has no planner statistics; building them now. " +
