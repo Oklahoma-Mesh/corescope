@@ -201,6 +201,7 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 	JOIN transmissions t ON t.id = o.transmission_id
 	LEFT JOIN observers obs ON `+s.dialect.ObserverKey("obs")+` = o.observer_idx
 	WHERE o.timestamp > ?
+	AND o.direction IS DISTINCT FROM 'tx' -- the observer's own transmission, not a reception (#667)
 	ORDER BY o.timestamp, o.id
 	LIMIT ?`, watermarkEpoch, neighborBuilderMaxBatch)
 	if err != nil {
