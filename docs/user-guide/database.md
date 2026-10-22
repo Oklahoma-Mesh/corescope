@@ -1,82 +1,95 @@
 # Database
 
-CoreScope uses SQLite in WAL (Write-Ahead Log) mode for both the server
-(read-only) and ingestor (read-write).
+CoreScope stores everything in one PostgreSQL database. The ingestor is the
+only process that writes measurement data; the server opens read-only
+sessions (it writes only a few hand-off tables, and the accounts of the
+optional [user management](accounts.md)). See
+[deployment](../deployment.md) for running the database in Kubernetes.
 
-## WAL mode
+## Requirements
 
-WAL mode allows concurrent reads while writes happen. It is set automatically
-at connection time via `PRAGMA journal_mode=WAL`. No operator action needed.
+- **PostgreSQL 16 or newer.** The hop index uses `IS JSON`, added in 16.
+- **Byte-wise collation (`C`).** CoreScope compares text keys and timestamps
+  with `<` and `ORDER BY` and needs byte order. Both binaries check at
+  startup and refuse a linguistic collation such as `en_US.UTF-8`. Create the
+  database with it, for example:
 
-The WAL file (`meshcore.db-wal`) grows during writes and is checkpointed
-(merged back into the main DB) periodically and at clean shutdown.
+  ```sql
+  CREATE DATABASE corescope OWNER corescope
+    TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C' ENCODING 'UTF8';
+  ```
 
-## Auto-vacuum
+  With CloudNativePG, set `localeCollate: C` and `localeCType: C` under
+  `bootstrap.initdb`.
 
-By default, SQLite does not shrink the database file after `DELETE` operations.
-Deleted pages are marked free and reused by future writes, but the file size
-on disk stays the same. This is surprising when lowering retention settings.
+## Connection
 
-### New databases
+Both binaries read the connection string from the `CORESCOPE_POSTGRES_DSN`
+environment variable, or else from `db.postgres` in `config.json`:
 
-Databases created after this feature was added automatically have
-`PRAGMA auto_vacuum = INCREMENTAL`. After each retention reaper cycle,
-CoreScope runs `PRAGMA incremental_vacuum(N)` to return free pages to the OS.
+```json
+"db": {
+  "postgres": "postgres://corescope:secret@db:5432/corescope?sslmode=require"
+}
+```
 
-### Existing databases
-
-The `auto_vacuum` mode is stored in the database header and can only be changed
-by rewriting the entire file with `VACUUM`. CoreScope will **not** do this
-automatically — on large databases (5+ GB seen in the wild) it takes minutes
-and holds an exclusive lock.
-
-**To migrate an existing database:**
-
-1. At startup, CoreScope logs a warning:
-   ```
-   [db] auto_vacuum=NONE — DB needs one-time VACUUM to enable incremental auto-vacuum.
-   ```
-2. **Ensure at least 2× the database file size in free disk space.** Full VACUUM
-   creates a temporary copy of the entire file — on a near-full disk it will fail.
-3. Set `db.vacuumOnStartup: true` in your `config.json`:
-   ```json
-   {
-     "db": {
-       "vacuumOnStartup": true
-     }
-   }
-   ```
-4. Restart CoreScope. The one-time `VACUUM` will run and block startup.
-5. After migration, remove or set `vacuumOnStartup: false` — it's not needed again.
-
-### Configuration
+Prefer the environment variable: it keeps the password out of the config
+file (in Kubernetes it comes from a Secret). Without either, both binaries
+refuse to start. A `dbPath` left over from an older config is ignored and
+logged.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `db.vacuumOnStartup` | `false` | One-time full VACUUM to enable incremental auto-vacuum |
-| `db.incrementalVacuumPages` | `1024` | Pages returned to OS per reaper cycle |
+| `db.postgres` | — | Connection string (overridden by `CORESCOPE_POSTGRES_DSN`) |
+| `db.load.chunkSize` | `10000` | Transmissions the server reads per chunk while loading its in-memory store at startup |
 
-## Manual VACUUM
+## Schema
 
-You can also run a manual vacuum from the SQLite CLI:
-
-```bash
-sqlite3 data/meshcore.db "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"
-```
-
-This is equivalent to `vacuumOnStartup: true` but can be done offline.
-
-> ⚠️ Full VACUUM requires **2× the database file size** in free disk space (it
-> creates a temporary copy). Check with `ls -lh data/meshcore.db` before running.
-
-## Checking current mode
+The ingestor creates and updates the tables at startup, in the schema the
+connection's `search_path` selects (normally `public`). To create them
+without starting ingestion, for example before loading data:
 
 ```bash
-sqlite3 data/meshcore.db "PRAGMA auto_vacuum;"
+corescope-ingestor -config config.json -init-db
 ```
 
-- `0` = NONE (default for old databases)
-- `1` = FULL (automatic, but slower writes)
-- `2` = INCREMENTAL (recommended — CoreScope triggers vacuum after deletes)
+User management keeps its accounts in a separate `users` schema of the same
+database, which the server creates when the feature is enabled.
 
-See [#919](https://github.com/Kpa-clawbot/CoreScope/issues/919) for background on this feature.
+Besides the measurement tables (`transmissions`, `observations`, `nodes`,
+`observers`, `observer_metrics`, ...), a few small tables carry what the
+server and the ingestor hand each other: `prune_requests` (geo-prune
+requests and their results), `mbcap_snapshot` (the multi-byte capability
+snapshot), `ingestor_stats` (the ingestor's write statistics for the Perf
+page) and `settings` (the geo filter saved from the Customizer).
+
+## Retention and disk space
+
+The ingestor applies the `retention.*` settings (see
+[Configuration](configuration.md#retention)) at startup and then on its own
+timers (packets, metrics and observers daily, stale nodes hourly). Deleted
+rows leave dead tuples that Postgres's autovacuum reclaims for reuse; as with
+any Postgres table, the files do not shrink on their own. To return the
+space to the filesystem after lowering retention a lot, run `VACUUM FULL` on
+the large tables (it locks each table while it runs) or use `pg_repack`.
+
+The **Perf** page (`/api/perf`) shows the database size, cache hit rate,
+connections, and the largest tables with their dead rows and last
+(auto)vacuum.
+
+## Backups
+
+CoreScope has no backup endpoint: back up the database like any other
+Postgres database, with `pg_dump` or your operator's backups (for example
+CloudNativePG's scheduled backups to object storage). A dump of the whole
+database includes the `users` schema, so accounts are covered too.
+
+```bash
+pg_dump --format=custom --file=corescope.dump "$CORESCOPE_POSTGRES_DSN"
+```
+
+## Moving from a SQLite deployment
+
+An upstream CoreScope deployment (`meshcore.db`, and `users.db` with user
+management) is copied into Postgres once with `corescope-topostgres`; see
+[deployment](../deployment.md).

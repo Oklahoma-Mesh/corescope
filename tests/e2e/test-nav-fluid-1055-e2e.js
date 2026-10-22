@@ -12,9 +12,9 @@
  * Post-fix: Priority+ collapses at all widths >=768px when needed.
  *
  * Run against a CoreScope server (defaults to localhost:13581 with the
- * E2E fixture DB, matching the playwright job in .github/workflows/deploy.yml).
+ * E2E fixture database built by scripts/e2e-db.sh).
  *
- * CI gating: when CHROMIUM_REQUIRE=1 (set by the GH Actions workflow) a
+ * CI gating: when CHROMIUM_REQUIRE=1 a
  * missing/broken Chromium is a HARD FAIL — no soft-skip. Locally the
  * test is allowed to skip so devs without Playwright browsers installed
  * can still run other tests.

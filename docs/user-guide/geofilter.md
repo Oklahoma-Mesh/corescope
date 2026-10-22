@@ -32,9 +32,11 @@ Add a `geo_filter` block to `config.json`:
 | `polygon` | `[[lat, lon], ...]` | Array of at least 3 coordinate pairs defining the boundary |
 | `bufferKm` | number | Extra distance (km) outside the polygon edge that is also accepted. `0` = exact boundary |
 
-Both the server and the ingestor read `geo_filter` from `config.json`. Restart both after changing this section manually.
+Both the server and the ingestor read `geo_filter` from `config.json` at startup. Restart both after changing this section manually.
 
 To disable filtering entirely, remove the `geo_filter` block.
+
+A filter saved from the Customizer (below) is stored in the database and takes precedence over `config.json`: once one has been saved, the `geo_filter` block in `config.json` is no longer used, and a later change goes through the Customizer (or `PUT /api/config/geo-filter`) too. Removing the filter there stores "no filter", which also overrides `config.json`.
 
 ### Legacy bounding box
 
@@ -53,14 +55,14 @@ Prefer the polygon format — it supports irregular shapes and the `bufferKm` ma
 
 ## Configuring via the customizer
 
-If your server has an `apiKey` configured, the **GeoFilter tab** in the Customizer lets you edit the polygon visually without touching `config.json`:
+If your server has an `apiKey` configured (or you are signed in as an admin with [user accounts](accounts.md) on), the **GeoFilter tab** in the Customizer lets you edit the polygon visually without touching `config.json`:
 
 1. Open the Customizer (nav bar → customize icon)
 2. Click the **🗺️ GeoFilter** tab
 3. Click on the map to draw your polygon (at least 3 points)
 4. Adjust **Buffer km**
 5. Enter your **Server API Key** (the `apiKey` value from `config.json`)
-6. Click **Save to server** — the filter is applied immediately, no restart needed
+6. Click **Save to server**. The filter is saved in the database (the `settings` table) and applied by this server at once; other server replicas pick it up within 30 seconds and the ingestor within 60 seconds. No restart needed.
 
 The editing controls only appear when the server has a write-capable API key configured. On deployments without an `apiKey`, the tab shows the current polygon as read-only.
 
@@ -74,11 +76,9 @@ For a full-screen editing experience, use the built-in GeoFilter Builder at `/ge
 2. Click on the map to add polygon vertices
 3. Adjust **Buffer km** (default 20)
 4. Copy the generated JSON from the output panel
-5. Paste it as a top-level key into `config.json` and restart the server
+5. Paste it as a top-level key into `config.json` and restart the server and the ingestor (or save it from the Customizer instead, see above)
 
 The builder is also accessible from the Customizer's Export tab via the **GeoFilter Builder →** link.
-
-For local/offline use without a running server, open `tools/geofilter-builder.html` directly in a browser.
 
 ## API endpoint
 
@@ -92,7 +92,7 @@ Returns the current geo filter configuration. Also includes a `writeEnabled` boo
 PUT /api/config/geo-filter
 ```
 
-Requires `X-API-Key` header. Saves the polygon to `config.json` and applies it in-memory immediately.
+Requires the `X-API-Key` header (or an admin session). Saves the polygon in the database's `settings` table and applies it on this server immediately; other servers re-read it every 30 seconds, the ingestor every 60 seconds. The saved filter overrides `geo_filter` in `config.json`.
 
 Request body:
 ```json
@@ -106,12 +106,23 @@ POST /api/admin/prune-geo-filter
 POST /api/admin/prune-geo-filter?confirm=true
 ```
 
-Requires `X-API-Key` header. Without `?confirm=true`, performs a dry run and returns the list of nodes that would be deleted. With `?confirm=true`, permanently deletes them from the database.
+Requires the `X-API-Key` header (or an admin session). Without `?confirm=true`, performs a dry run and returns the nodes that fall outside the filter:
 
-Response (dry run or confirmed):
 ```json
-{"deleted": 5, "nodes": [{"pubKey": "...", "name": "NodeName", "lat": 51.12, "lon": 4.50}]}
+{"dryRun": true, "count": 5, "nodes": [{"pubkey": "...", "name": "NodeName", "lat": 51.12, "lon": 4.50}]}
 ```
+
+With `?confirm=true`, the body must carry the public keys from the preview (`{"pubkeys": ["...", ...]}`); only those still outside the filter are deleted. The server does not delete anything itself: it queues the request for the ingestor (the only process that writes the database), which runs queued requests every 15 seconds. The response is `202 Accepted`:
+
+```json
+{"dryRun": false, "accepted": true, "requestId": "...", "count": 5, "nodes": [...], "statusUrl": "/api/admin/prune-geo-filter/status?id=..."}
+```
+
+```
+GET /api/admin/prune-geo-filter/status?id=<requestId>
+```
+
+Reports `{"status": "pending"}` until the ingestor has run the request, then `{"status": "done", "deleted": N, ...}` (or `"error"` with an `error` message). Unknown ids return 404.
 
 ## Cleaning up historical nodes
 
@@ -121,32 +132,10 @@ The ingestor prevents new out-of-bounds nodes from being ingested, but it does n
 
 If `writeEnabled` is true (server has a write-capable `apiKey`), the GeoFilter tab shows a **Prune nodes** section at the bottom:
 
-1. Click **Preview** — the server dry-runs the deletion and lists every node that falls outside the current polygon + buffer. No data is deleted yet.
+1. Click **Preview prune** — the server dry-runs the deletion and lists every node that falls outside the current polygon + buffer. No data is deleted yet.
 2. Review the list. It shows the node name (or public key) and coordinates.
-3. Click **Confirm delete** to permanently remove those nodes from the database.
+3. Click **Delete nodes**. The request is queued for the ingestor, which removes those nodes from the database within about 15 seconds.
 
 Nodes without GPS coordinates are always kept.
 
-### CLI alternative (Python script)
-
-**File:** `scripts/prune-nodes-outside-geo-filter.py`
-
-```bash
-# Dry run — shows what would be deleted without making changes
-python3 scripts/prune-nodes-outside-geo-filter.py --dry-run
-
-# Default paths: /app/data/meshcore.db and /app/config.json
-python3 scripts/prune-nodes-outside-geo-filter.py
-
-# Custom paths
-python3 scripts/prune-nodes-outside-geo-filter.py /path/to/meshcore.db \
-  --config /path/to/config.json
-
-# In Docker
-docker exec -it meshcore-analyzer \
-  python3 /app/scripts/prune-nodes-outside-geo-filter.py --dry-run
-```
-
-The script reads `geo_filter.polygon` and `geo_filter.bufferKm` from config, lists nodes that fall outside, then asks for `yes` confirmation before deleting. Nodes without coordinates are always kept.
-
-Both the UI button and the script are **one-time migration tools** — run once after first configuring `geo_filter` to clean up pre-filter data. The ingestor handles all subsequent filtering automatically.
+The UI button is a **one-time cleanup** — run it once after first configuring `geo_filter` to remove pre-filter data. The ingestor handles all subsequent filtering automatically.

@@ -166,8 +166,7 @@ async function gotoPackets(page) {
     // already gated independently:
     //   - z-index band: "Z-scale: dropdown selectors compute z-index in
     //     [100,199] band" (below)
-    //   - opacity / undefined vars: scripts/check-css-vars.js (CI lint,
-    //     wired in deploy.yml)
+    //   - opacity / undefined vars: scripts/check-css-vars.js (lint)
     // Reintroducing a "no rect overlap" assertion would require pinning
     // the toolbar to a single non-wrapping row, which contradicts the
     // responsive design the rest of this file exercises.

@@ -173,8 +173,8 @@ function assert(c, m) { if (!c) throw new Error(m || 'assertion failed'); }
     await page.evaluate(() => localStorage.removeItem('corescope_saved_filters_v1'));
   });
 
-  // Reuse the real three-observation transmission seeded by deploy.yml for
-  // #1486. Missing fixture data must fail, never silently skip this regression.
+  // Reuse the real three-observation transmission that
+  // test-fixtures/e2e-seed.sql (scripts/e2e-db.sh) seeds for #1486. Missing fixture data must fail, never silently skip this regression.
   for (const routeKind of ['hash', 'id']) {
     await step('#2091: ' + routeKind + ' observation deep link survives filters and refresh', async () => {
       const response = await ctx.request.get(BASE + '/api/packets/fae0c9e6d357a814');

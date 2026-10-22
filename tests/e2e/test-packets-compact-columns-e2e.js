@@ -44,7 +44,7 @@ const MAX_WIDTH = {
 
 async function gotoPackets(page, prefs) {
   // The window goes in the URL: mobile clamps a stored window above 180min
-  // back to 15min, and the fixture is freshened at the start of the CI job.
+  // back to 15min, and scripts/e2e-db.sh freshens the fixture only once, before the run.
   await page.goto(BASE + '/#/packets?timeWindow=10080', { waitUntil: 'domcontentloaded' });
   await page.evaluate((extra) => {
     localStorage.removeItem('packets-visible-cols');

@@ -3,15 +3,15 @@
  *   BASE_URL      server with userManagement on + fake mailer (-tags e2etest build)
  *   BASE_URL_OFF  the regular fixture server (feature off)
  *
- * Local run (never point the servers at the tracked fixture; migrate a copy):
- *   cp test-fixtures/e2e-fixture.db "$TMP/on.db"; cp test-fixtures/e2e-fixture.db "$TMP/off.db"
- *   corescope-migrate -db "$TMP/on.db"; corescope-migrate -db "$TMP/off.db"
+ * Local run (two E2E databases from scripts/e2e-db.sh, never a shared one):
+ *   ON=$(scripts/e2e-db.sh "$ADMIN_DSN" e2e_on); OFF=$(scripts/e2e-db.sh "$ADMIN_DSN" e2e_off)
  *   (cd cmd/server && go build -o ../../corescope-server . && go build -tags e2etest -o ../../corescope-server-e2e .)
  *   # config.json for the on-server (in $CFGDIR): port 13582, userManagement {enabled: true,
- *   #   dbPath "users.db", adminEmails ["admin@e2e.test"], publicBaseUrl "http://localhost:13582",
+ *   #   adminEmails ["admin@e2e.test"], publicBaseUrl "http://localhost:13582",
  *   #   mail {provider "fake", fromEmail "noreply@e2e.test"}, channelProposals {enabled: true}, notifications {enabled: true}}
- *   corescope-server -port 13581 -db "$TMP/off.db" -public public &
- *   (cd "$CFGDIR" && corescope-server-e2e -config-dir . -port 13582 -db "$TMP/on.db" -public <repo>/public) &
+ *   #   (the accounts go into the database's users schema)
+ *   CORESCOPE_POSTGRES_DSN="$OFF" corescope-server -port 13581 -public public &
+ *   CORESCOPE_POSTGRES_DSN="$ON" corescope-server-e2e -config-dir "$CFGDIR" -port 13582 -public <repo>/public &
  *   BASE_URL=http://localhost:13582 BASE_URL_OFF=http://localhost:13581 node tests/e2e/test-user-management-e2e.js
  * Set CHROMIUM_PATH to a Chrome/Chromium binary if Playwright's own is not installed.
  */

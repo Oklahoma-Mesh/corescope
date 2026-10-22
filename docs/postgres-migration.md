@@ -188,7 +188,7 @@ own, needed by the server's startup load:
   reverting each and watching only the Postgres case fail.
 
 The server-reads slice added (each checked against a real Postgres 17):
-- **Parity test** (`cmd/server/postgres_parity_test.go`): copies a production
+- **Parity test** (`cmd/server/postgres_parity_test.go`, removed with SQLite in M5): copies a production
   copy into a throwaway Postgres schema with `store/migrate`, opens it with
   `OpenPostgres`, and runs 76 `DB` reads (packet lists under each filter,
   grouped packets, nodes under each sort, observers, channels, traces,
@@ -223,7 +223,7 @@ The server-reads slice added (each checked against a real Postgres 17):
   order on every load, and topology's best-path lists can differ in content.
 
 The runtime slice added (each checked against a real Postgres 17):
-- **Ingest parity test** (`cmd/ingestor/postgres_ingest_parity_test.go`):
+- **Ingest parity test** (`cmd/ingestor/postgres_ingest_parity_test.go`, removed with SQLite in M5):
   replays the newest observations of a production copy as MQTT packet
   messages, with every observer's status every 1,000 packets, into a fresh
   SQLite store and a fresh Postgres store side by side, then builds the

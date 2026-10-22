@@ -1,6 +1,6 @@
 # CoreScope — API Contract Specification
 
-> **Authoritative contract.** Both the Node.js and Go backends MUST conform to this spec.
+> **Authoritative contract.** The Go server (`cmd/server`) MUST conform to this spec.
 > The frontend relies on these exact shapes. Breaking changes require a spec update first.
 
 **Version:** 1.1.0
@@ -293,7 +293,6 @@ Detailed performance metrics per endpoint.
     "inserts":           number,
     "queries":           number,
     "inMemory":          number,
-    "sqliteOnly":        boolean,
     "maxPackets":        number,
     "estimatedMB":       number,
     "maxMB":             number,
@@ -304,11 +303,27 @@ Detailed performance metrics per endpoint.
       "advertByObserver":  number
     }
   },
-  "sqlite": {
-    "dbSizeMB":    number,
-    "walSizeMB":   number,
-    "freelistMB":  number,
-    "walPages":    { "total": number, "checkpointed": number, "busy": number } | null,
+  "database": {                    // Postgres, from pg_stat_database / pg_stat_user_tables
+    "backend":        "postgres",
+    "sizeMB":         number,
+    "cacheHitRate":   number,       // shared-buffer hits / block reads, 0..1
+    "connections":    number,
+    "maxConnections": number,
+    "commits":        number,
+    "rollbacks":      number,
+    "deadlocks":      number,
+    "tempBytes":      number,
+    "statsReset":     string,       // optional; counters run from here
+    "tables": [                     // largest tables first
+      {
+        "name":        string,
+        "sizeMB":      number,      // with indexes and TOAST
+        "liveRows":    number,
+        "deadRows":    number,
+        "lastVacuum":  string,      // optional
+        "lastAnalyze": string       // optional
+      }
+    ],
     "rows": {
       "transmissions": number,
       "observations":  number,

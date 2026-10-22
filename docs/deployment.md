@@ -1,14 +1,22 @@
 # CoreScope Deployment Guide
 
-Comprehensive guide to deploying and operating CoreScope. For a quick start, see [DEPLOY.md](../DEPLOY.md).
+How to run CoreScope (this Postgres fork) in production: on Kubernetes, with
+a Postgres database managed by CloudNativePG. The pieces are generic; any
+Postgres 16+ with the `C` collation and any way of running two containers
+works the same way.
 
 ## Table of Contents
 
-- [System Requirements](#system-requirements)
-- [Docker Deployment](#docker-deployment)
-- [Configuration Reference](#configuration-reference)
-- [MQTT Setup](#mqtt-setup)
+- [What runs](#what-runs)
+- [Requirements](#requirements)
+- [The image](#the-image)
+- [Database](#database)
+- [Configuration](#configuration)
+- [Kubernetes example](#kubernetes-example)
+- [MQTT](#mqtt)
 - [TLS / HTTPS](#tls--https)
+- [Moving an upstream SQLite deployment to Postgres](#moving-an-upstream-sqlite-deployment-to-postgres)
+- [API Documentation](#api-documentation)
 - [Behind a CDN (Cloudflare, Fastly)](#behind-a-cdn-cloudflare-fastly)
 - [Monitoring & Health Checks](#monitoring--health-checks)
 - [Backup & Restore](#backup--restore)
@@ -16,280 +24,151 @@ Comprehensive guide to deploying and operating CoreScope. For a quick start, see
 
 ---
 
-## System Requirements
+## What runs
 
-| Resource | Minimum | Recommended |
-|----------|---------|-------------|
-| RAM | 256 MB | 512 MB+ |
-| Disk | 500 MB (image + DB) | 2 GB+ for long-term data |
-| CPU | 1 core | 2+ cores |
-| Architecture | `linux/amd64`, `linux/arm64` | — |
-| Docker | 20.10+ | Latest stable |
+| Process | Role | Replicas |
+|---------|------|----------|
+| `corescope-ingestor` | Subscribes to MQTT, decodes packets, writes them to Postgres. Creates and migrates the tables at startup and runs retention. The **only** writer of measurement data. | exactly 1 |
+| `corescope-server` | HTTP API, WebSocket broadcast and the static frontend on port 3000. Reads the analyzer tables in read-only sessions into an in-memory packet store. Stateless. | 1 or more |
 
-CoreScope runs well on Raspberry Pi 4/5 (ARM64). The Go server uses ~300 MB RAM for 56K+ packets.
+The two share nothing but the database. What they hand each other (a
+confirmed geo-prune, the multi-byte capability snapshot, the ingestor's
+counters, the geo_filter an admin saved in the UI) lives in small tables
+(`prune_requests`, `mbcap_snapshot`, `ingestor_stats`, `settings`), so no
+shared volume is needed and the config can be a read-only mount. See
+[postgres-migration.md](postgres-migration.md) (D27) for the design.
 
----
-
-## Docker Deployment
-
-### Quick Start (one command)
-
-```bash
-docker run -d --name corescope \
-  -p 80:80 \
-  -v corescope-data:/app/data \
-  ghcr.io/kpa-clawbot/corescope:latest
-```
-
-Open `http://localhost` — you'll see an empty dashboard ready to receive packets.
-
-No `config.json` is required. The server starts with sensible defaults:
-- HTTP on port 3000 (Caddy proxies port 80 → 3000 internally)
-- Internal Mosquitto MQTT broker on port 1883
-- Ingestor connects to `mqtt://localhost:1883` automatically
-- SQLite database at `/app/data/meshcore.db`
-
-### Full `docker run` Reference (recommended)
-
-The bare `docker run` command is the primary deployment method. One image, documented parameters — run it however you want.
-
-```bash
-docker run -d --name corescope \
-  --restart=unless-stopped \
-  -p 80:80 -p 443:443 -p 1883:1883 \
-  -e DISABLE_MOSQUITTO=false \
-  -e DISABLE_CADDY=false \
-  -v /your/data:/app/data \
-  -v /your/Caddyfile:/etc/caddy/Caddyfile:ro \
-  -v /your/caddy-data:/data/caddy \
-  ghcr.io/kpa-clawbot/corescope:latest
-```
-
-#### Parameters
-
-| Parameter | Required | Description |
-|-----------|----------|-------------|
-| `-p 80:80` | Yes | HTTP web UI |
-| `-p 443:443` | No | HTTPS (only if using built-in Caddy with a domain) |
-| `-p 1883:1883` | No | MQTT broker (expose if external gateways connect directly) |
-| `-v /your/data:/app/data` | Yes | Persistent data: SQLite DB, config.json, theme.json |
-| `-v /your/Caddyfile:/etc/caddy/Caddyfile:ro` | No | Custom Caddyfile for HTTPS |
-| `-v /your/caddy-data:/data/caddy` | No | Caddy TLS certificate storage |
-| `-e DISABLE_MOSQUITTO=true` | No | Skip the internal Mosquitto broker (use your own) |
-| `-e DISABLE_CADDY=true` | No | Skip the built-in Caddy reverse proxy |
-| `-e MQTT_BROKER=mqtt://host:1883` | No | Override MQTT broker URL |
-| `-e RUN_AS_UID=1000` | No | Run the Go services as this uid instead of root — see [Running the Go services unprivileged](#running-the-go-services-unprivileged) |
-| `-e RUN_AS_GID=1000` | No | Group for `RUN_AS_UID` (defaults to it) |
-
-#### `/app/data/.env` convenience file
-
-Instead of passing `-e` flags, you can drop a `.env` file in your data volume:
-
-```bash
-# /your/data/.env
-DISABLE_MOSQUITTO=true
-DISABLE_CADDY=true
-MQTT_BROKER=mqtt://my-broker:1883
-```
-
-The entrypoint sources this file before starting services. This works with any launch method (`docker run`, compose, or manage.sh).
-
-Two exceptions, both because the entrypoint runs this file as root from a
-directory the Go services can write once they run unprivileged:
-
-- `RUN_AS_UID` and `RUN_AS_GID` are never taken from `.env`. Set them with
-  `-e` or in compose's `environment:`.
-- With `RUN_AS_UID` set, `.env` is read only if it is owned by root and
-  writable by no one else (`sudo chown root:root .env && sudo chmod 644 .env`).
-  Otherwise the log says it was skipped, and why. "Owned by root" means uid 0
-  inside the container. With rootless Docker or a user-namespace remap
-  (`userns-remap`), host root is not that uid: look at the owner the container
-  reports (`docker exec <container> stat -c '%u' /app/data/.env`) and give the host
-  file whichever owner id maps to container uid 0.
-
-### Docker Compose (legacy alternative)
-
-Docker Compose files are maintained for backward compatibility but are no longer the recommended approach.
-
-```bash
-curl -sL https://raw.githubusercontent.com/Kpa-clawbot/CoreScope/master/docker-compose.example.yml \
-  -o docker-compose.yml
-docker compose up -d
-```
-
-#### Compose environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HTTP_PORT` | `80` | Host port for the web UI |
-| `DATA_DIR` | `./data` | Host path for persistent data |
-| `DISABLE_MOSQUITTO` | `false` | Set `true` to use an external MQTT broker |
-| `DISABLE_CADDY` | `false` | Set `true` to skip the built-in Caddy proxy |
-
-### manage.sh (legacy alternative)
-
-The `manage.sh` wrapper script provides a setup wizard and convenience commands. It uses Docker Compose internally. See [DEPLOY.md](../DEPLOY.md) for usage. New deployments should prefer bare `docker run`.
-
-### Image tags
-
-| Tag | Use case |
-|-----|----------|
-| `v3.4.1` | Pinned release — recommended for production |
-| `v3.4` | Latest patch in the v3.4.x series |
-| `v3` | Latest minor+patch in v3.x |
-| `latest` | Latest release tag |
-| `edge` | Built from master on every push — unstable |
-
-### Updating
-
-```bash
-docker compose pull
-docker compose up -d
-```
-
-For `docker run` users:
-
-```bash
-docker pull ghcr.io/kpa-clawbot/corescope:latest
-docker stop corescope && docker rm corescope
-docker run -d --name corescope ... # same flags as before
-```
-
-Data is preserved in the volume — updates are non-destructive.
-
-### Running the Go services unprivileged
-
-`corescope-server` and `corescope-ingestor` can run as a normal user instead of
-root, so that a code-execution bug in either one does not land as root in a
-container that has your data directory and `config.json` mounted. `supervisord`
-itself stays root, because mosquitto and caddy still need to bind their ports.
-
-It is opt-in, with `RUN_AS_UID`:
-
-| `RUN_AS_UID` | Services run as |
-|--------------|-----------------|
-| unset (the default) | root — as in earlier releases |
-| set | `RUN_AS_UID` / `RUN_AS_GID` |
-
-Nothing about an upgrade changes until you set it: the container does not pick a
-uid for you, and does not change the owner of anything on your host. That is
-deliberate rather than cautious. Every release before this one ran as root, so
-the `meshcore.db` in your data directory — with its `-wal` and `-shm`, `users.db`
-and the backups beside them — is root-owned. Switching user without also handing
-those files over leaves the services unable to write the database, so the switch
-has to be something you ask for.
-
-**To turn it on**, pick the uid you want and restart. Setting `RUN_AS_UID` is
-taken as permission to `chown` the data directory, and what an earlier root-run
-container left in it, to that uid. This happens at every start, so a file
-created there later as root (with `docker exec`, say) is handed over at the
-next restart:
-
-```bash
-docker run -d --name corescope \
-  -e RUN_AS_UID=1000 -e RUN_AS_GID=1000 \
-  -v /your/data:/app/data \
-  ... # same flags as before
-  ghcr.io/kpa-clawbot/corescope:latest
-```
-
-Check which user it picked:
-
-```bash
-docker logs corescope 2>&1 | grep '\[entrypoint\] Go services run as'
-# [entrypoint] Go services run as corescope (uid=1000 gid=1000)
-```
-
-If you would rather the container never `chown` anything, do the hand-over
-yourself first. Then there is nothing left for it to change:
-
-```bash
-docker stop corescope
-sudo chown -R 1000:1000 /your/data     # uid of your own account is usually 1000
-docker start corescope                 # with RUN_AS_UID=1000 set as above
-```
-
-To go back, unset `RUN_AS_UID` and `chown -R root:root /your/data`.
-
-Notes:
-
-- `RUN_AS_GID` defaults to `RUN_AS_UID` when omitted. `RUN_AS_UID=0` is the
-  same as leaving it unset.
-- If the uid already belongs to another account inside the image (`caddy` is
-  uid 100, `mosquitto` 101), that account is used as it is, keeping its own
-  group, and the log says so. Pick a different uid if you need `RUN_AS_GID`
-  honoured.
-- With `RUN_AS_UID` set to a uid the container cannot use, startup fails rather
-  than quietly falling back to root.
-- What the hand-over leaves alone: anything mounted into the data directory on
-  its own, such as `-v ./config.json:/app/data/config.json:ro`, which keeps the
-  owner it has on your host (make sure the uid can read it), and `.env` (see
-  above). Each mount it skips is named in the log.
-- If the hand-over cannot change a file, for example on NFS with
-  `root_squash`, the log says how many and which. Fix their owner on the host.
-- `/app` stays root's. The services write only to the data directory and
-  `/tmp`.
-- A fresh install is root-owned and so starts as root, like any other. Set
-  `RUN_AS_UID` from the first run to avoid a hand-over later.
-
-The uid selection lives in `docker/select-service-user.sh`, with its branches
-covered by `docker/test-select-service-user.sh`.
+Run a single ingestor: two would both consume MQTT and both write. Servers
+scale out freely; each one loads its own packet store, so plan memory per
+replica.
 
 ---
 
-## Configuration Reference
+## Requirements
 
-CoreScope uses a layered configuration system (highest priority wins):
+| Resource | Notes |
+|----------|-------|
+| Postgres | **16 or newer** (the hop index uses `IS JSON`), database collation **`C`** |
+| Server memory | Grows with retained packets: about 300 MB for 56K packets. Bound it with `packetStore.maxMemoryMB` / `packetStore.retentionHours`. |
+| Ingestor memory | Small; its queue is bounded by `ingestBufferSize` |
+| Architecture | `linux/amd64`, `linux/arm64` |
+| MQTT broker | Your own (Mosquitto, EMQX, ...) or a shared feed; none ships in the image |
 
-1. **Environment variables** — `MQTT_BROKER`, `DB_PATH`, etc.
-2. **`/app/data/config.json`** — full config file (volume-mounted)
-3. **Built-in defaults** — work out of the box with no config
+`GOMEMLIMIT` (or `runtime.maxMemoryMB` in config.json; the environment
+variable wins) sets Go's soft memory limit for either binary. Set it to at
+least 1.5x the working set and below the container's memory limit: lower
+values make the garbage collector spin.
 
-### Environment variable overrides
+---
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MQTT_BROKER` | `mqtt://localhost:1883` | MQTT broker URL (overrides config file) |
-| `MQTT_TOPIC` | `meshcore/#` | MQTT topic subscription pattern |
-| `DB_PATH` | `data/meshcore.db` | SQLite database path |
-| `DISABLE_MOSQUITTO` | `false` | Skip the internal Mosquitto broker |
-| `DISABLE_CADDY` | `false` | Skip the built-in Caddy reverse proxy |
+## The image
 
-### config.json
+Built from the repository's `Dockerfile` (`make docker-build`, or the
+Forgejo workflow `.forgejo/workflows/build.yml`, which builds on every pull
+request and pushes on `main`). It is `distroless/static`: no shell, no
+package manager, runs as the non-root user 65532, and nothing in it is
+written at runtime, so `readOnlyRootFilesystem: true` works.
 
-For advanced configuration, create a `config.json` and mount it at `/app/data/config.json`:
+| Path | What |
+|------|------|
+| `/app/corescope-server` | Entrypoint. Default arguments: `-config-dir /app/config -public /app/public -port 3000` |
+| `/app/corescope-ingestor` | Run with `-config /app/config/config.json` |
+| `/app/corescope-decrypt` | CLI: decrypt a hashtag channel's history from the database ([decrypt.md](decrypt.md)) |
+| `/app/corescope-topostgres` | One-off: copy an upstream SQLite deployment into Postgres ([below](#moving-an-upstream-sqlite-deployment-to-postgres)) |
+| `/app/public/` | Frontend |
+| `/app/channel-rainbow.json` | Known channel keys; `CHANNEL_KEYS_PATH` points at it |
+| `/app/config/config.json` | Mount your config here |
 
-```bash
-docker run -d --name corescope \
-  -p 80:80 \
-  -v corescope-data:/app/data \
-  -v ./config.json:/app/data/config.json:ro \
-  ghcr.io/kpa-clawbot/corescope:latest
+There is no Caddy, Mosquitto, supervisord or entrypoint script in the image:
+TLS termination and the MQTT broker are the deployment's job.
+
+Server flags: `-config-dir` (directory holding config.json), `-port`
+(overrides `port` in the config), `-public` (static files), `-poll-ms`
+(database poll interval for the WebSocket broadcast, default 1000).
+Ingestor flags: `-config` (default `config.json`), `-init-db` (create the
+tables and exit).
+
+---
+
+## Database
+
+Both binaries take the connection string from the `CORESCOPE_POSTGRES_DSN`
+environment variable or, if that is unset, from `db.postgres` in
+config.json. Prefer the environment variable: it keeps the password out of
+the config. Without either, both refuse to start. Both also refuse a
+database whose collation is not `C` (text comparison must be byte order).
+
+```
+postgres://corescope:<password>@db:5432/corescope?sslmode=require
 ```
 
-See `config.example.json` in the repository for all available options including:
-- MQTT sources (multiple brokers)
-- Channel encryption keys
-- Branding and theming
-- Health thresholds
-- Region filters
-- Retention policies
-- Geo-filtering
-- Map tile providers (OSM, Stamen, Carto, etc.)
+The ingestor creates the tables at startup and migrates them on upgrade
+(`corescope-ingestor -init-db` does only that and exits). The server checks
+that the schema is ready and exits if it is not, so on a fresh database it
+restarts until the ingestor has run once. `dbPath` / `DB_PATH` from an
+upstream config are ignored (with a log line).
 
-### Map Tile Providers
+User management (optional, `userManagement.enabled`) keeps its accounts in
+a `users` schema of the same database, written by the server through a
+connection confined to that schema.
 
-Map tile providers are enabled and configured via the `config.json` file. You can provide your custom API credentials (e.g. `osm_url`, `stamen_api_key`, `mapbox_api_key`) to activate external tile services. Once configured on the server, users can select their preferred tile provider from the Customizer UI on the client, and their choice will be persisted automatically.
+Creating a suitable database by hand:
+
+```sql
+CREATE DATABASE corescope OWNER corescope
+  TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C';
+```
+
+---
+
+## Configuration
+
+Copy [`config.example.json`](../config.example.json) and keep what you
+need; every key is optional and has a default. The main groups:
+
+- `mqttSources`: brokers, topics, credentials, per-source IATA filter
+- `channelKeys`, `hashChannels`: channel decryption
+- `branding`, `theme`, `nodeColors`, `home`: look and onboarding text
+- `healthThresholds`, `retention`, `packetStore`: aging, data lifetime, memory
+- `geo_filter`, `regions`, `areas`: geography (a geo_filter saved in the UI
+  is stored in the database and overrides the config one; see
+  [user-guide/geofilter.md](user-guide/geofilter.md))
+- `map.tiles`: tile providers
+- `userManagement`, `clientRxCoverage`: optional features
+- `apiKey`: protects the admin endpoints
+
+The full reference is [user-guide/configuration.md](user-guide/configuration.md).
+
+### Environment variables
+
+| Variable | Binary | Description |
+|----------|--------|-------------|
+| `CORESCOPE_POSTGRES_DSN` | all | Postgres connection string (wins over `db.postgres`; default of `-postgres` in decrypt and topostgres) |
+| `GOMEMLIMIT` | server, ingestor | Go soft memory limit (wins over `runtime.maxMemoryMB`) |
+| `MQTT_BROKER`, `MQTT_TOPIC` | ingestor | One broker instead of `mqttSources` (topic default `meshcore/#`) |
+| `CHANNEL_KEYS_PATH` | ingestor | Channel key file; set to `/app/channel-rainbow.json` in the image |
+| `CORESCOPE_DB_SLOW_WRITER_MS` | ingestor | Log database writes slower than this |
+| `CORS_ALLOWED_ORIGINS` | server | Allowed cross-origin callers |
+| `CORESCOPE_VERSION` | server | Version string reported by the server (overrides the build's) |
+| `CORESCOPE_BREVO_API_KEY`, `CORESCOPE_POSTAL_API_KEY`, `CORESCOPE_BREVO_WEBHOOK_SECRET`, `CORESCOPE_POSTAL_WEBHOOK_SECRET` | server | Mail provider secrets for user management |
+| `ENABLE_PPROF`, `PPROF_PORT` | server, ingestor | Go profiler endpoint |
+
+### Map tile providers
+
+Tile providers are enabled and configured under `map.tiles` in config.json.
+You can provide your own API credentials to activate external tile
+services; once configured on the server, users pick their provider in the
+Customizer and the choice is remembered.
 
 #### CARTO now requires an API key
 
 CARTO's raster basemaps (`carto-dark`, `carto-light`, `carto-voyager`,
 `carto-voyager-dark`, `positron-dark`) require an API key. Without one, tiles
 are still returned with a **200 status** but every one of them is stamped
-`API KEY REQUIRED` — so nothing errors, no healthcheck fires, and the map just
+`API KEY REQUIRED`, so nothing errors, no health check fires, and the map just
 quietly looks broken.
 
-Get a free key at <https://carto.com/basemaps/apikey> — no CARTO account, no
+Get a free key at <https://carto.com/basemaps/apikey>: no CARTO account, no
 credit card, emailed back immediately, 5 million tile requests per calendar
 month across raster and vector. Then set it as `key`:
 
@@ -316,173 +195,391 @@ Notes:
   **looking at a tile**, not by checking for a 200.
 - CARTO has said it is considering freezing data updates to the raster
   basemaps. If you would rather not depend on them, set
-  `"carto": { "enabled": false }` and use another provider — `esri` needs no
+  `"carto": { "enabled": false }` and use another provider: `esri` needs no
   key at all, and `osm`/`stamen` accept their own tokens.
 
 ---
 
-## MQTT Setup
+## Kubernetes example
 
-CoreScope receives MeshCore packets via MQTT. The container ships with an internal Mosquitto broker — no setup needed for basic use.
+A complete, generic setup in one namespace: a CloudNativePG cluster, the
+config as a Secret, a Deployment each for the ingestor and the server, a
+Service and an Ingress. Replace the image, host name and sizes.
 
-### Internal broker (default)
+### Postgres (CloudNativePG)
 
-The built-in Mosquitto broker listens on port 1883 inside the container. Point your MeshCore gateways at it:
-
-```bash
-# Expose MQTT port for external gateways
-docker run -d --name corescope \
-  -p 80:80 -p 1883:1883 \
-  -v corescope-data:/app/data \
-  ghcr.io/kpa-clawbot/corescope:latest
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: corescope-db
+  namespace: corescope
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:16   # 16 or newer
+  storage:
+    size: 10Gi
+  bootstrap:
+    initdb:
+      database: corescope
+      owner: corescope
+      localeCollate: C
+      localeCType: C
 ```
 
-### External broker
+CloudNativePG generates the Secret `corescope-db-app` with the owner's
+credentials; its key `uri` is a ready connection string to the read-write
+service, which is what `CORESCOPE_POSTGRES_DSN` takes. (CloudNativePG's
+`initdb` default is already `C`; setting it keeps the requirement visible.)
 
-To use your own MQTT broker (Mosquitto, EMQX, HiveMQ, etc.):
+### Config
 
-1. Disable the internal broker:
-   ```bash
-   -e DISABLE_MOSQUITTO=true
-   ```
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: corescope-config
+  namespace: corescope
+stringData:
+  config.json: |
+    {
+      "mqttSources": [
+        {
+          "name": "local",
+          "broker": "mqtt://mqtt.example.org:1883",
+          "topics": ["meshcore/+/+/packets"],
+          "username": "corescope",
+          "password": "change-me"
+        }
+      ],
+      "apiKey": "change-me-too",
+      "webSocket": { "trustedProxies": ["10.0.0.0/8"] }
+    }
+```
 
-2. Point the ingestor at your broker:
-   ```bash
-   -e MQTT_BROKER=mqtt://your-broker:1883
-   ```
+A Secret rather than a ConfigMap because the config usually holds MQTT
+credentials and `apiKey`. Set `webSocket.trustedProxies` (and
+`userManagement.trustedProxies` when accounts are on) to the addresses your
+ingress controller connects from, so per-client limits see the real client
+address.
 
-   Or via `config.json`:
-   ```json
-   {
-     "mqttSources": [
-       {
-         "name": "my-broker",
-         "broker": "mqtt://your-broker:1883",
-         "username": "user",
-         "password": "pass",
-         "topics": ["meshcore/#"]
-       }
-     ]
-   }
-   ```
+### Ingestor
 
-### Multiple brokers
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: corescope-ingestor
+  namespace: corescope
+spec:
+  replicas: 1                # the only writer: never more than one
+  strategy:
+    type: Recreate           # no overlap during upgrades
+  selector:
+    matchLabels: { app: corescope-ingestor }
+  template:
+    metadata:
+      labels: { app: corescope-ingestor }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: ingestor
+          image: registry.example.org/corescope:<tag>
+          command: ["/app/corescope-ingestor"]
+          args: ["-config", "/app/config/config.json"]
+          env:
+            - name: CORESCOPE_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef: { name: corescope-db-app, key: uri }
+            - name: GOMEMLIMIT
+              value: "200MiB"
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+      volumes:
+        - name: config
+          secret: { secretName: corescope-config }
+```
 
-CoreScope can connect to multiple MQTT brokers simultaneously:
+`command` replaces the image's entrypoint (the server). The ingestor has no
+HTTP port and needs no probes: it exits on a fatal error and Kubernetes
+restarts it.
+
+### Server
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: corescope-server
+  namespace: corescope
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: corescope-server }
+  template:
+    metadata:
+      labels: { app: corescope-server }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: server
+          image: registry.example.org/corescope:<tag>
+          # default: /app/corescope-server -config-dir /app/config -public /app/public -port 3000
+          env:
+            - name: CORESCOPE_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef: { name: corescope-db-app, key: uri }
+            - name: GOMEMLIMIT
+              value: "768MiB"
+          ports:
+            - { name: http, containerPort: 3000 }
+          startupProbe:          # the listener binds once the first chunk of the store has loaded
+            httpGet: { path: /api/config/theme, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:        # 503 until the store has loaded
+            httpGet: { path: /api/healthz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/config/theme, port: http }
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+      volumes:
+        - name: config
+          secret: { secretName: corescope-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: corescope-server
+  namespace: corescope
+spec:
+  selector: { app: corescope-server }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: corescope
+  namespace: corescope
+spec:
+  tls:
+    - hosts: [corescope.example.org]
+      secretName: corescope-tls
+  rules:
+    - host: corescope.example.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: corescope-server
+                port: { name: http }
+```
+
+Size the server's memory limit for its packet store (see
+[High memory usage](#high-memory-usage)) and keep `GOMEMLIMIT` below it.
+The WebSocket endpoint is `/ws`; most ingress controllers pass the upgrade
+through as is, but raise the proxy read timeout if connections drop after a
+minute (ingress-nginx: `nginx.ingress.kubernetes.io/proxy-read-timeout:
+"3600"`).
+
+A custom `theme.json` is read from the server's working directory (`/app`
+in the image); mount it there with `subPath` if you use one (see
+[CUSTOMIZATION.md](CUSTOMIZATION.md)).
+
+### Upgrades
+
+Roll the ingestor first: it migrates the schema at startup. A server that
+starts against a schema that is not ready exits and is restarted until the
+migration is done.
+
+---
+
+## MQTT
+
+CoreScope receives MeshCore packets over MQTT, published by observers
+running [meshcoretomqtt](https://github.com/Cisien/meshcoretomqtt) or
+similar. Bring your own broker; the ingestor connects to every entry in
+`mqttSources`:
 
 ```json
 {
   "mqttSources": [
     {
       "name": "local",
-      "broker": "mqtt://localhost:1883",
+      "broker": "mqtt://mqtt.example.org:1883",
       "topics": ["meshcore/#"]
     },
     {
       "name": "remote",
-      "broker": "mqtts://remote-broker:8883",
+      "broker": "mqtts://remote-broker.example.org:8883",
       "username": "reader",
       "password": "secret",
-      "topics": ["meshcore/+/+/packets"]
+      "topics": ["meshcore/+/+/packets"],
+      "iataFilter": ["SJC", "SFO"]
     }
   ]
 }
 ```
 
-### MQTT topic format
+`MQTT_BROKER` (and `MQTT_TOPIC`, default `meshcore/#`) replace the list
+with a single broker. With no source configured at all the ingestor tries
+`mqtt://localhost:1883`, which inside a pod is almost never what you want.
 
-MeshCore gateways typically publish to `meshcore/<gateway>/<region>/packets`. The default subscription `meshcore/#` catches all of them.
+Observers publish to `meshcore/<IATA>/<observer public key>/packets`; the
+IATA code is the observer's region.
 
 ---
 
 ## TLS / HTTPS
 
-### Option 1: External reverse proxy (recommended)
-
-Run CoreScope behind nginx, Traefik, or Cloudflare Tunnel for TLS termination:
+The server speaks plain HTTP on port 3000. Terminate TLS in front of it: a
+Kubernetes Ingress (for example with cert-manager), or any reverse proxy.
+Outside Kubernetes, an nginx example:
 
 ```nginx
-# nginx example
 server {
     listen 443 ssl;
-    server_name corescope.example.com;
+    server_name corescope.example.org;
 
     ssl_certificate /etc/ssl/certs/corescope.pem;
     ssl_certificate_key /etc/ssl/private/corescope.key;
 
     location / {
-        proxy_pass http://localhost:80;
+        proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
     }
 }
 ```
 
-The `Upgrade` and `Connection` headers are required for WebSocket support.
+The `Upgrade` and `Connection` headers are required for the WebSocket.
 
-### Option 2: Built-in Caddy (auto-TLS)
+---
 
-The container includes Caddy for automatic Let's Encrypt certificates:
+## Moving an upstream SQLite deployment to Postgres
 
-1. Create a Caddyfile:
+Upstream CoreScope stores everything in SQLite files (`meshcore.db`, and
+`users.db` when accounts are on). `corescope-topostgres`, in the image,
+copies both into an empty Postgres database once:
+
+```
+corescope-topostgres -sqlite /data/meshcore.db [-postgres <dsn>] [-users /data/users.db|none]
+```
+
+- `-postgres` defaults to `$CORESCOPE_POSTGRES_DSN`.
+- `-users` defaults to the `users.db` beside the `-sqlite` file, if there is
+  one; `none` skips the accounts. They go into the `users` schema.
+- The SQLite files are opened read-only.
+
+It refuses to start, naming the reason, if the SQLite file is not at the
+schema it expects (a missing table or column), has foreign-key violations
+or unfinished background migrations, or if the Postgres database is not
+`C`-collated or already holds rows. It then creates the schema, copies
+every table (IDs included), compares each table's row count on both sides
+and runs `ANALYZE`. The hop index (`observation_hops`) is not copied: with
+`retention.hopIndexDays` set, the ingestor rebuilds it. A database of about
+260,000 rows copies in under a minute. If a copy fails part-way, drop and
+recreate the target database before running it again.
+
+Steps:
+
+1. Run a recent upstream build (the upstream version this fork follows, or
+   newer) on the SQLite file until its ingestor has finished its background
+   migrations, then stop the server and the ingestor.
+2. Back up the SQLite files.
+3. Create the Postgres database ([above](#database); CloudNativePG: a
+   `Cluster` with `bootstrap.initdb`).
+4. Run `corescope-topostgres` against the stopped files. In Kubernetes, a
+   one-off pod that mounts the old data volume read-only:
+
+   ```yaml
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: corescope-topostgres
+     namespace: corescope
+   spec:
+     restartPolicy: Never
+     securityContext:
+       runAsNonRoot: true
+     containers:
+       - name: topostgres
+         image: registry.example.org/corescope:<tag>
+         command: ["/app/corescope-topostgres", "-sqlite", "/data/meshcore.db"]
+         env:
+           - name: CORESCOPE_POSTGRES_DSN
+             valueFrom:
+               secretKeyRef: { name: corescope-db-app, key: uri }
+         volumeMounts:
+           - { name: data, mountPath: /data, readOnly: true }
+     volumes:
+       - name: data
+         persistentVolumeClaim: { claimName: corescope-data, readOnly: true }
    ```
-   corescope.example.com {
-     reverse_proxy localhost:3000
-   }
-   ```
 
-2. Mount it and expose TLS ports:
-   ```bash
-   docker run -d --name corescope \
-     -p 80:80 -p 443:443 \
-     -v corescope-data:/app/data \
-     -v caddy-certs:/data/caddy \
-     -v ./Caddyfile:/etc/caddy/Caddyfile:ro \
-     ghcr.io/kpa-clawbot/corescope:latest
-   ```
+   The files must be readable by user 65532. `kubectl logs
+   corescope-topostgres` shows each step's row count; the last line is
+   `done: /data/meshcore.db copied`.
+5. Start the ingestor and the server on Postgres. Keep the SQLite files as
+   the way back until the new deployment has run for a while.
 
-Caddy handles certificate issuance and renewal automatically.
+An upstream config.json works as is: keys that only applied to SQLite
+(`dbPath`, the vacuum settings, `userManagement.dbPath`) are ignored. Add
+the connection string (`CORESCOPE_POSTGRES_DSN`) and drop them at leisure.
 
 ---
 
 ## API Documentation
 
-CoreScope auto-generates an OpenAPI 3.0 specification from its route definitions. The spec is always in sync with the running server — no manual maintenance required.
-
-### Endpoints
+CoreScope generates an OpenAPI 3.0 specification from its route definitions.
 
 | URL | Description |
 |-----|-------------|
-| `/api/spec` | OpenAPI 3.0 JSON schema — machine-readable API definition |
-| `/api/docs` | Interactive Swagger UI — browse and test all 40+ endpoints |
+| `/api/spec` | OpenAPI 3.0 JSON |
+| `/api/docs` | Swagger UI for browsing and trying the endpoints |
 
-### Usage
-
-**Browse the API interactively:**
-```
-http://your-instance/api/docs
-```
-
-**Fetch the spec programmatically:**
 ```bash
-curl http://your-instance/api/spec | jq .
+curl https://corescope.example.org/api/spec | jq .
 ```
 
-**For bot/integration developers:** The spec includes all request parameters, response schemas, and example values. Import it into Postman, Insomnia, or any OpenAPI-compatible tool.
-
-### Public instance
-The live instance at [analyzer.00id.net](https://analyzer.00id.net) has all API endpoints publicly accessible:
-- Spec: [analyzer.00id.net/api/spec](https://analyzer.00id.net/api/spec)
-- Docs: [analyzer.00id.net/api/docs](https://analyzer.00id.net/api/docs)
+The spec includes request parameters, response schemas and example values;
+import it into Postman, Insomnia or any OpenAPI tool. The hand-written
+reference is [api-spec.md](api-spec.md).
 
 ---
 
 ## Behind a CDN (Cloudflare, Fastly)
 
-If you front CoreScope with a CDN — Cloudflare, Fastly, Akamai, or
-similar — you **must** configure the CDN to bypass cache for `/api/*`.
+If you front CoreScope with a CDN (Cloudflare, Fastly, Akamai or
+similar), you **must** configure the CDN to bypass cache for `/api/*`.
 The server emits `Cache-Control: no-store` on every API response
 (see #1551), but Cloudflare's zone-level Cache Rules and legacy Page
 Rules can override origin headers. When that happens, observers, packets,
@@ -556,20 +653,20 @@ The server logs a one-shot warning at the first request bearing a
 CDN-specific header (`CF-Connecting-IP`, `CF-Ray`, `Fastly-Client-IP`,
 or `True-Client-IP`):
 
-Generic reverse-proxy headers (`X-Forwarded-For`, `X-Real-IP`) are
-deliberately NOT used as the signal — every nginx/Caddy/Traefik/k8s
-deploy sets them, so they'd produce false positives on every
-reverse-proxied install.
-
 ```
 [security] WARNING: detected request via CDN (CF-Ray header present).
 Ensure /api/* is bypassed in your CDN config — see docs/deployment-behind-cdn.md.
 Cached API responses cause observer-flap and incorrect dashboards.
 ```
 
-This is informational — the request is not blocked. Treat it as a
+(The file the message names is this section.) Generic reverse-proxy headers
+(`X-Forwarded-For`, `X-Real-IP`) are deliberately not used as the signal:
+every reverse proxy and ingress sets them, so they would produce false
+positives on every proxied install.
+
+This is informational: the request is not blocked. Treat it as a
 prompt to run the verification curl above. The warning logs at most
-once per process boot, regardless of how many CDN-fronted requests
+once per process start, regardless of how many CDN-fronted requests
 arrive.
 
 ### Why this can't be fixed server-side
@@ -584,23 +681,17 @@ the operator-side bypass rule.
 
 ## Monitoring & Health Checks
 
-### Docker health check
-
-The container includes a built-in health check that hits `/api/stats`:
-
-```bash
-docker inspect --format='{{.State.Health.Status}}' corescope
-```
-
-Docker reports `healthy` or `unhealthy` automatically. The check runs every 30 seconds.
-
-### Manual health check
+| Endpoint | Use |
+|----------|-----|
+| `/api/healthz` | Readiness: 503 `{"ready": false, "reason": "loading"}` while the store loads, then 200 with load counts |
+| `/api/config/theme` | Cheap liveness check |
+| `/api/stats` | Packet, node and observer counts, version and commit |
+| `/api/perf` | Store size and memory (`packetStore.trackedMB` against `maxMB`), database statistics, request timings |
+| `/api/perf/write-sources` | The ingestor's counters (from the `ingestor_stats` table) |
 
 ```bash
-curl -f http://localhost/api/stats
+curl -f https://corescope.example.org/api/stats
 ```
-
-Returns JSON with packet counts, node counts, and version info:
 
 ```json
 {
@@ -614,96 +705,67 @@ Returns JSON with packet counts, node counts, and version info:
 }
 ```
 
-### Log monitoring
-
-```bash
-# All logs
-docker compose logs -f
-
-# Server only
-docker compose logs -f | grep '\[server\]'
-
-# Ingestor only
-docker compose logs -f | grep '\[ingestor\]'
-```
-
-### Resource monitoring
-
-```bash
-docker stats corescope
-```
+(Abridged.) Logs go to stdout: `kubectl logs deploy/corescope-server`,
+`kubectl logs deploy/corescope-ingestor`. Lines carry a component prefix
+such as `[db]`, `[store]`, `[prune]`.
 
 ---
 
 ## Backup & Restore
 
-### Backup
+All state is in the Postgres database: the analyzer tables, the handoff
+tables and, with user management, the `users` schema. CoreScope has no
+backup endpoint; back up the database.
 
-All persistent data lives in `/app/data`. The critical file is the SQLite database:
+- **CloudNativePG**: configure `spec.backup` (an object store) and a
+  `ScheduledBackup`; restore by bootstrapping a new `Cluster` with
+  `bootstrap.recovery`. See the CloudNativePG documentation.
+- **Plain Postgres**:
 
-```bash
-# Copy from the Docker volume
-docker cp corescope:/app/data/meshcore.db ./backup-$(date +%Y%m%d).db
+  ```bash
+  pg_dump -Fc "$CORESCOPE_POSTGRES_DSN" > corescope-$(date +%Y%m%d).dump
+  # restore into an empty, C-collated database:
+  pg_restore --no-owner -d "$TARGET_DSN" corescope-20261022.dump
+  ```
 
-# Or if using a bind mount
-cp ./data/meshcore.db ./backup-$(date +%Y%m%d).db
-```
-
-Optional files to back up:
-- `config.json` — custom configuration
-- `theme.json` — custom theme/branding
-
-### Restore
-
-```bash
-# Stop the container
-docker stop corescope
-
-# Replace the database
-docker cp ./backup.db corescope:/app/data/meshcore.db
-
-# Restart
-docker start corescope
-```
-
-### Automated backups
-
-```bash
-# cron: daily backup at 3 AM, keep 7 days
-0 3 * * * docker cp corescope:/app/data/meshcore.db /backups/corescope-$(date +\%Y\%m\%d).db && find /backups -name "corescope-*.db" -mtime +7 -delete
-```
+Keep your config.json (and theme.json, if any) with your manifests.
 
 ---
 
 ## Troubleshooting
 
-### Container starts but dashboard is empty
+### A binary exits with "no database configured"
 
-This is normal on first start with no MQTT sources configured. The dashboard shows data once packets arrive via MQTT. Either:
-- Point a MeshCore gateway at the container's MQTT broker (port 1883)
-- Configure an external MQTT source in `config.json`
+Neither `CORESCOPE_POSTGRES_DSN` nor `db.postgres` is set for that
+container.
 
-### "no MQTT connections established" in logs
+### A binary refuses the database's collation
 
-The ingestor couldn't connect to any MQTT broker. Check:
-1. Is the internal Mosquitto running? (`DISABLE_MOSQUITTO` should be `false`)
-2. Is the external broker reachable? Test with `mosquitto_sub -h broker -t meshcore/#`
-3. Are credentials correct in `config.json`?
+The database was created with a locale collation such as `en_US.UTF-8`.
+Create a new one with `LC_COLLATE 'C'` / `LC_CTYPE 'C'` (CloudNativePG:
+`localeCollate: C`, `localeCType: C`) and move the data with `pg_dump` /
+`pg_restore`.
+
+### The server exits with "schema not ready" or "table 'transmissions' not found"
+
+The ingestor has not created or migrated the tables yet. Start it (or run
+`corescope-ingestor -init-db` once); the server's restarts then succeed.
+
+### The dashboard is empty
+
+Normal until packets arrive. Check the ingestor log for MQTT connection
+errors, and that `mqttSources` points at a reachable broker with the right
+topics and credentials (`mosquitto_sub -h <broker> -t 'meshcore/#'` from a
+machine that can reach it shows whether anything is published).
 
 ### WebSocket disconnects / real-time updates stop
 
-If behind a reverse proxy, ensure WebSocket upgrade headers are forwarded:
-```nginx
-proxy_http_version 1.1;
-proxy_set_header Upgrade $http_upgrade;
-proxy_set_header Connection "upgrade";
-```
-
-Also check proxy timeouts — set them to at least 300s for long-lived WebSocket connections.
+Make sure the proxy forwards the upgrade (see [TLS / HTTPS](#tls--https))
+and that its read timeout is long (at least 300 s).
 
 ### High memory usage
 
-The in-memory packet store grows with retained packets. Configure retention limits in `config.json`:
+The server's in-memory packet store grows with retained packets. Bound it:
 
 ```json
 {
@@ -718,21 +780,15 @@ The in-memory packet store grows with retained packets. Configure retention limi
 }
 ```
 
-`packetStore.maxMemoryMB` bounds the store **and the caches that belong to it** — the decoded-packet cache and per-packet index entries, not just the stored rows. It is enforced in two places: the startup load stops at the budget, and the store evicts oldest-first when it exceeds it. Leaving it unset means no limit. Actual usage is on `/api/perf` as `packetStore.trackedMB`, next to `maxMB`.
+`packetStore.maxMemoryMB` bounds the store **and the caches that belong to
+it**: the decoded-packet cache and per-packet index entries, not just the
+stored rows. It is enforced in two places: the startup load stops at the
+budget, and the store evicts oldest-first when it exceeds it. Leaving it
+unset means no limit. Actual usage is on `/api/perf` as
+`packetStore.trackedMB`, next to `maxMB`. `retention.*` (run by the
+ingestor) deletes old rows from the database itself.
 
-### Database locked errors
+### ARM
 
-SQLite doesn't support concurrent writers well. Ensure only one CoreScope instance accesses the database file. If running multiple containers, each needs its own database.
-
-### Container unhealthy
-
-Check logs: `docker compose logs --tail 50`. Common causes:
-- Port 3000 already in use inside the container
-- Database file permissions (must be writable by the container user)
-- Corrupted database — restore from backup
-
-### ARM / Raspberry Pi issues
-
-- Use `linux/arm64` images (Pi 4 and 5). Pi 3 (armv7) is not supported.
-- First pull may be slow — the multi-arch manifest selects the right image automatically.
-- If memory is tight, set `packetStore.maxMemoryMB` to limit RAM usage.
+Images are built for `linux/arm64` as well as `linux/amd64`; 32-bit ARM is
+not supported.

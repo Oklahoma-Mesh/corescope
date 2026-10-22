@@ -2822,8 +2822,9 @@ async function run() {
 
   // Test: per-observation raw_hex — hex pane updates when switching observations (#881)
   await test('Packet detail hex pane updates per observation', async () => {
-    // Reuse the real #1486 transmission, seeded with distinct raw bytes after
-    // migration in deploy.yml. Missing fixture data must fail, never skip.
+    // Reuse the real #1486 transmission, seeded with distinct raw bytes per
+    // observation by test-fixtures/e2e-seed.sql (scripts/e2e-db.sh). Missing
+    // fixture data must fail, never skip.
     const hash = 'fae0c9e6d357a814';
     const expectedHex = [
       '1501aa0102030405060708090a0b0c0d0e0f',

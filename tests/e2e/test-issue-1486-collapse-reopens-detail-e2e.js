@@ -18,10 +18,9 @@
  * collapsed AND the #pktRight panel must remain in its "empty" /
  * collapsed state.
  *
- * The CI workflow's "Seed grouped-packet row for #1486" step inserts a
- * transmission with hash SEED_HASH that carries 3 observations so the
- * page renders a grouped (toggle-select) row.  When running locally,
- * seed the same row (see .github/workflows/deploy.yml for the SQL).
+ * test-fixtures/e2e-seed.sql inserts a transmission with hash SEED_HASH
+ * that carries 3 observations so the page renders a grouped
+ * (toggle-select) row. scripts/e2e-db.sh loads it with the fixture.
  *
  * Usage: BASE_URL=http://localhost:13581 node test-issue-1486-collapse-reopens-detail-e2e.js
  */

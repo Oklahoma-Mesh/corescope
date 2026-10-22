@@ -1,6 +1,6 @@
 # Configuration
 
-CoreScope is configured via `config.json` in the server's working directory. Copy `config.example.json` to get started.
+CoreScope is configured via `config.json`. The server reads it from the directory given by `-config-dir` (default: the working directory; `/app/config` in the container image), the ingestor from the file given by `-config` (default `config.json`). Both binaries usually share one file. Copy `config.example.json` to get started.
 
 ## Core settings
 
@@ -8,7 +8,7 @@ CoreScope is configured via `config.json` in the server's working directory. Cop
 |-------|---------|-------------|
 | `port` | `3000` | HTTP server port |
 | `apiKey` | — | Secret key for admin API endpoints (POST/PUT routes) |
-| `dbPath` | — | Path to SQLite database file (optional, defaults to `meshcore.db`) |
+| `db.postgres` | — | Postgres connection string; the `CORESCOPE_POSTGRES_DSN` environment variable overrides it. Required (by one or the other). See [Database](database.md) |
 
 ## MQTT
 
@@ -96,23 +96,18 @@ How long (in hours) before a node is marked degraded or silent:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `retention.nodeDays` | `7` | Nodes not seen in N days move to inactive |
-| `retention.packetDays` | `30` | Packets older than N days are deleted daily |
+| `retention.packetDays` | `0` | Packets older than N days are deleted daily; `0` keeps them forever |
 
-> **Note:** Lowering retention does **not** immediately shrink the database file.
-> SQLite marks deleted pages as free but does not return them to the filesystem
-> unless [incremental auto-vacuum](database.md) is enabled. New databases created
-> after v0.x.x have auto-vacuum enabled automatically. Existing databases require
-> a one-time migration — see the [Database](database.md) guide.
+Retention is applied by the ingestor. Lowering it does not shrink the database files at once: Postgres reuses the freed space, and `VACUUM FULL` returns it to the filesystem. See [Database](database.md).
 
 ## Database
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `db.vacuumOnStartup` | `false` | Run a one-time full `VACUUM` on startup to enable incremental auto-vacuum (blocks for minutes on large DBs) |
-| `db.incrementalVacuumPages` | `1024` | Free pages returned to the OS after each retention reaper cycle |
+| `db.postgres` | — | Postgres connection string (overridden by `CORESCOPE_POSTGRES_DSN`) |
+| `db.load.chunkSize` | `10000` | Rows per chunk when the server loads its in-memory store at startup |
 
-See [Database](database.md) for details on SQLite auto-vacuum, WAL, and manual maintenance.
-See [#919](https://github.com/Kpa-clawbot/CoreScope/issues/919) for background.
+See [Database](database.md) for requirements (Postgres 16+, `C` collation), schema, retention and backups.
 
 ## Channel decryption
 
@@ -186,14 +181,7 @@ Lower values = fresher data but more server load.
 
 ## HTTPS
 
-```json
-"https": {
-  "cert": "/path/to/cert.pem",
-  "key": "/path/to/key.pem"
-}
-```
-
-Provide cert and key paths to enable HTTPS.
+The server speaks plain HTTP. Terminate TLS in front of it (a Kubernetes Ingress or a reverse proxy); see [deployment](../deployment.md).
 
 ## Geographic filtering
 
@@ -206,7 +194,7 @@ Provide cert and key paths to enable HTTPS.
 
 Restricts ingestion and API responses to nodes within the polygon plus a buffer margin. Remove the block to disable filtering. Nodes with no GPS fix always pass through.
 
-Can also be configured live via the **🗺️ GeoFilter** tab in the Customizer (requires `apiKey`).
+Can also be configured live via the **🗺️ GeoFilter** tab in the Customizer (requires `apiKey` or an admin session). A filter saved there is stored in the database and overrides this block.
 
 See [Geographic Filtering](geofilter.md) for the full guide.
 

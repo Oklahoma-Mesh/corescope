@@ -6,38 +6,28 @@
 2. Go to **Tools → Customize**
 3. Change colors, branding, home page content
 4. Click **💾 Download theme.json**
-5. Put the file next to your `config.json` on the server
+5. Put the file in the server's working directory (see below)
 6. Refresh the page — done
 
-No restart needed. The server picks up changes to `theme.json` on every page load.
+No restart needed. The server reads `theme.json` on every request for `/api/config/theme`.
 
 ## Where Does theme.json Go?
 
-**Next to config.json.** However you deployed, put them side by side.
+The server looks for `theme.json` in its **working directory**, then in `data/theme.json` under it. Note that this is not the `-config-dir` directory that holds `config.json` (unless the two are the same).
 
-**Docker:**
-```bash
-# Add to your docker run command:
--v /path/to/theme.json:/app/theme.json:ro
+**Container image:** the working directory is `/app`, so mount the file at `/app/theme.json`. In Kubernetes, put it in a ConfigMap or Secret and mount that key with `subPath`:
 
-# Or if you bind-mount the data directory:
-# Just put theme.json in that directory
-```
-
-**Bare metal / PM2 / systemd:**
-```bash
-# Same directory as server.js and config.json
-cp theme.json /path/to/corescope/
+```yaml
+volumeMounts:
+  - name: theme
+    mountPath: /app/theme.json
+    subPath: theme.json
+    readOnly: true
 ```
 
-Check the server logs on startup — it tells you where it's looking:
-```
-[theme] Loaded from /app/theme.json
-```
-or:
-```
-[theme] No theme.json found. Place it next to config.json or in data/ to customize.
-```
+**Binary from source:** put `theme.json` in the directory you start `corescope-server` from.
+
+If no `theme.json` is found, the server falls back to the `branding`, `theme` and `home` settings in `config.json` and its built-in defaults; nothing is logged.
 
 ## What Can You Customize?
 

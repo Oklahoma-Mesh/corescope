@@ -66,8 +66,9 @@
     <tr><td><code>bufferKm</code></td><td>number</td><td>Extra distance (km) around the polygon edge that is also accepted. <code>0</code> = exact boundary</td></tr>
   </tbody>
 </table>
-<p>Both the server and the ingestor read <code>geo_filter</code> from <code>config.json</code>. Restart both after changing this section.</p>
+<p>Both the server and the ingestor read <code>geo_filter</code> from <code>config.json</code> at startup. Restart both after changing this section.</p>
 <p>To disable filtering entirely, remove the <code>geo_filter</code> block.</p>
+<div class="note"><p>A filter saved from the Customizer's GeoFilter tab (admins only) is stored in the database and overrides <code>config.json</code>: every server and the ingestor pick it up within a minute, without a restart. Once a filter has been saved there, change it there too; the <code>geo_filter</code> block in <code>config.json</code> is no longer used.</p></div>
 
 <h2>Builder workflow: Save Draft, Load Draft, Download</h2>
 <p>The <a href="/geofilter-builder.html">GeoFilter Builder</a> lets you draw a polygon on a map and produce the <code>geo_filter</code> snippet without hand-editing JSON. Three buttons drive the workflow:</p>
@@ -77,7 +78,7 @@
   <li><strong>⬇ Download</strong> — exports the current polygon and <code>bufferKm</code> as <code>geofilter-config-snippet.json</code> — a single JSON object containing a top-level <code>geo_filter</code> block. Open the file, copy the <code>geo_filter</code> entry, and paste it into your <code>config.json</code>.</li>
 </ul>
 <div class="note"><p>Drafts are stored locally in your browser only — they are not uploaded anywhere. Clearing site data or switching browsers will lose the draft. Use <strong>Download</strong> to keep a portable copy.</p></div>
-<p>After pasting the snippet into <code>config.json</code>, restart the server and ingestor for the new filter to take effect.</p>
+<p>After pasting the snippet into <code>config.json</code>, restart the server and ingestor for the new filter to take effect (unless a filter saved from the Customizer overrides it, see above).</p>
 
 <h2>Coordinate ordering</h2>
 <div class="warn"><p><strong>Important:</strong> Coordinates are <code>[lat, lon]</code> — latitude first, longitude second. This is the opposite of GeoJSON, which uses <code>[lon, lat]</code>. Swapping them will place your polygon in the wrong location.</p></div>
@@ -120,22 +121,13 @@
 <p>Prefer the polygon format — it supports irregular shapes and the <code>bufferKm</code> margin.</p>
 
 <h2>Cleaning up historical nodes</h2>
-<p>The ingestor prevents new out-of-bounds nodes from being ingested, but does not retroactively remove nodes stored before the filter was configured. Use the prune script for that:</p>
-<pre><code># Dry run — shows what would be deleted without making any changes
-python3 scripts/prune-nodes-outside-geo-filter.py --dry-run
-
-# Default paths: /app/data/meshcore.db and /app/config.json
-python3 scripts/prune-nodes-outside-geo-filter.py
-
-# Custom paths
-python3 scripts/prune-nodes-outside-geo-filter.py /path/to/meshcore.db \
-  --config /path/to/config.json
-
-# In Docker — run inside the container
-docker exec -it meshcore-analyzer \
-  python3 /app/scripts/prune-nodes-outside-geo-filter.py --dry-run</code></pre>
-<p>The script reads <code>geo_filter.polygon</code> and <code>geo_filter.bufferKm</code> from config, lists nodes that fall outside, then asks for <code>yes</code> confirmation before deleting. Nodes without coordinates are always kept.</p>
-<p>This is a one-time migration tool — run it once after first configuring <code>geo_filter</code> to clean up pre-filter data.</p>
+<p>The ingestor prevents new out-of-bounds nodes from being ingested, but does not retroactively remove nodes stored before the filter was configured. Admins can remove them from the Customizer's GeoFilter tab:</p>
+<ol>
+  <li>Click <strong>Preview prune</strong>. The server lists every node with coordinates that falls outside the current polygon and buffer. Nothing is deleted yet.</li>
+  <li>Review the list, then click <strong>Delete nodes</strong>. The request is queued for the ingestor (the only process that writes the database), which deletes those nodes within about 15 seconds.</li>
+</ol>
+<p>Nodes without coordinates are always kept. The same flow is available over the API as <code>POST /api/admin/prune-geo-filter</code> (dry run), <code>POST /api/admin/prune-geo-filter?confirm=true</code> with the previewed public keys, and <code>GET /api/admin/prune-geo-filter/status?id=…</code>.</p>
+<p>This is a one-time cleanup — run it once after first configuring <code>geo_filter</code> to clean up pre-filter data.</p>
 
 </main>
 </body>

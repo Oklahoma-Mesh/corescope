@@ -62,4 +62,4 @@ CoreScope auto-generates an OpenAPI 3.0 specification from its route definitions
 
 The spec is always in sync with the running server. No manual maintenance needed.
 
-On the public instance: [analyzer.00id.net/api/docs](https://analyzer.00id.net/api/docs)
+On upstream CoreScope's public instance: [analyzer.00id.net/api/docs](https://analyzer.00id.net/api/docs)

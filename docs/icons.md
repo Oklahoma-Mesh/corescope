@@ -1,12 +1,12 @@
 # Phosphor Icon Sprite
 
-This directory holds the vendored Phosphor Icons sprite used by the CoreScope
+`public/icons/` holds the vendored Phosphor Icons sprite used by the CoreScope
 frontend. We do **not** ship the Phosphor webfont (~150 KB) or fetch icons from
-a CDN at runtime — every icon used by the UI is bundled here.
+a CDN at runtime — every icon used by the UI is bundled there.
 
 ## File layout
 
-- `phosphor-sprite.svg` — single SVG sprite, one `<symbol id="ph-NAME">` per icon
+- [`public/icons/phosphor-sprite.svg`](../public/icons/phosphor-sprite.svg) — single SVG sprite, one `<symbol id="ph-NAME">` per icon
   (regular weight, `viewBox="0 0 256 256"` to match Phosphor's native grid).
 
 ## Markup pattern
@@ -17,7 +17,7 @@ a CDN at runtime — every icon used by the UI is bundled here.
 </svg>
 ```
 
-CSS helper (defined in `public/style.css`):
+CSS helper (defined in [`public/style.css`](../public/style.css)):
 
 ```css
 .ph-icon { width: 1em; height: 1em; vertical-align: -0.125em; fill: currentColor; }
@@ -32,7 +32,7 @@ so they re-theme automatically with light/dark mode and CSS variables.
    <https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/regular/NAME.svg>
    (or `assets/fill/NAME.svg` for the rare filled-circle / star-fill cases).
 2. Append a `<symbol id="ph-NAME" viewBox="0 0 256 256">…</symbol>` to
-   `phosphor-sprite.svg`. Strip the outer `<svg>` wrapper and any `fill=` attrs
+   `public/icons/phosphor-sprite.svg`. Strip the outer `<svg>` wrapper and any `fill=` attrs
    on the inner `<path>` (we want `currentColor` from the parent).
 3. Reference it with `<use href="/icons/phosphor-sprite.svg#ph-NAME"></use>`.
 
@@ -42,10 +42,10 @@ so they re-theme automatically with light/dark mode and CSS variables.
 star-favorite (`circle-fill`, `star-fill`, `square-fill`). Bold/duotone are
 reserved for a future design pass — do not introduce them ad hoc.
 
-## Lint plan (M6)
+## Emoji lint
 
-A `make lint-no-emoji` target will grep `public/**` for codepoints in
-`U+1F300–U+1FAFF`, `U+2600–U+27BF`, `U+2700–U+27BF` and the misc-symbols set
-(`◆●■▲★☆○✓✗⚠✉`) outside an allowlist (channel-name strings, log/error text,
-test fixtures). Until that lands, run the audit script in
-`scripts/audit-emoji.py` (added in #1648).
+`tests/unit/test-issue-1648-m6-final-sweep.js` (part of `test-all.sh`) fails on
+emoji and misc-symbol codepoints in `public/` and the Go sources outside the allowlist in
+[`tests/emoji-allowlist.txt`](../tests/emoji-allowlist.txt) (channel-name
+strings, log/error text, test fixtures). Add an entry there, with a `# why`
+comment, only when the character is content rather than an icon.

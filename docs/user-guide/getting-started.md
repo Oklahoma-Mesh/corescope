@@ -8,7 +8,8 @@ Use it to monitor node health, debug connectivity, view decrypted channel messag
 
 ## What you need
 
-- A running CoreScope server (Go binary + SQLite database)
+- A PostgreSQL 16+ database with the `C` collation (see [Database](database.md))
+- The CoreScope server and ingestor (from the container image or built with `make build`)
 - An MQTT broker feeding mesh packets into the CoreScope ingestor
 - A modern web browser
 
@@ -22,6 +23,9 @@ Copy `config.example.json` to `config.json` and edit it:
 {
   "port": 3000,
   "apiKey": "pick-a-secret-key",
+  "db": {
+    "postgres": "postgres://corescope:secret@localhost:5432/corescope?sslmode=disable"
+  },
   "mqtt": {
     "broker": "mqtt://your-broker:1883",
     "topic": "meshcore/+/+/packets"
@@ -29,16 +33,18 @@ Copy `config.example.json` to `config.json` and edit it:
 }
 ```
 
-See [Configuration](configuration.md) for all options.
+Instead of `db.postgres` you can set the `CORESCOPE_POSTGRES_DSN` environment variable, which keeps the password out of the file. See [Configuration](configuration.md) for all options.
 
 ### 2. Run
 
-Start both the ingestor (reads MQTT → writes to SQLite) and the server (serves the UI + API):
+Start both the ingestor (reads MQTT, writes to Postgres; it creates the tables on first start) and the server (serves the UI + API):
 
 ```bash
-./corescope-ingestor &
-./corescope-server
+./dist/corescope-ingestor -config config.json &
+./dist/corescope-server -config-dir . -public public
 ```
+
+For a production deployment on Kubernetes, see [deployment](../deployment.md).
 
 ### 3. Open the UI
 

@@ -46,17 +46,18 @@ linked companions only:
 
 - The ingestor drops every `meshcore/client/{PUBLIC_KEY}/…` message (`packets`, `rf`, `regions`)
   whose pubkey is not linked to an account, before any handler runs. Drops are counted as
-  `client_unlinked_dropped` in the ingestor stats file and never logged per message.
-- It reads the linked pubkeys from `users.db` (read-only) every 60 s, which picks up unlinks. A
+  `client_unlinked_dropped` in the ingestor's stats document (the `ingestor_stats` table) and never
+  logged per message.
+- It reads the linked pubkeys from the `users` schema of the database (read-only sessions) every 60 s, which picks up unlinks. A
   pubkey it does not know triggers one extra read at most every 5 s, so a companion linked a
   moment ago is accepted within seconds.
 - `/api/config/client` then carries `clientRxRequireLinkedCompanion: true`, and RX holds its queue
   until its companion is linked instead of publishing data that would be dropped.
 - It needs `userManagement.enabled`. Without it the server and the ingestor log a startup warning
   and ignore the setting.
-- Until the ingestor has read the linked companions once, it filters nothing: a `users.db` from
-  before companion linking (no `companion_links` table), or one it cannot open (check
-  `userManagement.dbPath` in the ingestor's config), logs one warning and lets all client data
+- Until the ingestor has read the linked companions once, it filters nothing: a `users` schema
+  without companion links yet (no `companion_links` table, e.g. before the server has created the
+  accounts), or one it cannot read, logs one warning and lets all client data
   through until the list can be read. After the first successful read, a failed read keeps the
   last list. `client_unlinked_dropped` staying at 0 while unlinked clients publish is the sign
   that the filter has not loaded.
@@ -334,8 +335,8 @@ server-side (read-only). Each feature:
 ```
 
 - Hex binning is a pure-Go pointy-top grid over Web Mercator (`cmd/server/hexgrid.go`). We do **not**
-  use `uber/h3-go`, which would add a C dependency for no benefit (the SQLite driver
-  is cgo since the mattn/go-sqlite3 move, but that is a library we need). Latitude is only
+  use `uber/h3-go`, which would add a C dependency (every CoreScope binary is pure Go) for no
+  benefit. Latitude is only
   defined within ±85.05° (Web Mercator limit) and is clamped to that range.
 - `z` (Leaflet zoom) selects the hex resolution (zoom-adaptive). Raw points never leave the server
   (privacy: contributors' tracks are not exposed).

@@ -4,20 +4,32 @@ Guide for AI agents working on this codebase. Read this before writing any code.
 
 ## Architecture
 
-Go backend + static frontend. No build step. No framework. No bundler.
+Go backend + static frontend + PostgreSQL. No build step for the frontend. No framework. No bundler.
 
-**⚠️ The Node.js server (server.js) is DEPRECATED and has been removed. All backend code is in Go.**
-**⚠️ DO NOT create or modify any Node.js server files. All backend changes go in `cmd/server/` or `cmd/ingestor/`.**
+This repository is a fork of upstream CoreScope (github.com/Kpa-clawbot/CoreScope) that is Postgres-only and
+runs on Kubernetes. The storage design and its decisions (D1, D2, ...) are in `docs/postgres-migration.md`;
+read it before touching storage code. Deployment: `docs/deployment.md`.
 
 ```
-cmd/server/        — Go API server (REST + WebSocket broadcast + static file serving)
+cmd/server/        — Go API server (REST + WebSocket broadcast + static file serving); read-only on the analyzer tables
   main.go          — Entry point, flags, SPA handler
   routes.go        — All /api/* endpoints
-  store.go         — In-memory packet store + analytics + SQLite queries
+  store.go         — In-memory packet store + analytics
+  db.go            — Read-only database queries
+  handoff_writer.go — The server's only writable analyzer connection (handoff tables only)
   config.go        — Configuration loading
   decoder.go       — MeshCore packet decoder
-cmd/ingestor/      — Go MQTT ingestor (separate binary, writes to shared SQLite DB)
-public/            — Frontend (vanilla JS, one file per page) — ACTIVE, NOT DEPRECATED
+cmd/ingestor/      — Go MQTT ingestor (separate binary): decodes and writes to Postgres, owns the schema and retention
+cmd/decrypt/       — CLI: decrypt a hashtag channel's history from the database
+cmd/topostgres/    — One-off: copy an upstream SQLite deployment (meshcore.db + users.db) into Postgres
+internal/store/    — Storage packages, one per table group (txstore, nodestore, observerstore, ...),
+                     plus handoff/ (server↔ingestor tables), migrate/ (combined schema) and conformance/ (tests)
+internal/pgconn/   — Postgres driver (pgx), DSN helpers, collation check
+internal/dbconfig/ — db.postgres / CORESCOPE_POSTGRES_DSN resolution shared by all binaries
+internal/dbschema/ — Schema readiness assertions (the server refuses to start on an unmigrated schema)
+internal/users/    — User management store (the users schema)
+internal/…         — channel, geofilter, lora, mailer, packetpath, perfio, sigvalidate
+public/            — Frontend (vanilla JS, one file per page)
   app.js           — SPA router, shared globals, theme loading
   roles.js         — ROLE_COLORS, TYPE_COLORS, health thresholds, shared helpers
   nodes.js         — Nodes list + side pane + full detail page
@@ -34,46 +46,65 @@ public/            — Frontend (vanilla JS, one file per page) — ACTIVE, NOT 
   live.css         — Live page styles
   home.css         — Home page styles
   index.html       — SPA shell, script/style tags with __BUST__ placeholder (auto-replaced at server startup)
-test-fixtures/     — Real data SQLite fixture from staging (used for E2E tests)
-scripts/           — Tooling (coverage collector, fixture capture, frontend instrumentation)
+test-fixtures/     — E2E fixture data as SQL (e2e-fixture.sql, e2e-freshen.sql, e2e-seed.sql), loaded by scripts/e2e-db.sh
+scripts/           — Tooling (E2E database, coverage collector, frontend instrumentation, lint helpers)
+Dockerfile         — Distroless image with all four binaries + public/; the server is the default command
+.forgejo/workflows/build.yml — CI: builds the image on pull requests, pushes it on main
 ```
 
 ### Data Flow
-1. MQTT brokers → Go ingestor (`cmd/ingestor/`) ingests packets → decodes → writes to SQLite
-2. Go server (`cmd/server/`) polls SQLite for new packets, broadcasts via WebSocket
+1. MQTT brokers → Go ingestor (`cmd/ingestor/`) ingests packets → decodes → writes to Postgres
+2. Go server (`cmd/server/`) loads the packets into its in-memory store, polls Postgres for new rows, broadcasts via WebSocket
 3. Frontend fetches via REST API (`/api/*`), filters/sorts client-side
 
-### Read/Write Separation Invariant (#1283)
-- **All DB writes live in `cmd/ingestor/`.** INSERT / UPDATE / DELETE / VACUUM /
-  schema migrations / retention all run in the ingestor process.
-- **`cmd/server/` never writes measurement data.** It opens the analyzer DB with
-  `mode=ro` and must not acquire a write lock on it. Adding a write-side helper
-  (e.g. a `cachedRW`-style RW connection) regresses this invariant and races the
-  ingestor → SQLITE_BUSY.
-- **Single exception: `users.db` (optional user management).** When
-  `userManagement.enabled`, the server owns a *separate* SQLite file through
-  `internal/users` only. `users.Open` refuses the analyzer DB path, and
-  `TestUsersOpenIsTheOnlyServerWritePath` pins the one call site. Account data
-  never goes into the analyzer DB, and measurement writes never go through
-  `internal/users`.
-- **The ingestor reads `users.db`, never writes it.** With
-  `userManagement.channelProposals.enabled` the ingestor opens `users.db`
-  read-only (`mode=ro`, raw SQL, no `internal/users` import) once a minute
-  for the approved hashtag channel names. With
-  `clientRxCoverage.requireLinkedCompanion` it reads `companion_links` the same
-  way (`SELECT pubkey`, every 60 s, plus at most one re-read per 5 s on a miss).
-  `TestChannelKeySetIsReadOnly` and `TestLinkedCompanionSetIsReadOnly` pin the
-  read-only open.
-- Enforcement: `cmd/server/readonly_invariant_test.go` reflect-asserts that
-  `PruneOldPackets`, `PruneOldMetrics`, and `RemoveStaleObservers` are NOT
-  methods on the server's `*DB`. If you need a new write, add it to
-  `cmd/ingestor/`.
+The database is PostgreSQL 16+ with the `C` collation (both binaries check it at startup, D15). The connection
+string comes from `CORESCOPE_POSTGRES_DSN` or `db.postgres` in config.json; without one, both binaries refuse to
+start. The two binaries share nothing but the database: what they hand each other (geo-prune requests, the
+multi-byte capability snapshot, the ingestor's stats, the geo_filter saved in the UI) are the tables
+`prune_requests`, `mbcap_snapshot`, `ingestor_stats` and `settings` (`internal/store/handoff`, D27). No shared
+files or volumes: the server is stateless and may run as several replicas; the ingestor runs as exactly one.
 
-### What's Deprecated (DO NOT TOUCH)
-The following were part of the old Node.js backend and have been removed:
-- `server.js`, `db.js`, `decoder.js`, `server-helpers.js`, `packet-store.js`, `iata-coords.js`
-- All `test-server-*.js`, `test-decoder*.js`, `test-db*.js`, `test-regional*.js` files
-- If you see references to these in comments or docs, they're stale — ignore them
+### Read/Write Separation Invariant (#1283)
+- **All measurement writes live in `cmd/ingestor/`.** INSERT / UPDATE / DELETE /
+  schema migrations / retention / backfills all run in the ingestor process.
+- **`cmd/server/` never writes measurement data.** Its analyzer connection opens
+  read-only sessions (D20). Adding a write-side helper (e.g. a second read-write
+  connection to the analyzer tables) regresses this invariant and races the
+  ingestor.
+- **Narrow exception 1: the handoff writer.** `cmd/server/handoff_writer.go` is the
+  server's only writable analyzer connection. It writes the handoff tables and
+  nothing else, through exactly three methods (`EnqueuePrune`, `PublishMbcap`,
+  `SaveGeoFilter`); `TestHandoffWriterIsNarrow` pins them. Do not add methods to
+  it to write anything else.
+- **Narrow exception 2: user management (optional).** When
+  `userManagement.enabled`, the server keeps accounts in the `users` schema of
+  the same database through `internal/users` only (`users.OpenPostgres`), on a
+  pool whose `search_path` is that schema alone, so it cannot name the analyzer
+  tables (D24). `TestUsersOpenIsTheOnlyServerWritePath` pins the one call site.
+  Measurement writes never go through `internal/users`.
+- **The ingestor reads the users schema, never writes it.** With
+  `userManagement.channelProposals.enabled` it reads the approved hashtag channel
+  names once a minute in read-only sessions (raw SQL, no `internal/users`
+  import). With `clientRxCoverage.requireLinkedCompanion` it reads
+  `companion_links` the same way (`SELECT pubkey`, every 60 s, plus at most one
+  re-read per 5 s on a miss). `TestChannelKeySetIsReadOnly` and
+  `TestLinkedCompanionSetIsReadOnly` pin the read-only access.
+- Enforcement: `cmd/server/readonly_invariant_test.go` asserts that the server's
+  `*DB` connection cannot INSERT (`TestServerDBConnIsReadOnly`), reflect-asserts
+  that write methods such as `PruneOldPackets`, `RemoveStaleObservers` and
+  `DeleteNodesByPubkeys` are NOT methods on the server's `*DB`, and greps
+  `cmd/server` for writes to the node tables. If you need a new write, add it to
+  `cmd/ingestor/`; if the server must hand something to the ingestor, add a
+  handoff table and a method to the handoff writer, and say why in
+  `docs/postgres-migration.md`.
+
+### What's Gone (DO NOT RE-ADD)
+- SQLite in the server, the ingestor and every internal package (M5). `cmd/topostgres` is the only SQLite
+  reader left, for the one-off copy.
+- The old Node.js backend (`server.js`, `db.js`, `decoder.js`, `server-helpers.js`, `packet-store.js`) and its tests.
+- The upstream Docker setup (Caddy, Mosquitto, supervisord, entrypoint scripts, compose files, `manage.sh`) and
+  upstream's GitHub workflows.
+- If you see references to these in comments, they're stale — ignore them (or fix them when you touch the file).
 
 ## Rules — Read These First
 
@@ -105,12 +136,12 @@ Every change must consider performance impact BEFORE implementation. This codeba
 No proof = no merge.
 
 ### 1. No commit without tests
-Every change that touches logic MUST have tests. For Go backend: `cd cmd/server && go test ./...` and `cd cmd/ingestor && go test ./...`, or `make test` for all 14 modules. For frontend: `node tests/unit/test-packet-filter.js && node tests/unit/test-aging.js && node tests/unit/test-frontend-helpers.js`. If you add new logic, add tests. No exceptions.
+Every change that touches logic MUST have tests. For Go backend: `cd cmd/server && go test ./...` and `cd cmd/ingestor && go test ./...`, or `make test` for all 17 modules. For frontend: `sh test-all.sh` (or single suites such as `node tests/unit/test-packet-filter.js`). If you add new logic, add tests. No exceptions.
 
 The database is Postgres only, and every binary is pure Go: build with `make build` / `make crossbuild` (`CGO_ENABLED=0`, static). The Go tests need a Postgres database they may create schemas in, named by `CORESCOPE_TEST_PG_DSN` (e.g. `postgres://user:pass@localhost/corescope_test?sslmode=disable`); each test gets a schema of its own. Never add a SQLite dependency back: `cmd/topostgres` is the only exception, a one-off copy of a SQLite database into Postgres.
 
 ### 2. No commit without browser validation
-After pushing, verify the change works in an actual browser. Use `browser profile=openclaw` against the running instance. Take a screenshot if the change is visual. If you can't validate it, say so — don't claim it works.
+Before calling a change done, verify it works in an actual browser against a local server (or the dev deployment). Take a screenshot if the change is visual. If you can't validate it, say so — don't claim it works.
 
 ### 3. Cache busters are automatic — do NOT manually edit them
 Cache busters are injected automatically by the Go server at startup. The `__BUST__` placeholder in `index.html` is replaced with a Unix timestamp when the server reads the file. No manual bumping needed — every server restart picks up new asset versions. Do NOT replace `__BUST__` with hardcoded timestamps.
@@ -149,11 +180,11 @@ When opening a pull request, the description must be **valid, readable markdown*
 When you push fixes for review comments, post a comment on the PR listing what was changed and the commit hash. Reviewers should not have to dig through commits to find what was fixed. Format: "Review feedback addressed (commit `abc1234`)" followed by a numbered list of what was done.
 
 ### 13. Use git worktrees for parallel work — never pollute the main checkout
-Multiple agents work in parallel. The main clone (`C:\Projects\meshcore-analyzer\`) must stay on `master` and never be modified directly.
+Multiple agents work in parallel. The main clone must stay on `main` and never be modified directly.
 
 **Implementation agents** must create a dedicated worktree before making any changes:
 ```bash
-git worktree add _wt-<branch-name> -b <branch-name> origin/master
+git worktree add _wt-<branch-name> -b <branch-name> origin/main
 cd _wt-<branch-name>
 # ... do all work here ...
 ```
@@ -163,7 +194,7 @@ After PR is merged, clean up: `git worktree remove _wt-<branch-name>`
 ```bash
 git fetch origin <branch>
 git show origin/<branch>:<path/to/file>      # read a specific file
-git diff origin/master..origin/<branch>       # see the full diff
+git diff origin/main..origin/<branch>         # see the full diff
 ```
 The working tree may have a different branch checked out. Reading it will give you wrong code.
 
@@ -223,49 +254,57 @@ Uses firmware-standard type names (GRP_TXT, TXT_MSG, REQ) with aliases for conve
 
 ## Testing
 
-### Test Pipeline
+### Go tests (Postgres)
 ```bash
-npm test                    # all backend tests + coverage summary
-npm run test:unit           # fast: unit tests only (no server needed)
-npm run test:coverage       # all tests + HTML coverage report
-npm run test:full-coverage  # backend + instrumented frontend coverage via Playwright
+export CORESCOPE_TEST_PG_DSN='postgres://user:pass@localhost/corescope_test?sslmode=disable'
+make test                                    # every Go module (scripts/allmod.sh)
+cd cmd/server && go test ./...               # one module
 ```
+The tests need a Postgres 16+ database (`C` collation) they may create schemas in; each test gets a schema of
+its own and drops it. Without `CORESCOPE_TEST_PG_DSN` most suites fail or skip. `make vet` and `make fmt-check`
+must be clean too.
 
-### Test Files
+### Frontend unit tests (Node, no server)
 ```bash
-# Backend (deterministic, run before every push)
-sh test-all.sh                               # every suite in tests/unit
-node tests/unit/test-packet-filter.js        # filter engine
-node tests/unit/test-aging.js                # node aging system
-node tests/unit/test-frontend-helpers.js     # frontend logic (via vm.createContext)
-
-# Frontend E2E (requires running server or Playwright)
-node tests/e2e/test-e2e-playwright.js       # Playwright browser tests (default: localhost:3000)
+sh test-all.sh                               # every suite in tests/unit (npm run test:unit)
+npm test                                     # the same with a c8 coverage summary
+node tests/unit/test-packet-filter.js        # a single suite
 ```
+Every suite in `tests/unit` must be listed in `test-all.sh`; every suite in `tests/e2e` must be classified in
+`scripts/non-unit-tests.json` (`tests/unit/test-test-inventory.js` checks both).
+
+### E2E (Playwright)
+The E2E database is built on Postgres from the SQL fixture in `test-fixtures/` (read the header of
+`scripts/e2e-db.sh`):
+```bash
+make build
+DSN=$(INGESTOR=./dist/corescope-ingestor scripts/e2e-db.sh "$ADMIN_DSN" e2e)   # drops and rebuilds schema e2e, prints its DSN
+CORESCOPE_POSTGRES_DSN="$DSN" ./dist/corescope-server -port 13581 -public public &
+BASE_URL=http://localhost:13581 node tests/e2e/test-e2e-playwright.js
+```
+`CHROMIUM_PATH` overrides the browser (e.g. `/usr/bin/chromium-browser` on ARM). Playwright tests default to
+`localhost:3000`; NEVER run them against a production instance.
 
 ### Rules
 **ALL existing tests must pass before pushing.** No exceptions. No "known failures."
 
 **Every new feature must add tests.** Unit tests for logic, Playwright tests for UI changes. Test count only goes up.
 
-**Coverage targets:** Backend 85%+, Frontend 42%+ (both should only go up). CI reports both and updates badges automatically.
+**Coverage only goes up.** `npm test` reports frontend unit coverage; `go test -cover` the Go side.
 
 ### When writing a new feature
 1. Write the feature code
 2. Write unit tests for the logic
 3. Write/update Playwright tests if it's a UI change
-4. Run `npm test` — all tests must pass
-5. Run `node tests/e2e/test-e2e-playwright.js` against a local server — E2E must pass
-6. THEN push to master
+4. Run `make test` and `sh test-all.sh` — all tests must pass
+5. Run the E2E suites that cover the change against a local server — E2E must pass
+6. THEN push
 
 ### Testing infrastructure
-- **Backend coverage**: c8 tracks server-side code in-process
-- **Frontend coverage**: Istanbul instruments `public/*.js` → Playwright exercises them → `window.__coverage__` extracted → nyc reports. Instrumented files are generated fresh each CI run, never checked in.
-- **CI pipeline**: backend tests + coverage → instrument frontend → start local server → Playwright E2E + coverage collection → badges update → deploy (only if all pass)
-- **Playwright tests default to localhost:3000** — NEVER run against prod. CI sets `BASE_URL=http://localhost:13581`. Running locally: start your server, then `node tests/e2e/test-e2e-playwright.js`
-- **ARM machines**: Basic Playwright tests work with system chromium (`CHROMIUM_PATH=/usr/bin/chromium-browser`). Heavy coverage collection scripts may crash — use CI for those.
+- **Frontend coverage**: `scripts/instrument-frontend.sh` instruments `public/*.js` with Istanbul → Playwright exercises them → `window.__coverage__` is extracted (`scripts/collect-frontend-coverage.js`) → nyc reports. Instrumented files are generated fresh, never checked in.
+- **CI** (`.forgejo/workflows/build.yml`) only builds the image (and pushes it on `main`). The test suites run locally before every push to `main` (the Go and E2E suites need Postgres): CI does not catch a failing test, you do.
 
-Tests that need live mesh data can use `https://analyzer.00id.net` — all API endpoints are public, no auth required.
+Tests that need live mesh data can read a public CoreScope instance (upstream's `https://analyzer.00id.net` serves all read endpoints without auth). Never write to one.
 
 ### What Needs Tests
 - Parsers and decoders (packet-filter, decoder)
@@ -281,7 +320,7 @@ These aren't optional. Every change must follow these principles.
 ### DRY — Don't Repeat Yourself
 If the same logic exists in two places, it MUST be extracted into a shared function. We had **5 separate implementations** of hash prefix disambiguation across the codebase — that's a maintenance nightmare and a bug factory. One implementation, imported everywhere.
 
-**Before writing new code, search the codebase for existing implementations.** `grep -rn 'functionName\|pattern' public/ server.js` takes 2 seconds and prevents duplication.
+**Before writing new code, search the codebase for existing implementations.** `grep -rn 'functionName\|pattern' public/ cmd/ internal/` takes 2 seconds and prevents duplication.
 
 ### SOLID Principles
 - **Single Responsibility**: Each function does ONE thing. A 200-line function that fetches, transforms, renders, and caches is wrong. Split it.
@@ -290,7 +329,7 @@ If the same logic exists in two places, it MUST be extracted into a shared funct
 - **Interface Segregation**: Don't force callers to depend on things they don't need. If a function returns 20 fields but the caller uses 3, consider a simpler return shape or let the caller pick.
 
 ### Code Reuse
-- **Shared helpers go in shared files.** Frontend: `roles.js`, `hop-resolver.js`. Backend: `server-helpers.js`, `decoder.js`.
+- **Shared helpers go in shared files.** Frontend: `roles.js`, `hop-resolver.js`. Backend: `internal/*` packages shared by the binaries (e.g. `internal/packetpath`, `internal/channel`, `internal/store/*`).
 - **Don't copy-paste between files.** If `live.js` needs the same algorithm as `packets.js`, import it from a shared module. If the shared module doesn't exist yet, create one.
 - **Parameterize, don't duplicate.** If two callers need slightly different behavior, add a parameter — don't fork the function.
 
@@ -337,7 +376,7 @@ The simplest solution that works is the correct one. Complexity is a bug. Before
 If the answer to any of these is yes, simplify.
 
 ### Pair Programming (Human + AI Model)
-For this project, pair programming means: **subagent writes the code → parent agent reviews and tests locally → THEN pushes to master.** The subagent is the "driver," the parent is the "navigator."
+For this project, pair programming means: **subagent writes the code → parent agent reviews and tests locally → THEN pushes to main.** The subagent is the "driver," the parent is the "navigator."
 
 **What this means in practice:**
 - Subagent output is NEVER pushed directly without review
@@ -346,13 +385,13 @@ For this project, pair programming means: **subagent writes the code → parent 
 - "The subagent said it works" is not verification. Running the tests is.
 
 ### Continuous Integration as a Gate
-CI must pass before code is considered shipped. But CI is the LAST line of defense, not the first. The process is:
-1. Test locally (unit + E2E)
+CI must pass before code is considered shipped. But CI is the LAST line of defense, not the first, and in this fork it only builds the image: the test suites need Postgres and are run locally. The process is:
+1. Test locally (Go + unit + E2E)
 2. Review the diff
 3. Push
-4. CI confirms
+4. CI confirms the image builds
 
-If CI catches something you missed locally, that's a process failure — figure out why your local testing didn't catch it and fix the gap.
+If something breaks after a push that your local testing should have caught, that's a process failure — figure out why and fix the gap.
 
 ### 10-Minute Build
 Everything must be testable locally in under 10 minutes. If local tests are broken, flaky, or crashing — that's a P0 blocker. Fix the test infrastructure before shipping features. Broken tests = no tests = shipping blind.
@@ -380,7 +419,7 @@ One logical change per commit. Each commit is deployable. Each commit has its te
 
 ## File Naming
 - Tests: `test-{feature}.js` in `tests/unit/` (standalone, listed in `test-all.sh`) or `tests/e2e/` (browser, listed in `scripts/non-unit-tests.json`) — never in repo root
-- No build step, no transpilation — write ES2020 for server, ES5/6 for frontend (broad browser support)
+- No build step, no transpilation — write ES5/6 for the frontend (broad browser support)
 
 ### Deep Linking
 All new UI states that a user might want to share or bookmark MUST be reflected in the URL hash.

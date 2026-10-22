@@ -14,33 +14,28 @@ This tool enables:
 
 ## Installation
 
-### From Docker image
+### From the container image
 
-The binary is included in the CoreScope Docker image at `/app/corescope-decrypt`:
-
-```bash
-docker exec corescope-prod /app/corescope-decrypt --channel "#wardriving"
-```
-
-### From GitHub release
-
-Download the static binary from the [Releases](https://github.com/Kpa-clawbot/CoreScope/releases) page:
+The binary is included in the CoreScope image at `/app/corescope-decrypt`. The image has no
+shell, so run it as its own command, with the same `CORESCOPE_POSTGRES_DSN` the server uses.
+In Kubernetes, for example (with the DSN from the Secret CloudNativePG generates, `<cluster>-app`, key `uri`):
 
 ```bash
-# Linux amd64
-curl -LO https://github.com/Kpa-clawbot/CoreScope/releases/latest/download/corescope-decrypt-linux-amd64
-chmod +x corescope-decrypt-linux-amd64
-./corescope-decrypt-linux-amd64 --help
+kubectl run corescope-decrypt --rm -i --restart=Never \
+  --image=<your-corescope-image> \
+  --overrides='{"spec":{"containers":[{"name":"corescope-decrypt","image":"<your-corescope-image>",
+    "command":["/app/corescope-decrypt","--channel","#wardriving"],
+    "env":[{"name":"CORESCOPE_POSTGRES_DSN","valueFrom":{"secretKeyRef":{"name":"<cluster>-app","key":"uri"}}}]}]}}'
 ```
 
 ### Build from source
 
 ```bash
-cd cmd/decrypt
-CGO_ENABLED=0 go build -ldflags="-s -w" -o corescope-decrypt .
+make build-decrypt    # writes dist/corescope-decrypt
 ```
 
-The binary is statically linked — no dependencies, runs on any Linux.
+The binary is pure Go and statically linked — no dependencies, runs on any Linux
+(`make crossbuild` builds linux/amd64 and linux/arm64).
 
 ## Usage
 

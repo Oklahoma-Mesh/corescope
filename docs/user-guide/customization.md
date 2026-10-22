@@ -68,7 +68,7 @@ Click **Reset to Defaults** to restore all settings to the built-in defaults.
 
 ## GeoFilter (admin only)
 
-The **🗺️ GeoFilter** tab lets operators configure geographic filtering directly from the customizer. It shows the active polygon on a Leaflet map and — on servers with a write-capable `apiKey` — allows editing the polygon and saving back to `config.json` without a restart.
+The **🗺️ GeoFilter** tab lets operators configure geographic filtering directly from the customizer. It shows the active polygon on a Leaflet map and — on servers with a write-capable `apiKey` — allows editing the polygon and saving it to the database (where it overrides `geo_filter` in `config.json`) without a restart. See [Geographic Filtering](geofilter.md).
 
 The editing controls are only revealed after the server confirms write access. On public deployments without an `apiKey`, the tab is read-only.
 

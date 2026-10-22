@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /* Path Inspector — real fixture API, map route drawing/replacement, side pane,
- * legacy trace redirect and tools landing. Seed test-fixtures/path-inspector.sql
- * after migrating the fixture and BEFORE starting the server (see #2060).
+ * legacy trace redirect and tools landing. The topology is seeded by
+ * test-fixtures/e2e-seed.sql, which scripts/e2e-db.sh loads BEFORE the server
+ * starts (see #2060).
  * Missing candidates are failures, never skips or mocked responses.
  */
 'use strict';

@@ -39,7 +39,7 @@ step.skip = function (name, reason, fn) {
 function assert(c, m) { if (!c) throw new Error(m || 'assertion failed'); }
 
 // The packets page defaults to a 15-minute time window (DEFAULT_TIME_WINDOW in
-// public/packets.js). CI freshens the fixture once at the start of the e2e job,
+// public/packets.js). scripts/e2e-db.sh freshens the fixture once, before the run,
 // and this file runs twice: inside the main suite, and again as the #1616
 // flake-gate AFTER every other E2E — roughly 20 minutes later. By then every
 // fixture packet is older than 15 minutes, the packets table renders zero data

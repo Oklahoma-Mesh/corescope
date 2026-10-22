@@ -2,7 +2,7 @@
 
 Standalone MQTT ingestion service for CoreScope. Connects to MQTT brokers, decodes raw MeshCore packets, and writes to the Postgres database the server (`cmd/server`) reads.
 
-This is the first step of a larger Go rewrite — separating MQTT ingestion from the web server.
+It is the only process that writes the database: run exactly one (in Kubernetes, one replica with the `Recreate` strategy; see [deployment](deployment.md)).
 
 ## Architecture
 
@@ -19,24 +19,22 @@ MQTT Broker(s)  →  Go Ingestor  →  Postgres  ←  Go server (read-only)
 
 ## Build
 
-Requires Go 1.22+.
+Requires the Go version in `cmd/ingestor/go.mod`. From the repository root:
 
 ```bash
-cd cmd/ingestor
-go build -o corescope-ingestor .
+make build-ingestor   # writes dist/corescope-ingestor
+make crossbuild       # static linux/amd64 and linux/arm64 binaries of every command
 ```
 
-Cross-compile for Linux (e.g., for the production VM):
-
-```bash
-GOOS=linux GOARCH=amd64 go build -o corescope-ingestor .
-```
+The container image contains it as `/app/corescope-ingestor`.
 
 ## Run
 
 ```bash
 ./corescope-ingestor -config /path/to/config.json
 ```
+
+`-config` defaults to `config.json` in the working directory. `-init-db` creates the database's tables and exits (e.g. before loading data into an empty database).
 
 The config file is the server's `config.json`. The ingestor reads the `mqttSources` array (or legacy `mqtt` object) and the database from `db.postgres` or `CORESCOPE_POSTGRES_DSN`; it refuses to start with neither. A `dbPath` left in the config is ignored (Postgres only).
 
@@ -47,6 +45,7 @@ The config file is the server's `config.json`. The ingestor reads the `mqttSourc
 | `CORESCOPE_POSTGRES_DSN` | Postgres connection string (overrides `db.postgres`) | — |
 | `MQTT_BROKER` | Single MQTT broker URL (overrides config) | — |
 | `MQTT_TOPIC` | MQTT topic (used with `MQTT_BROKER`) | `meshcore/#` |
+| `CHANNEL_KEYS_PATH` | Channel key file (overrides `channelKeysPath`); the image sets it to `/app/channel-rainbow.json` | `channel-rainbow.json` beside the config |
 
 ### Stats
 
@@ -98,7 +97,7 @@ go test -v ./...
 1. Connects to configured MQTT brokers with auto-reconnect
 2. Subscribes to mesh packet topics (e.g., `meshcore/+/+/packets`)
 3. Receives raw hex packets via JSON messages (`{ "raw": "...", "SNR": ..., "RSSI": ... }`)
-4. Decodes MeshCore packet headers, paths, and payloads (ported from `decoder.js`)
+4. Decodes MeshCore packet headers, paths, and payloads 
 5. Computes content hashes (path-independent, SHA-256-based)
 6. Writes to Postgres: `transmissions` + `observations` tables
 7. Upserts `nodes` from decoded ADVERT packets (with validation)
@@ -115,16 +114,6 @@ The ingestor creates any missing table when it opens the database
 - `observers` — MQTT feed sources
 
 The server only reads it and refuses to start until the schema is there.
-
-## What's Not Ported (Yet)
-
-- Companion bridge format (Format 2 — `meshcore/advertisement`, channel messages, etc.)
-- Channel key decryption (GRP_TXT encrypted payload decryption)
-- WebSocket broadcast to browsers
-- In-memory packet store
-- Cache invalidation
-
-These stay in the Node.js server for now.
 
 ## Files
 

@@ -21,11 +21,13 @@
     "_comment": "nodeDays: nodes not seen in N days moved to inactive_nodes (default 7). observerDays: observers not sending data in N days are removed (-1 = keep forever, default 14). observerPurgeDays: observers already marked inactive AND not seen in N days are hard-deleted, but only when no observation, observer_metrics or dropped_packets row still references them (0 = disabled, the default). Set it above both observerDays and packetDays — below those the reference guards keep every row anyway. packetDays: transmissions older than N days are deleted (0 = disabled). clientRxDays: mobile client-RX coverage rows (client_receptions/client_observers) older than N days are deleted (0 = disabled) — bounds the opt-in coverage tables (#1727). clientRxObsDays: diagnostic client_rx_observations rows (by rx_at) older than N days are deleted (0 = disabled) — bounds the opt-in clientRxObservations table. clientRfDays: RF environment sample rows (client_rf_samples, by sampled_at) older than N days are deleted (0 = disabled) — bounds the opt-in clientRfSamples table; unset means unbounded growth at roughly 240 rows/hour per driver. clientRegionsDays: region-discovery answer rows (node_declared_regions, by observed_at) older than N days are deleted (0 = disabled) — bounds the opt-in clientRegions table. clientNodeNamesDays: repeater-reported node names (client_node_names, by observed_at) older than N days are deleted (0 = disabled, keep them): one row per answer, and a pruned name is asked for again by the next companion that hears the repeater, which is also how a renamed repeater gets its new name (a companion only asks when CoreScope has no name). hopIndexDays: opt-in index that speeds up the node reach panel (/api/nodes/{pk}/reach) on large databases; 0 = off (the default): no table, no triggers. Negative values are rejected at startup (unlike observerDays, -1 does not mean keep forever). N > 0 indexes the last N days (14 covers the UI's 7-day default with margin). Costs roughly 200 bytes per observation (about 30% of the observations table) and a trigger on every observation insert; reach windows longer than N days use the slower path_json scan. Changes apply at the next ingestor start: raising N backfills the older days in the background, lowering it trims, and 0 removes the table and triggers (about a minute on a large database; the ingestor is already subscribed and buffers packets meanwhile, up to ingestBufferSize). Before rolling back to a version without this setting, set it to 0 and start the ingestor once; an older ingestor keeps the triggers but never trims, so the table would grow without limit. NOTE (#1283): all retention fields are consumed by the INGESTOR process. The server is read-only and never prunes."
   },
   "db": {
+    "postgres": "",
+    "_comment_postgres": "Connection string of the Postgres database both binaries use, e.g. \"postgres://corescope:<password>@db:5432/corescope?sslmode=require\" (a key=value string works too). Prefer leaving this empty and setting the CORESCOPE_POSTGRES_DSN environment variable instead: it overrides this key and keeps the password out of the config file (in Kubernetes, from a Secret). With neither set, both binaries refuse to start. Postgres 16 or newer, and the database's collation must be C (byte order): both binaries check it at startup and refuse anything else. The ingestor creates and updates the tables; the server opens read-only sessions.",
     "load": {
       "chunkSize": 10000,
       "_comment": "chunkSize: rows fetched per chunk by PacketStore.LoadChunked during startup (#1009). Default 10000. Lower values surface the early-HTTP-readiness signal sooner (the listener binds after the first chunk) at the cost of more SQL round-trips. Higher values reduce per-chunk overhead but delay first-chunk readiness. The X-CoreScope-Load-Status response header reports loading|ready and progress=<rows> until the load completes."
     },
-    "_comment": "load.chunkSize: see nested _comment (#1009).",
+    "_comment": "postgres: see _comment_postgres. load.chunkSize: see nested _comment (#1009).",
     "_comment_slowWriterMs": "#1340 — writer-lock log threshold (default 500). Any wrapped writer call (tagged neighbor_builder, mqtt_handler, prune_packets, prune_observers, prune_metrics) whose hold_ms exceeds this emits a single [db-slow-writer] log line. Configured per-process via the CORESCOPE_DB_SLOW_WRITER_MS environment variable on the INGESTOR (e.g. CORESCOPE_DB_SLOW_WRITER_MS=200 for tighter alerting). Per-component wait_ms / hold_ms / contention_total histograms are surfaced via /api/perf/write-sources under .writer_perf regardless of this threshold."
   },
   "listLimits": {
@@ -48,11 +50,6 @@
     "_comment_trustedProxies": "#1794 - addresses or CIDRs of YOUR reverse proxy. REQUIRED for the per-IP limits to do anything behind nginx/Caddy/Traefik/ingress: without it every visitor shares the proxy's address, so the limits are skipped and one warning is logged at startup. X-Forwarded-For is believed only from these addresses, because anyone else can forge it. Never list an address you do not control.",
     "deny": [],
     "_comment_deny": "#1794 - addresses or CIDRs refused at the /ws upgrade, before the handshake. Accepts both \"1.2.3.4\" and \"1.2.3.0/24\". Applies even behind an unconfigured proxy, since it is your explicit instruction. Rejections are counted in /api/stats under websocket.rejectedDeny."
-  },
-  "https": {
-    "cert": "/path/to/cert.pem",
-    "key": "/path/to/key.pem",
-    "_comment": "TLS cert/key paths for direct HTTPS. Most deployments use Caddy (included in Docker) for auto-TLS instead."
   },
   "branding": {
     "siteName": "CoreScope",
@@ -250,7 +247,6 @@
     "minHashBytesForMapping": 1,
     "_comment_pathTrust": "Minimum path-hash prefix length, in bytes, trusted as mapping/topology evidence (issue #1784). MeshCore path hops are hashed pubkey prefixes of 1, 2 or 3 bytes (firmware hash_size = (pathByte>>6)+1); valid range is 1-3. Default 1 keeps the pre-#1784 behaviour, where every prefix length counts. Set 2 to exclude 1-byte prefixes (256-value collision space, so a currently-unique match can still be a false positive on a dense mesh), or 3 to require the strongest evidence. NOTE: there is no UI control for this - it is config-only and needs a restart, and raising it can remove a large share of your neighbour-graph edges and resolved paths with nothing in the UI explaining why. This does not affect raw storage: packets and paths are always stored as received."
   },
-  "defaultRegion": "SJC",
   "mapDefaults": {
     "center": [
       37.45,
@@ -266,7 +262,7 @@
       [37.20, -122.52]
     ],
     "bufferKm": 20,
-    "_comment": "Optional. Restricts ingestion and API responses to nodes within the polygon + bufferKm. Polygon is an array of [lat, lon] pairs (minimum 3). Use the GeoFilter tab in the Customizer (requires apiKey) or the GeoFilter Builder (`/geofilter-builder.html`) to draw a polygon visually and export a config snippet. Remove this section to disable filtering. Nodes with no GPS fix are always allowed through."
+    "_comment": "Optional. Restricts ingestion and API responses to nodes within the polygon + bufferKm. Polygon is an array of [lat, lon] pairs (minimum 3). Use the GeoFilter tab in the Customizer (requires apiKey) or the GeoFilter Builder (`/geofilter-builder.html`) to draw a polygon visually and export a config snippet. Remove this section to disable filtering. Nodes with no GPS fix are always allowed through. A filter an admin saves in the Customizer is stored in the database (settings table), never written back to config.json, and replaces this section in both binaries: the servers pick it up within 30 s, the ingestor within 60 s, without a restart."
   },
   "foreignAdverts": {
     "mode": "flag",
@@ -339,7 +335,6 @@
   },
   "packetStore": {
     "maxMemoryMB": 1024,
-    "estimatedPacketBytes": 450,
     "retentionHours": 168,
     "hotStartupHours": 0,
     "_comment": "In-memory packet store. maxMemoryMB caps RAM usage. retentionHours: only packets younger than this are kept in memory (0 = unlimited). hotStartupHours: hours loaded synchronously at startup; background loader fills the remaining retentionHours window. 0 = disabled (loads full retentionHours synchronously, legacy behavior). Set to a positive value (e.g. 24) to reduce startup time on large DBs.",
@@ -425,7 +420,6 @@
     { "name": "Northern California", "description": "Bay Area and Sacramento observers.", "regions": ["SJC", "SFO", "OAK", "SMF"] }
   ],
   "_comment_regionQuickPicks": "Optional. Named groups of region (IATA) codes shown as one-tap buttons beside the region filter on every page that has one. A tap selects the group's codes that currently have an observer; tapping it again goes back to all regions, and the filter button then shows the group's name. List every code that belongs to the group, including ones with no observer yet: they cost nothing and are picked up as soon as an observer appears. A group with no observer at all is not shown. Like every region filter, a group means 'heard by observers in these regions', not 'located there'. name is required; description is the button's tooltip. Up to 20 groups of 200 codes; codes are upper-cased and de-duplicated.",
-  "_comment_defaultRegion": "IATA code shown by default in region filters.",
   "_comment_mapDefaults": "Initial map center [lat, lon] and zoom level.",
   "_comment_regions": "IATA code → display name mapping for the region filter UI. Each key is a 3-letter IATA code that an observer is tagged with (resolved priority: MQTT payload `region` field > topic-derived region > mqttSources.region). Observers without an IATA tag will not appear under any region filter — only under 'All Regions'. The region filter dropdown shows one entry per code listed here PLUS any extra IATA codes the server discovers from observers at runtime (so you can omit codes here and they will still be selectable, just labelled with the bare IATA code instead of a friendly name). Selecting 'All Regions' (or no region) returns results from every observer including those with no IATA tag; selecting one or more codes restricts results to packets observed by observers tagged with those codes. The reserved value 'All' (case-insensitive) is treated as 'no filter' on the server, so the URL ?region=All behaves identically to omitting the param. Issue #770.",
 

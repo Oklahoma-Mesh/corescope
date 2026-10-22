@@ -1,5 +1,11 @@
 # Hash Prefix Disambiguation in CoreScope
 
+> **Historical analysis.** Section 2 onward describes the implementation of the
+> removed Node.js backend (`server.js`, `server-helpers.js`, `decoder.js`); those
+> files and line numbers no longer exist. The concepts still apply. The current
+> server-side resolution lives in `cmd/server` (e.g. `store.go`, `path_inspect.go`,
+> `node_reach.go`), the client-side one in `public/hop-resolver.js`.
+
 ## Section 1: Executive Summary
 
 ### What Are Hash Prefixes?
