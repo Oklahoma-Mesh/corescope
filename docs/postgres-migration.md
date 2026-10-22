@@ -1,6 +1,6 @@
 # Postgres support: design and migration plan
 
-Status (2026-10-22): **both binaries run on Postgres.** All 21 tables of the
+Status (2026-10-22): **both binaries run on Postgres.** All 22 tables of the
 analyzer database have their Postgres schema and SQLite-to-Postgres copy
 (`internal/store/migrate`), rehearsed on a production backup copy. Setting
 `db.postgres` (or `CORESCOPE_POSTGRES_DSN`) switches the server and the
@@ -342,6 +342,26 @@ full existing suites must stay green.
 scheduled. The fork's `main` follows upstream `master`; merge upstream in
 when a fix or feature is wanted, then rerun the full suites and the
 conformance and rehearsal tests before pushing.
+
+*First sync (2026-10-22, 8 upstream commits, 4 conflicts):* every upstream
+change that brings SQL needs the same review a slice gets. This one brought
+a table (`client_node_names`, #2238) and its queries:
+- `o.direction IS NOT 'tx'` (SQLite's null-safe comparison) became the
+  portable `IS DISTINCT FROM`.
+- "The newest name per target" relied on SQLite's bare-column rule (a bare
+  `name` beside `MAX(observed_at)`), which Postgres does not have:
+  `store/clientnames` gives it an `array_agg(... ORDER BY ...)[1]` form, and
+  a `GROUP BY` before `LIMIT` gets an explicit order on Postgres.
+- On equal newest times the two SQLite queries upstream wrote pick different
+  rows (the grouped one the lowest id, the single-target one the highest,
+  from the way each plan reads the index). Postgres mirrors each, checked by
+  a conformance case with ties; making upstream consistent is a separate
+  change.
+- Prefix lookups use `LIKE` on keys (case-insensitive on SQLite, so `ILIKE`
+  on Postgres) and `sqlite_master` probes (now `dialect.TableExists`).
+- A parity test adds client-reported names to a copy of the production data
+  and compares prefix lookups and the reported-nodes list across the two
+  databases.
 
 ## Data migration
 
