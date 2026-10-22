@@ -56,7 +56,7 @@ func TestServerSourceHasNoCachedRWCalls(t *testing.T) {
 		// internal/store packages carry both sides of their tables; the
 		// server may only build Readers. Writers are ingestor-owned. Add
 		// each new internal/store package to this alternation.
-		regexp.MustCompile(`\b(obsmetrics|dropped|rewritefeed|clientrx|declregions|nodestore)\.NewWriter\s*\(`),
+		regexp.MustCompile(`\b(obsmetrics|dropped|rewritefeed|clientrx|declregions|nodestore|observerstore)\.NewWriter\s*\(`),
 	}
 	violations := []string{}
 	for _, e := range entries {

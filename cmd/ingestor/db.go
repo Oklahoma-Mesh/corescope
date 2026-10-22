@@ -20,6 +20,7 @@ import (
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/nodestore"
+	"github.com/meshcore-analyzer/store/observerstore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
@@ -85,20 +86,18 @@ type Store struct {
 	// (linked_companions.go); nil means off.
 	linkedCompanions *linkedCompanionSet
 
-	stmtGetTxByHash            *sql.Stmt
-	stmtInsertTransmission     *sql.Stmt
-	stmtUpdateTxFirstSeen      *sql.Stmt
-	stmtBumpTxLastSeen         *sql.Stmt
-	stmtInsertObservation      *sql.Stmt
-	stmtInsertAdvertEvidence   *sql.Stmt
-	hopBackfillCancel          context.CancelFunc // stops the observation_hops backfill on Close
-	hopIndexDays               int                // retention.hopIndexDays; 0 = no hop index (see ConfigureObservationHops)
-	hopMaintMu                 sync.Mutex         // serializes the hop index backfill and trim
-	stmtUpsertObserver         *sql.Stmt
-	stmtGetObserverRowid       *sql.Stmt
-	stmtUpdateObserverLastSeen *sql.Stmt
-	metricsWriter              *obsmetrics.Writer
-	nodesWriter                *nodestore.Writer
+	stmtGetTxByHash          *sql.Stmt
+	stmtInsertTransmission   *sql.Stmt
+	stmtUpdateTxFirstSeen    *sql.Stmt
+	stmtBumpTxLastSeen       *sql.Stmt
+	stmtInsertObservation    *sql.Stmt
+	stmtInsertAdvertEvidence *sql.Stmt
+	hopBackfillCancel        context.CancelFunc // stops the observation_hops backfill on Close
+	hopIndexDays             int                // retention.hopIndexDays; 0 = no hop index (see ConfigureObservationHops)
+	hopMaintMu               sync.Mutex         // serializes the hop index backfill and trim
+	metricsWriter            *obsmetrics.Writer
+	nodesWriter              *nodestore.Writer
+	observersWriter          *observerstore.Writer
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
@@ -993,41 +992,7 @@ func (s *Store) prepareStatements() error {
 		return err
 	}
 
-	s.stmtUpsertObserver, err = s.db.Prepare(`
-		INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, can_relay, can_relay_seen)
-		VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ? IS NULL THEN 0 ELSE 1 END)
-		ON CONFLICT(id) DO UPDATE SET
-			name = COALESCE(?, name),
-			iata = COALESCE(?, iata),
-			last_seen = MAX(MIN(COALESCE(last_seen, ''), ?), ?),
-			packet_count = packet_count + 1,
-			model = COALESCE(?, model),
-			firmware = COALESCE(?, firmware),
-			client_version = COALESCE(?, client_version),
-			radio = COALESCE(?, radio),
-			battery_mv = COALESCE(?, battery_mv),
-			uptime_secs = COALESCE(?, uptime_secs),
-			noise_floor = COALESCE(?, noise_floor),
-			can_relay = COALESCE(?, can_relay),
-			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END
-	`)
-	if err != nil {
-		return err
-	}
-
-	s.stmtGetObserverRowid, err = s.db.Prepare("SELECT rowid FROM observers WHERE id = ?")
-	if err != nil {
-		return err
-	}
-
-	// Args: ingestNow, rxTime, ingestNow, rxTime, rowid
-	// MIN(existing, ingestNow) clamps any future value already in the DB before
-	// taking MAX with rxTime, so the guard never locks in a past bug's stale future.
-	s.stmtUpdateObserverLastSeen, err = s.db.Prepare(`
-		UPDATE observers SET
-			last_seen      = MAX(MIN(COALESCE(last_seen, ''), ?), ?),
-			last_packet_at = MAX(MIN(COALESCE(last_packet_at, ''), ?), ?)
-		WHERE rowid = ?`)
+	s.observersWriter, err = observerstore.NewWriter(s.db, dialect.SQLite)
 	if err != nil {
 		return err
 	}
@@ -1122,15 +1087,14 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// Resolve observer_idx and update last_seen
 	var observerIdx *int64
 	if data.ObserverID != "" {
-		var rowid int64
-		err := s.stmtGetObserverRowid.QueryRow(data.ObserverID).Scan(&rowid)
+		key, err := s.observersWriter.Key(data.ObserverID)
 		if err == nil {
-			observerIdx = &rowid
+			observerIdx = &key
 			// observer.last_seen and last_packet_at answer "when did the analyzer
 			// last hear from this observer" — both are ingest-time questions.
 			// Per-packet rxTime is stored separately on observations/transmissions
 			// using envelope time (see InsertTransmission above). See #1465.
-			_, _ = s.stmtUpdateObserverLastSeen.Exec(ingestNow, ingestNow, ingestNow, ingestNow, rowid)
+			_ = s.observersWriter.Touch(key, ingestNow)
 		}
 	}
 
@@ -1285,12 +1249,7 @@ func (s *Store) UpsertObserverAt(id, name, iata string, meta *ObserverMeta, last
 	}
 	normalizedIATA := strings.TrimSpace(strings.ToUpper(iata))
 
-	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay := observerMetaColumns(meta)
-
-	_, err := s.stmtUpsertObserver.Exec(
-		id, name, normalizedIATA, lastSeen, lastSeen, model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, canRelay,
-		name, normalizedIATA, ingestNow, lastSeen, model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, canRelay,
-	)
+	err := s.observersWriter.Upsert(id, name, normalizedIATA, lastSeen, ingestNow, observerMetaColumns(meta))
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		return err
@@ -1298,7 +1257,7 @@ func (s *Store) UpsertObserverAt(id, name, iata string, meta *ObserverMeta, last
 	s.Stats.ObserverUpserts.Add(1)
 
 	// Reactivate if this observer was previously marked inactive
-	s.db.Exec(`UPDATE observers SET inactive = 0 WHERE id = ? AND inactive = 1`, id)
+	s.observersWriter.Reactivate(id)
 	return nil
 }
 
@@ -1317,25 +1276,7 @@ func (s *Store) UpsertObserverAt(id, name, iata string, meta *ObserverMeta, last
 // observer arrives moments later and creates the row through the normal path.
 func (s *Store) UpsertObserverRetained(id, name, iata string, meta *ObserverMeta) error {
 	normalizedIATA := strings.TrimSpace(strings.ToUpper(iata))
-	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay := observerMetaColumns(meta)
-
-	_, err := s.db.Exec(`
-		UPDATE observers SET
-			name = COALESCE(?, name),
-			iata = COALESCE(?, iata),
-			model = COALESCE(?, model),
-			firmware = COALESCE(?, firmware),
-			client_version = COALESCE(?, client_version),
-			radio = COALESCE(?, radio),
-			battery_mv = COALESCE(?, battery_mv),
-			uptime_secs = COALESCE(?, uptime_secs),
-			noise_floor = COALESCE(?, noise_floor),
-			can_relay = COALESCE(?, can_relay),
-			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END
-		WHERE id = ?`,
-		name, normalizedIATA, model, firmware, clientVersion, radio,
-		batteryMv, uptimeSecs, noiseFloor, canRelay, canRelay, id,
-	)
+	err := s.observersWriter.UpdateRetained(id, name, normalizedIATA, observerMetaColumns(meta))
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		return err
@@ -1346,28 +1287,28 @@ func (s *Store) UpsertObserverRetained(id, name, iata string, meta *ObserverMeta
 // observerMetaColumns flattens an *ObserverMeta into the driver args the
 // observer upserts bind. A nil field stays nil so the COALESCE in the SQL
 // leaves the existing column untouched (#1290).
-func observerMetaColumns(meta *ObserverMeta) (model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay interface{}) {
+func observerMetaColumns(meta *ObserverMeta) (m observerstore.Meta) {
 	if meta != nil {
 		if meta.Model != nil {
-			model = *meta.Model
+			m.Model = *meta.Model
 		}
 		if meta.Firmware != nil {
-			firmware = *meta.Firmware
+			m.Firmware = *meta.Firmware
 		}
 		if meta.ClientVersion != nil {
-			clientVersion = *meta.ClientVersion
+			m.ClientVersion = *meta.ClientVersion
 		}
 		if meta.Radio != nil {
-			radio = *meta.Radio
+			m.Radio = *meta.Radio
 		}
 		if meta.BatteryMv != nil {
-			batteryMv = *meta.BatteryMv
+			m.BatteryMv = *meta.BatteryMv
 		}
 		if meta.UptimeSecs != nil {
-			uptimeSecs = *meta.UptimeSecs
+			m.UptimeSecs = *meta.UptimeSecs
 		}
 		if meta.NoiseFloor != nil {
-			noiseFloor = *meta.NoiseFloor
+			m.NoiseFloor = *meta.NoiseFloor
 		}
 		// Issue #1290: nil → leave DB column unchanged (COALESCE in
 		// the prepared stmt); 0/1 written when firmware provided
@@ -1375,13 +1316,13 @@ func observerMetaColumns(meta *ObserverMeta) (model, firmware, clientVersion, ra
 		// COALESCE in the VALUES clause.
 		if meta.CanRelay != nil {
 			if *meta.CanRelay {
-				canRelay = 1
+				m.CanRelay = 1
 			} else {
-				canRelay = 0
+				m.CanRelay = 0
 			}
 		}
 	}
-	return model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay
+	return m
 }
 
 // Close checkpoints the WAL and closes the database.
@@ -2091,14 +2032,14 @@ func (s *Store) RemoveStaleObservers(observerDays int) (int64, error) {
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -observerDays).Format(time.RFC3339)
 	// Tagged for /api/perf writer-lock visibility (#1340).
-	result, err := s.instrumentedExec("prune_observers", `UPDATE observers SET inactive = 1 WHERE last_seen < ? AND (inactive IS NULL OR inactive = 0)`, cutoff)
+	// Also deletes the metrics of every inactive observer when any were marked.
+	removed, err := s.observersWriter.MarkStaleInactive(dialect.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
+		return s.instrumentedExec("prune_observers", q, args...)
+	}), cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("mark stale observers inactive: %w", err)
 	}
-	removed, _ := result.RowsAffected()
 	if removed > 0 {
-		// Clean up orphaned metrics for now-inactive observers
-		_, _ = s.instrumentedExec("prune_observers", `DELETE FROM observer_metrics WHERE observer_id IN (SELECT id FROM observers WHERE inactive = 1)`)
 		log.Printf("Marked %d observer(s) as inactive (not seen in %d days)", removed, observerDays)
 	}
 	return removed, nil
@@ -2123,17 +2064,12 @@ func (s *Store) PurgeStaleObservers(purgeDays int) (int64, error) {
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -purgeDays).Format(time.RFC3339)
 	// Tagged for /api/perf writer-lock visibility (#1340).
-	result, err := s.instrumentedExec("purge_observers", `
-		DELETE FROM observers
-		WHERE inactive = 1
-		  AND last_seen < ?
-		  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.observer_idx = observers.rowid)
-		  AND NOT EXISTS (SELECT 1 FROM observer_metrics m WHERE m.observer_id = observers.id)
-		  AND NOT EXISTS (SELECT 1 FROM dropped_packets d WHERE d.observer_id = observers.id)`, cutoff)
+	purged, err := s.observersWriter.Purge(dialect.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
+		return s.instrumentedExec("purge_observers", q, args...)
+	}), cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("purge stale observers: %w", err)
 	}
-	purged, _ := result.RowsAffected()
 	if purged > 0 {
 		log.Printf("Purged %d inactive observer(s) with no remaining data (not seen in %d days)", purged, purgeDays)
 	}
@@ -2360,19 +2296,7 @@ func (s *Store) RecordNaiveSkew(observerID string, deltaSec int64, now time.Time
 	// One INSERT-or-UPDATE round trip. ON CONFLICT path resets the rolling
 	// counter when the previous event is older than the 24h window, otherwise
 	// increments it.
-	_, err := s.db.Exec(`
-		INSERT INTO observers (id, clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at)
-		VALUES (?, ?, 1, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			clock_skew_seconds = excluded.clock_skew_seconds,
-			clock_last_naive_at = excluded.clock_last_naive_at,
-			clock_skew_count_24h = CASE
-				WHEN clock_last_naive_at IS NULL OR clock_last_naive_at < ?
-					THEN 1
-				ELSE COALESCE(clock_skew_count_24h, 0) + 1
-			END
-	`, observerID, deltaSec, nowStr, cutoff)
-	return err
+	return s.observersWriter.RecordNaiveSkew(observerID, deltaSec, nowStr, cutoff)
 }
 
 // MQTTPacketMessage is the JSON payload from an MQTT raw packet message.

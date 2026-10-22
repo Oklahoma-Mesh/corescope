@@ -21,6 +21,7 @@ import (
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/nodestore"
+	"github.com/meshcore-analyzer/store/observerstore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
@@ -39,7 +40,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 
 	// transmissions moves in its own slice; until then the feed's foreign key
 	// and join get a stand-in with the joined columns, filled from the source.
-	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
+	pg := openPostgres(t, feedTxPostgresDDL+obsmetrics.PostgresDDL+observerstore.PostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
 		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+declregions.PostgresDDL+nodestore.PostgresDDL)
 	copyStandIns(t, src, pg.db)
 
@@ -48,6 +49,7 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		copy func(src, dst *sql.DB) (int64, error)
 	}{
 		{"nodes + inactive_nodes", nodestore.CopyToPostgres},
+		{"observers", observerstore.CopyToPostgres},
 		{"observer_metrics", obsmetrics.CopyToPostgres},
 		{"dropped_packets", dropped.CopyToPostgres},
 		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
@@ -79,6 +81,35 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	compareDropped(t, lite, pg)
 	compareFeed(t, lite, pg)
 	compareClientRx(t, lite, pg)
+	// D9: every observer keeps its key, SQLite's rowid becoming Postgres's idx.
+	liteKeys := map[string]int64{}
+	rows, err := lite.db.Query(`SELECT id, rowid FROM observers`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var k int64
+		rows.Scan(&id, &k)
+		liteKeys[id] = k
+	}
+	rows.Close()
+	pgKeys := map[string]int64{}
+	rows, err = pg.db.Query(`SELECT id, idx FROM observers`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var k int64
+		rows.Scan(&id, &k)
+		pgKeys[id] = k
+	}
+	rows.Close()
+	if !reflect.DeepEqual(liteKeys, pgKeys) {
+		t.Fatalf("observer keys differ:\nsqlite rowid %v\npostgres idx %v", liteKeys, pgKeys)
+	}
+	t.Logf("observers: %d keys identical (rowid = idx)", len(liteKeys))
 	for _, table := range []string{"nodes", "inactive_nodes"} {
 		a, b := allRowsBy(t, lite, table, "public_key"), allRowsBy(t, pg, table, "public_key")
 		if !reflect.DeepEqual(a, b) {
@@ -88,8 +119,8 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	}
 }
 
-// copyStandIns fills the observers and transmissions stand-ins the readers
-// join against, with the joined columns only.
+// copyStandIns fills the transmissions stand-in the readers join against,
+// with the joined columns only.
 func copyStandIns(t *testing.T, src, dst *sql.DB) {
 	t.Helper()
 	tx, err := dst.Begin()
@@ -97,22 +128,7 @@ func copyStandIns(t *testing.T, src, dst *sql.DB) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	rows, err := src.Query(`SELECT id, name, iata FROM observers`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var id string
-		var name, iata sql.NullString
-		if err := rows.Scan(&id, &name, &iata); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Exec(`INSERT INTO observers (id, name, iata) VALUES ($1, $2, $3)`, id, name, iata); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rows.Close()
-	rows, err = src.Query(`SELECT id, decoded_json, scope_name FROM transmissions`)
+	rows, err := src.Query(`SELECT id, decoded_json, scope_name FROM transmissions`)
 	if err != nil {
 		t.Fatal(err)
 	}

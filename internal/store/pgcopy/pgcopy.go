@@ -14,13 +14,20 @@ import (
 // kinds has one letter per column: 's' text, 'i' integer, 'f' float, every one
 // nullable. Rows are read in orderBy order. Returns the rows copied.
 func Table(src *sql.DB, tx *sql.Tx, table, cols, kinds, orderBy string) (int64, error) {
-	if n := len(strings.Split(cols, ",")); n != len(kinds) {
-		return 0, fmt.Errorf("%s: %d columns but %d kinds", table, n, len(kinds))
+	return TableAs(src, tx, table, cols, cols, kinds, orderBy)
+}
+
+// TableAs is Table with separate SQLite select expressions and Postgres
+// columns, position for position: e.g. selecting SQLite's implicit "rowid"
+// into Postgres's explicit "idx" (D9).
+func TableAs(src *sql.DB, tx *sql.Tx, table, selectExprs, cols, kinds, orderBy string) (int64, error) {
+	if n := len(strings.Split(cols, ",")); n != len(kinds) || n != len(strings.Split(selectExprs, ",")) {
+		return 0, fmt.Errorf("%s: %d columns, %d select expressions, %d kinds", table, n, len(strings.Split(selectExprs, ",")), len(kinds))
 	}
 	if err := checkKinds(tx, table, cols, kinds); err != nil {
 		return 0, err
 	}
-	rows, err := src.Query("SELECT " + cols + " FROM " + table + " ORDER BY " + orderBy)
+	rows, err := src.Query("SELECT " + selectExprs + " FROM " + table + " ORDER BY " + orderBy)
 	if err != nil {
 		return 0, fmt.Errorf("%s: read sqlite: %w", table, err)
 	}
