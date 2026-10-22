@@ -85,23 +85,13 @@ func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 	// inactive_nodes. The pre-#1386 implementation issued one UPDATE
 	// against each table per entry — 50% guaranteed-empty. We now
 	// look up the table once, then issue the matching UPDATE.
-	stmtN, err := tx.Prepare(`UPDATE nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`)
+	// One indexed membership probe per entry picks the table, avoiding
+	// the guaranteed-miss second UPDATE.
+	batch, err := s.nodesWriter.BeginMultibyte(tx)
 	if err != nil {
 		return stats, err
 	}
-	defer stmtN.Close()
-	stmtI, err := tx.Prepare(`UPDATE inactive_nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`)
-	if err != nil {
-		return stats, err
-	}
-	defer stmtI.Close()
-	// Membership probe: one indexed PK lookup. Cheap; avoids the
-	// guaranteed-miss second UPDATE.
-	stmtProbe, err := tx.Prepare(`SELECT 1 FROM nodes WHERE public_key=? LIMIT 1`)
-	if err != nil {
-		return stats, err
-	}
-	defer stmtProbe.Close()
+	defer batch.Close()
 
 	for _, e := range snap.Entries {
 		sup := multibyteStatusToInt(e.Status)
@@ -109,20 +99,14 @@ func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 			stats.Skipped++
 			continue
 		}
-		// Probe once. If hit, UPDATE nodes; else UPDATE inactive_nodes.
-		var hit int
-		if err := stmtProbe.QueryRow(e.PublicKey).Scan(&hit); err == nil {
-			if r, err := stmtN.Exec(sup, e.Evidence, e.PublicKey); err == nil {
-				if n, _ := r.RowsAffected(); n > 0 {
-					stats.UpdatedActive += n
-				}
-			}
+		active, n, err := batch.Apply(e.PublicKey, sup, e.Evidence)
+		if err != nil || n == 0 {
+			continue
+		}
+		if active {
+			stats.UpdatedActive += n
 		} else {
-			if r, err := stmtI.Exec(sup, e.Evidence, e.PublicKey); err == nil {
-				if n, _ := r.RowsAffected(); n > 0 {
-					stats.UpdatedInactive += n
-				}
-			}
+			stats.UpdatedInactive += n
 		}
 	}
 	if err := tx.Commit(); err != nil {

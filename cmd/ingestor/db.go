@@ -19,6 +19,7 @@ import (
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/nodestore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
@@ -93,14 +94,11 @@ type Store struct {
 	hopBackfillCancel          context.CancelFunc // stops the observation_hops backfill on Close
 	hopIndexDays               int                // retention.hopIndexDays; 0 = no hop index (see ConfigureObservationHops)
 	hopMaintMu                 sync.Mutex         // serializes the hop index backfill and trim
-	stmtUpsertNode             *sql.Stmt
-	stmtIncrementAdvertCount   *sql.Stmt
 	stmtUpsertObserver         *sql.Stmt
 	stmtGetObserverRowid       *sql.Stmt
 	stmtUpdateObserverLastSeen *sql.Stmt
-	stmtUpdateNodeTelemetry    *sql.Stmt
-	stmtTouchNodeLastSeen      *sql.Stmt
 	metricsWriter              *obsmetrics.Writer
+	nodesWriter                *nodestore.Writer
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
@@ -971,10 +969,9 @@ func (s *Store) prepareStatements() error {
 	// backfill completes. Recorded in _migrations under
 	// "tx_last_seen_backfill_v1".
 	// PREFLIGHT: async=true reason="prepared-statement row-level UPDATE BY PRIMARY KEY (transmissions.id) — single-row touch per observation, indexed by PK, constant-time at any scale. Not a migration."
-	s.stmtTouchNodeLastSeen, err = s.db.Prepare(
-		"UPDATE nodes SET last_seen = ? WHERE public_key = ? AND (last_seen IS NULL OR last_seen < ?)")
+	s.nodesWriter, err = nodestore.NewWriter(s.db, dialect.SQLite)
 	if err != nil {
-		return fmt.Errorf("preparing touch node last_seen: %w", err)
+		return fmt.Errorf("preparing node statements: %w", err)
 	}
 
 	s.stmtBumpTxLastSeen, err = s.db.Prepare("UPDATE transmissions SET last_seen = ? WHERE id = ? AND last_seen < ?")
@@ -991,27 +988,6 @@ func (s *Store) prepareStatements() error {
 			score         = COALESCE(excluded.score,         score),
 			raw_hex       = COALESCE(excluded.raw_hex,       raw_hex),
 			resolved_path = COALESCE(excluded.resolved_path, resolved_path)
-	`)
-	if err != nil {
-		return err
-	}
-
-	s.stmtUpsertNode, err = s.db.Prepare(`
-		INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(public_key) DO UPDATE SET
-			name = COALESCE(?, name),
-			role = COALESCE(?, role),
-			lat = COALESCE(?, lat),
-			lon = COALESCE(?, lon),
-			last_seen = MAX(MIN(COALESCE(last_seen, ''), ?), ?)
-	`)
-	if err != nil {
-		return err
-	}
-
-	s.stmtIncrementAdvertCount, err = s.db.Prepare(`
-		UPDATE nodes SET advert_count = advert_count + 1 WHERE public_key = ?
 	`)
 	if err != nil {
 		return err
@@ -1052,16 +1028,6 @@ func (s *Store) prepareStatements() error {
 			last_seen      = MAX(MIN(COALESCE(last_seen, ''), ?), ?),
 			last_packet_at = MAX(MIN(COALESCE(last_packet_at, ''), ?), ?)
 		WHERE rowid = ?`)
-	if err != nil {
-		return err
-	}
-
-	s.stmtUpdateNodeTelemetry, err = s.db.Prepare(`
-		UPDATE nodes SET
-			battery_mv = COALESCE(?, battery_mv),
-			temperature_c = COALESCE(?, temperature_c)
-		WHERE public_key = ?
-	`)
 	if err != nil {
 		return err
 	}
@@ -1236,10 +1202,10 @@ func (s *Store) UpsertNode(pubKey, name, role string, lat, lon *float64, lastSee
 	if now == "" {
 		now = ingestNow
 	}
-	_, err := s.stmtUpsertNode.Exec(
-		pubKey, name, role, lat, lon, now, now,
-		name, role, lat, lon, ingestNow, now,
-	)
+	err := s.nodesWriter.Upsert(nodestore.Upsert{
+		PubKey: pubKey, Name: name, Role: role, Lat: lat, Lon: lon,
+		SeenAt: now, IngestNow: ingestNow,
+	})
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 	} else {
@@ -1250,8 +1216,7 @@ func (s *Store) UpsertNode(pubKey, name, role string, lat, lon *float64, lastSee
 
 // IncrementAdvertCount increments advert_count for a node by public key.
 func (s *Store) IncrementAdvertCount(pubKey string) error {
-	_, err := s.stmtIncrementAdvertCount.Exec(pubKey)
-	return err
+	return s.nodesWriter.IncrementAdvertCount(pubKey)
 }
 
 // MarkNodeForeign sets foreign_advert=1 on the node row identified by pubKey.
@@ -1262,7 +1227,7 @@ func (s *Store) MarkNodeForeign(pubKey string) error {
 	if pubKey == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE nodes SET foreign_advert = 1 WHERE public_key = ?`, pubKey)
+	err := s.nodesWriter.MarkForeign(pubKey)
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 	}
@@ -1271,14 +1236,7 @@ func (s *Store) MarkNodeForeign(pubKey string) error {
 
 // UpdateNodeTelemetry updates battery and temperature for a node.
 func (s *Store) UpdateNodeTelemetry(pubKey string, batteryMv *int, temperatureC *float64) error {
-	var bv, tc interface{}
-	if batteryMv != nil {
-		bv = *batteryMv
-	}
-	if temperatureC != nil {
-		tc = *temperatureC
-	}
-	_, err := s.stmtUpdateNodeTelemetry.Exec(bv, tc, pubKey)
+	err := s.nodesWriter.UpdateTelemetry(pubKey, batteryMv, temperatureC)
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 	}
@@ -2051,7 +2009,7 @@ func (s *Store) LogStats() {
 // (MAX(MIN(last_seen, ingestNow), rxTime) reduces to MAX(last_seen, rxTime)
 // for any non-future stored value), so an ADVERT cannot undo a touch.
 func (s *Store) touchRelayNodesLocked(pubkeys []string, rxTime string) {
-	if len(pubkeys) == 0 || s.stmtTouchNodeLastSeen == nil {
+	if len(pubkeys) == 0 || s.nodesWriter == nil {
 		return
 	}
 	// Reject unparsable timestamps rather than writing them into the node
@@ -2078,7 +2036,7 @@ func (s *Store) touchRelayNodesLocked(pubkeys []string, rxTime string) {
 		if last, ok := s.relayTouched[pk]; ok && ts.Sub(last) < relayTouchDebounce {
 			continue
 		}
-		res, err := s.stmtTouchNodeLastSeen.Exec(stamp, pk, stamp)
+		n, err := s.nodesWriter.TouchLastSeen(pk, stamp)
 		if err != nil {
 			s.Stats.WriteErrors.Add(1)
 			continue
@@ -2091,7 +2049,7 @@ func (s *Store) touchRelayNodesLocked(pubkeys []string, rxTime string) {
 		// the window. Harmless — the ADVERT wrote last_seen itself, and it
 		// is newer than anything this window would have written.
 		s.relayTouched[pk] = ts
-		if n, _ := res.RowsAffected(); n > 0 {
+		if n > 0 {
 			s.Stats.RelayTouches.Add(n)
 		}
 	}
@@ -2112,23 +2070,9 @@ func (s *Store) compactRelayTouched(now time.Time) {
 // Returns the number of nodes moved.
 func (s *Store) MoveStaleNodes(nodeDays int) (int64, error) {
 	cutoff := time.Now().UTC().AddDate(0, 0, -nodeDays).Format(time.RFC3339)
-	tx, err := s.db.Begin()
+	moved, err := s.nodesWriter.MoveStale(cutoff)
 	if err != nil {
-		return 0, fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	_, err = tx.Exec(`INSERT OR REPLACE INTO inactive_nodes SELECT * FROM nodes WHERE last_seen < ?`, cutoff)
-	if err != nil {
-		return 0, fmt.Errorf("insert inactive: %w", err)
-	}
-	result, err := tx.Exec(`DELETE FROM nodes WHERE last_seen < ?`, cutoff)
-	if err != nil {
-		return 0, fmt.Errorf("delete stale: %w", err)
-	}
-	moved, _ := result.RowsAffected()
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit: %w", err)
+		return 0, err
 	}
 	if moved > 0 {
 		log.Printf("Moved %d node(s) to inactive_nodes (not seen in %d days)", moved, nodeDays)
@@ -2296,18 +2240,9 @@ func (s *Store) UpdateNodeDefaultScope(pubkey, scope string) error {
 	if scope == "" {
 		return nil
 	}
-	// Short-circuit: skip if already stored.
-	var cur sql.NullString
-	row := s.db.QueryRow(`SELECT default_scope FROM nodes WHERE public_key = ?`, pubkey)
-	if row.Scan(&cur) == nil && cur.Valid && cur.String == scope {
-		return nil
-	}
-	if _, err := s.db.Exec(`UPDATE nodes SET default_scope = ? WHERE public_key = ?`, scope, pubkey); err != nil {
-		return err
-	}
-	// Mirror to inactive_nodes (node may be there if recently moved by retention).
-	_, err := s.db.Exec(`UPDATE inactive_nodes SET default_scope = ? WHERE public_key = ?`, scope, pubkey)
-	return err
+	// Skips a scope already stored; mirrors to inactive_nodes (the node may be
+	// there if retention just moved it).
+	return s.nodesWriter.SetDefaultScope(pubkey, scope)
 }
 
 // normalizeReportTS parses an observer report timestamp and returns it in
@@ -2402,24 +2337,9 @@ func (s *Store) UpdateNodeConfiguredScope(pubkey, scope, reportedAt string) erro
 	if len(scope) > maxConfiguredScopeLen {
 		return nil
 	}
-	// Last-write-wins: skip if the stored confirmation is newer-or-equal.
-	if reportedAt != "" {
-		var curAt sql.NullString
-		row := s.db.QueryRow(`SELECT configured_scope_at FROM nodes WHERE public_key = ?`, pubkey)
-		if row.Scan(&curAt) == nil && curAt.Valid && curAt.String != "" && curAt.String >= reportedAt {
-			return nil
-		}
-	}
-	if _, err := s.db.Exec(
-		`UPDATE nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`,
-		scope, reportedAt, pubkey); err != nil {
-		return err
-	}
-	// Mirror to inactive_nodes (node may be there if recently moved by retention).
-	_, err := s.db.Exec(
-		`UPDATE inactive_nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`,
-		scope, reportedAt, pubkey)
-	return err
+	// Last-write-wins (a confirmation not newer than the stored one is
+	// skipped); mirrored to inactive_nodes like the default scope.
+	return s.nodesWriter.SetConfiguredScope(pubkey, scope, reportedAt)
 }
 
 // RecordNaiveSkew is called when resolveRxTime() clamps a packet's envelope

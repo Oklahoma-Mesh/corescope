@@ -20,6 +20,7 @@ import (
 	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/nodestore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
@@ -39,13 +40,14 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	// transmissions moves in its own slice; until then the feed's foreign key
 	// and join get a stand-in with the joined columns, filled from the source.
 	pg := openPostgres(t, feedTxPostgresDDL+obsPostgresDDL+dropped.PostgresDDL+rewritefeed.PostgresDDL+
-		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+declregions.PostgresDDL+`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT);`)
+		clientrx.PostgresReceptionsDDL+clientrx.PostgresRfDDL+declregions.PostgresDDL+nodestore.PostgresDDL)
 	copyStandIns(t, src, pg.db)
 
 	for _, c := range []struct {
 		name string
 		copy func(src, dst *sql.DB) (int64, error)
 	}{
+		{"nodes + inactive_nodes", nodestore.CopyToPostgres},
 		{"observer_metrics", obsmetrics.CopyToPostgres},
 		{"dropped_packets", dropped.CopyToPostgres},
 		{"tx_rewrite_feed", rewritefeed.CopyToPostgres},
@@ -56,6 +58,8 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 		var want int64
 		countSQL := `SELECT COUNT(*) FROM ` + c.name
 		switch c.name {
+		case "nodes + inactive_nodes":
+			countSQL = `SELECT (SELECT COUNT(*) FROM nodes) + (SELECT COUNT(*) FROM inactive_nodes)`
 		case "client_receptions + client_observers":
 			countSQL = `SELECT (SELECT COUNT(*) FROM client_receptions) + (SELECT COUNT(*) FROM client_observers)`
 		case "client_rf_samples + client_rx_observations":
@@ -75,6 +79,13 @@ func TestRehearsalCopyRealDatabase(t *testing.T) {
 	compareDropped(t, lite, pg)
 	compareFeed(t, lite, pg)
 	compareClientRx(t, lite, pg)
+	for _, table := range []string{"nodes", "inactive_nodes"} {
+		a, b := allRowsBy(t, lite, table, "public_key"), allRowsBy(t, pg, table, "public_key")
+		if !reflect.DeepEqual(a, b) {
+			t.Fatalf("%s rows differ: %d vs %d", table, len(a), len(b))
+		}
+		t.Logf("%s: %d rows identical on both", table, len(a))
+	}
 }
 
 // copyStandIns fills the observers and transmissions stand-ins the readers
@@ -112,21 +123,6 @@ func copyStandIns(t *testing.T, src, dst *sql.DB) {
 			t.Fatal(err)
 		}
 		if _, err := tx.Exec(`INSERT INTO transmissions (id, decoded_json, scope_name) VALUES ($1, $2, $3)`, id, dec, scope); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rows.Close()
-	rows, err = src.Query(`SELECT public_key, name FROM nodes`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var pk string
-		var name sql.NullString
-		if err := rows.Scan(&pk, &name); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Exec(`INSERT INTO nodes (public_key, name) VALUES ($1, $2)`, pk, name); err != nil {
 			t.Fatal(err)
 		}
 	}
