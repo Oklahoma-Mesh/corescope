@@ -2,14 +2,14 @@ package main
 
 import (
 	"database/sql"
-	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/meshcore-analyzer/dbconfig"
 )
 
 // Linked-only ingest (docs/specs/2026-10-08-companion-linking-design.md,
@@ -36,9 +36,10 @@ const linkedCompanionsQuery = `SELECT pubkey FROM companion_links`
 // pubkeys. Snapshots are never mutated after they are stored, so a hit is
 // lock-free. Reads (refresh, or a miss after the gap) are serialized by mu.
 type linkedCompanionSet struct {
-	path string
-	now  func() time.Time
-	cur  atomic.Pointer[map[string]struct{}]
+	path  string
+	pgDSN string // when set: read the server's users schema in this Postgres database instead of path
+	now   func() time.Time
+	cur   atomic.Pointer[map[string]struct{}]
 
 	mu       sync.Mutex  // guards everything below
 	db       *sql.DB     // opened lazily, read-only
@@ -106,7 +107,7 @@ func (s *linkedCompanionSet) readLocked() {
 	s.lastRead = s.now()
 	s.reads++
 	keys, err := s.query()
-	if err != nil && strings.Contains(err.Error(), "no such table") {
+	if isMissingTable(err) {
 		if !s.noTable {
 			log.Printf("[companions] %s has no companion_links table (a server older than companion linking); passing client data until it appears", s.path)
 			s.noTable = true
@@ -134,17 +135,10 @@ func (s *linkedCompanionSet) readLocked() {
 
 func (s *linkedCompanionSet) query() ([]string, error) {
 	if s.db == nil {
-		if _, err := os.Stat(s.path); err != nil {
-			if os.IsNotExist(err) {
-				return nil, fmt.Errorf("%w at %s", errUsersDBMissing, s.path)
-			}
-			return nil, err
-		}
-		db, err := sql.Open("sqlite3", usersDBReadOnlyDSN(s.path))
+		db, err := openUsersReadOnly(s.path, s.pgDSN)
 		if err != nil {
 			return nil, err
 		}
-		db.SetMaxOpenConns(1)
 		s.db = db
 	}
 	rows, err := s.db.Query(linkedCompanionsQuery)
@@ -200,8 +194,11 @@ func newLinkedCompanionFilter(cfg *Config) *linkedCompanionSet {
 	if abs, err := filepath.Abs(shown); err == nil {
 		shown = abs
 	}
-	log.Printf("[companions] only linked companions may publish client data; reading companion_links from %s", shown)
 	s := newLinkedCompanionSet(cfg.UsersDBPath())
+	if s.pgDSN = dbconfig.PostgresDSN(cfg.DB); s.pgDSN != "" {
+		shown = "the Postgres users schema"
+	}
+	log.Printf("[companions] only linked companions may publish client data; reading companion_links from %s", shown)
 	s.refresh()
 	return s
 }

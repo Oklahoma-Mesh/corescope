@@ -56,12 +56,10 @@ func (s *Store) LogMail(userID *int64, to, purpose, messageID string) (int64, er
 	if messageID != "" {
 		mid = messageID
 	}
-	res, err := s.db.Exec(`INSERT INTO mail_log (user_id, to_email, purpose, provider_message_id, sent_at, last_event, last_event_at)
-		VALUES (?, ?, ?, ?, ?, 'sent', ?)`, nullInt(userID), to, purpose, mid, now, now)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRow(`INSERT INTO mail_log (user_id, to_email, purpose, provider_message_id, sent_at, last_event, last_event_at)
+		VALUES (?, ?, ?, ?, ?, 'sent', ?) RETURNING id`, nullInt(userID), to, purpose, mid, now, now).Scan(&id)
+	return id, err
 }
 
 // RecordMailEvent appends a provider event to the mail with that provider
@@ -83,7 +81,7 @@ func (s *Store) RecordMailEvent(messageID, event string, at time.Time, reason st
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO mail_events (mail_id, event, at, reason) VALUES (?, ?, ?, ?)`,
+	if _, err := tx.Exec(`INSERT INTO mail_events (mail_id, event, at, reason) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`,
 		id, event, unix(at), reason); err != nil {
 		return nil, false, err
 	}
@@ -104,7 +102,8 @@ func (s *Store) RecordMailEvent(messageID, event string, at time.Time, reason st
 }
 
 func (s *Store) eventsFor(mailID int64) ([]MailEvent, error) {
-	rows, err := s.db.Query(`SELECT event, at, reason FROM mail_events WHERE mail_id = ? ORDER BY at, rowid`, mailID)
+	// Events of the same second keep the order they arrived in.
+	rows, err := s.db.Query(`SELECT event, at, reason FROM mail_events WHERE mail_id = ? ORDER BY at, `+s.d.RowKey("mail_events"), mailID)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +148,7 @@ func (s *Store) MailAllForUser(userID int64) ([]MailRecord, error) {
 }
 
 func (s *Store) mailForUser(userID int64, limit int) ([]MailRecord, error) {
-	rows, err := s.db.Query(`SELECT `+mailCols+` FROM mail_log WHERE user_id = ? ORDER BY sent_at DESC, id DESC LIMIT ?`, userID, limit)
+	rows, err := s.db.Query(`SELECT `+mailCols+` FROM mail_log WHERE user_id = ? ORDER BY sent_at DESC, id DESC LIMIT ?`, userID, s.limitArg(limit))
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,13 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
+
+// ErrSnapshotUnsupported: a Postgres store has no file to copy; back it up
+// with pg_dump or the database's own backups.
+var ErrSnapshotUnsupported = errors.New("users: snapshots are of the SQLite file; back up Postgres with its own tools")
 
 // Snapshot writes a consistent copy of users.db to path with VACUUM INTO
 // (the technique of GET /api/backup) and makes it readable by the owner
@@ -13,6 +19,9 @@ import (
 // empty file there is refused too, although VACUUM INTO would accept it.
 // On failure no file is left at path.
 func (s *Store) Snapshot(path string) error {
+	if s.d == dialect.Postgres {
+		return ErrSnapshotUnsupported
+	}
 	if _, err := os.Lstat(path); err == nil {
 		return fmt.Errorf("users: snapshot target %s already exists", path)
 	} else if !errors.Is(err, fs.ErrNotExist) {

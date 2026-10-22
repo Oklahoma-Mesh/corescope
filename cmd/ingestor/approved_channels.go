@@ -7,10 +7,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/meshcore-analyzer/channel"
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 // Approved hashtag channels (docs/specs/2026-10-07-channel-proposals-design.md).
@@ -32,6 +34,7 @@ var errUsersDBMissing = errors.New("users.db not found")
 type channelKeySet struct {
 	configured map[string]string
 	path       string
+	pgDSN      string // when set: read the server's users schema in this Postgres database instead of path
 	max        int
 	cur        atomic.Pointer[map[string]string]
 
@@ -82,17 +85,10 @@ func (s *channelKeySet) refresh() {
 
 func (s *channelKeySet) readApproved() ([]string, error) {
 	if s.db == nil {
-		if _, err := os.Stat(s.path); err != nil {
-			if os.IsNotExist(err) {
-				return nil, fmt.Errorf("%w at %s", errUsersDBMissing, s.path)
-			}
-			return nil, err
-		}
-		db, err := sql.Open("sqlite3", usersDBReadOnlyDSN(s.path))
+		db, err := openUsersReadOnly(s.path, s.pgDSN)
 		if err != nil {
 			return nil, err
 		}
-		db.SetMaxOpenConns(1)
 		s.db = db
 	}
 	rows, err := s.db.Query(approvedChannelsQuery, s.max)
@@ -115,6 +111,51 @@ func (s *channelKeySet) readApproved() ([]string, error) {
 // take a write lock on the server's file.
 func usersDBReadOnlyDSN(path string) string {
 	return "file:" + path + "?mode=ro&_busy_timeout=5000"
+}
+
+// usersPostgresSchema is the schema the server keeps accounts in on Postgres
+// (internal/users.PostgresSchema; this process reads it with raw SQL and does
+// not import that package). A variable only so tests can use a schema of
+// their own.
+var usersPostgresSchema = "users"
+
+// openUsersReadOnly opens the server's account data for reading: the
+// users.db file at path, or with pgDSN set the users schema of that Postgres
+// database, in read-only sessions. Either way this process cannot write it.
+func openUsersReadOnly(path, pgDSN string) (*sql.DB, error) {
+	if pgDSN != "" {
+		dsn, err := pgconn.WithParam(pgDSN, "search_path", usersPostgresSchema)
+		if err == nil {
+			dsn, err = pgconn.WithParam(dsn, "default_transaction_read_only", "on")
+		}
+		if err != nil {
+			return nil, err
+		}
+		db, err := pgconn.Open(dsn)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(1)
+		return db, nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w at %s", errUsersDBMissing, path)
+		}
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", usersDBReadOnlyDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// isMissingTable reports a query against a table that does not exist yet:
+// SQLite's message, or Postgres's undefined_table code as pgx reports it.
+func isMissingTable(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "SQLSTATE 42P01"))
 }
 
 // mergeApprovedKeys returns a new map: the configured keys plus a derived key

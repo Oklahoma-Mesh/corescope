@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/perfio"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // PerfIOResponse holds per-process disk I/O metrics derived from /proc/self/io.
@@ -270,7 +271,7 @@ func (s *Server) handlePerfSqlite(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if s.db.path != "" && s.db.path != ":memory:" {
+		if s.db.dialect == dialect.SQLite && s.db.path != "" && s.db.path != ":memory:" {
 			if info, err := os.Stat(s.db.path + "-wal"); err == nil {
 				resp.WalSize = info.Size()
 				resp.WalSizeMB = float64(info.Size()) / 1048576

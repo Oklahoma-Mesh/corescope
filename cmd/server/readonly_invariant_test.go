@@ -258,28 +258,34 @@ func TestOpenDBRefusesMissingDatabase(t *testing.T) {
 // TestUsersOpenIsTheOnlyServerWritePath pins the single exception to the
 // read-only invariant (user management, opt-in): cmd/server may open a
 // writable store only via users.Open, exactly once, and always passing the
-// measurement DB path as forbidden.
+// measurement DB path as forbidden; or, on Postgres, via users.OpenPostgres,
+// exactly once, always confined to the users schema (its search_path then
+// cannot name the analyzer's tables).
 func TestUsersOpenIsTheOnlyServerWritePath(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := regexp.MustCompile(`users\.Open\(`)
-	want := regexp.MustCompile(`users\.Open\(set\.dbPath, measurementDBPath\)`)
-	calls, good := 0, 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
+	for _, c := range []struct{ call, want, what string }{
+		{`users\.Open\(`, `users\.Open\(set\.dbPath, measurementDBPath\)`, "users.Open calls with the measurement DB forbidden"},
+		{`users\.OpenPostgres\(`, `users\.OpenPostgres\(dsn, users\.PostgresSchema\)`, "users.OpenPostgres calls confined to users.PostgresSchema"},
+	} {
+		call, want := regexp.MustCompile(c.call), regexp.MustCompile(c.want)
+		calls, good := 0, 0
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls += len(call.FindAll(src, -1))
+			good += len(want.FindAll(src, -1))
 		}
-		src, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
+		if calls != 1 || good != 1 {
+			t.Fatalf("%s in cmd/server: %d total, %d as required; want exactly 1 and 1", c.what, calls, good)
 		}
-		calls += len(call.FindAll(src, -1))
-		good += len(want.FindAll(src, -1))
-	}
-	if calls != 1 || good != 1 {
-		t.Fatalf("users.Open calls in cmd/server: %d total, %d with the measurement DB forbidden; want exactly 1 and 1", calls, good)
 	}
 }

@@ -1,6 +1,10 @@
 package users
 
-import "time"
+import (
+	"time"
+
+	"github.com/meshcore-analyzer/store/dialect"
+)
 
 // Admin overview thresholds (docs/specs/2026-10-07-admin-dashboard-design.md).
 // Constants in this version; they belong in config later (AGENTS.md rule 8).
@@ -61,17 +65,17 @@ func (s *Store) Stats(now time.Time) (Stats, error) {
 	t := unix(now)
 	var st Stats
 	if err := s.db.QueryRow(`SELECT COUNT(*),
-			COALESCE(SUM(status = 'active'), 0),
-			COALESCE(SUM(status = 'pending'), 0),
-			COALESCE(SUM(status = 'disabled'), 0),
-			COALESCE(SUM(role = 'admin' AND status = 'active'), 0),
-			COALESCE(SUM(status = 'pending' AND created_at < ?), 0),
-			COALESCE(SUM(email_bouncing != 0), 0)
+			COUNT(*) FILTER (WHERE status = 'active'),
+			COUNT(*) FILTER (WHERE status = 'pending'),
+			COUNT(*) FILTER (WHERE status = 'disabled'),
+			COUNT(*) FILTER (WHERE role = 'admin' AND status = 'active'),
+			COUNT(*) FILTER (WHERE status = 'pending' AND created_at < ?),
+			COUNT(*) FILTER (WHERE email_bouncing != 0)
 		FROM users`, t-secs(StuckPendingAfter)).
 		Scan(&st.Total, &st.Active, &st.Pending, &st.Disabled, &st.Admins, &st.StuckPending, &st.Bouncing); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(at >= ?), 0), COUNT(*) FROM audit_log
+	if err := s.db.QueryRow(`SELECT COUNT(*) FILTER (WHERE at >= ?), COUNT(*) FROM audit_log
 		WHERE action = 'user.register' AND at >= ? AND at <= ?`, t-secs(7*day), t-secs(30*day), t).
 		Scan(&st.New7d, &st.New30d); err != nil {
 		return Stats{}, err
@@ -81,15 +85,21 @@ func (s *Store) Stats(now time.Time) (Stats, error) {
 		return Stats{}, err
 	}
 	st.NewPerDay = perDay
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(last >= ?), 0), COUNT(*) FROM (
-			SELECT MAX(COALESCE(u.last_login_at, 0),
+	// The later of two non-NULL values: two-argument MAX on SQLite, GREATEST
+	// on Postgres.
+	later := "MAX"
+	if s.d == dialect.Postgres {
+		later = "GREATEST"
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FILTER (WHERE last >= ?), COUNT(*) FROM (
+			SELECT `+later+`(COALESCE(u.last_login_at, 0),
 				COALESCE((SELECT MAX(last_seen_at) FROM sessions s WHERE s.user_id = u.id), 0)) AS last
 			FROM users u
-		) WHERE last >= ?`, t-secs(7*day), t-secs(30*day)).
+		) AS a WHERE last >= ?`, t-secs(7*day), t-secs(30*day)).
 		Scan(&st.Active7d, &st.Active30d); err != nil {
 		return Stats{}, err
 	}
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(action = 'user.login'), 0), COALESCE(SUM(action = 'user.login.failed'), 0)
+	if err := s.db.QueryRow(`SELECT COUNT(*) FILTER (WHERE action = 'user.login'), COUNT(*) FILTER (WHERE action = 'user.login.failed')
 		FROM audit_log WHERE action IN ('user.login', 'user.login.failed') AND at >= ?`, t-secs(day)).
 		Scan(&st.Logins24h, &st.FailedLogins24h); err != nil {
 		return Stats{}, err
@@ -167,7 +177,7 @@ func (s *Store) guessedAccounts(since int64) ([]GuessedAccount, error) {
 	rows, err := s.db.Query(`SELECT a.target_user_id, COALESCE(u.display_name, ''), COUNT(*) AS n
 		FROM audit_log a LEFT JOIN users u ON u.id = a.target_user_id
 		WHERE a.action = 'user.login.failed' AND a.at >= ? AND a.target_user_id IS NOT NULL
-		GROUP BY a.target_user_id HAVING n >= ? ORDER BY n DESC, a.target_user_id LIMIT ?`,
+		GROUP BY a.target_user_id, u.display_name HAVING COUNT(*) >= ? ORDER BY n DESC, a.target_user_id LIMIT ?`,
 		since, GuessingThreshold, statsGuessingLimit)
 	if err != nil {
 		return nil, err

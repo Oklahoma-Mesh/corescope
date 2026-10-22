@@ -77,7 +77,7 @@ func main() {
 
 	var store *Store
 	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
-		store, err = OpenPostgresStore(dsn, cfg.MetricsSampleInterval())
+		store, err = OpenPostgresStore(dsn, cfg.DBPath, cfg.MetricsSampleInterval())
 		if err != nil {
 			log.Fatalf("db: %v", err)
 		}
@@ -114,8 +114,13 @@ func main() {
 	}
 
 	keySet := newChannelKeySet(channelKeys, cfg.UsersDBPath(), cfg.ApprovedChannelsMax())
+	keySet.pgDSN = dbconfig.PostgresDSN(cfg.DB) // accounts live beside the analyzer tables on Postgres
 	if cfg.ApprovedChannelsEnabled() {
-		logApprovedChannelsSource(cfg.UsersDBPath())
+		if keySet.pgDSN != "" {
+			log.Printf("[channels] approved hashtag channels from the Postgres users schema")
+		} else {
+			logApprovedChannelsSource(cfg.UsersDBPath())
+		}
 		keySet.refresh()
 	}
 

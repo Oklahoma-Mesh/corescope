@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -174,7 +175,7 @@ func openPostgresParityStore(t *testing.T, dsn string) *Store {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
-	s, err := OpenPostgresStore(u.String(), 300)
+	s, err := OpenPostgresStore(u.String(), filepath.Join(t.TempDir(), "meshcore.db"), 300)
 	if err != nil {
 		t.Fatal(err)
 	}

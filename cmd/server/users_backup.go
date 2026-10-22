@@ -156,7 +156,7 @@ func rotateUsersBackups(dir string, keep int, justWritten string) (int, error) {
 // logged and leaves the existing snapshots; the next run tries again.
 func (a *authService) maybeBackup(now time.Time) {
 	b := a.set.backup
-	if !b.enabled {
+	if !b.enabled || a.st.OnPostgres() { // no file to snapshot; logged at startup
 		return
 	}
 	if n, err := sweepUsersBackupTemps(b.dir, now); err != nil {
@@ -189,6 +189,11 @@ func (a *authService) maybeBackup(now time.Time) {
 // addresses: admin only, audited as user.backup.
 func (s *Server) handleAdminUsersBackup(w http.ResponseWriter, _ *http.Request, admin *users.User, _ *users.Session) {
 	a := s.auth
+	if a.st.OnPostgres() {
+		writeError(w, http.StatusNotImplemented,
+			"accounts are stored in Postgres: back them up with pg_dump or the database's own backups")
+		return
+	}
 	tmpDir, err := os.MkdirTemp("", "corescope-users-")
 	if err != nil {
 		log.Printf("[users] backup download: temp dir: %v", err)

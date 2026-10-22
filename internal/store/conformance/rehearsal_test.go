@@ -18,8 +18,8 @@ import (
 
 	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/dialect"
-	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
