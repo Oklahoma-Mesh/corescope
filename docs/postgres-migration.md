@@ -480,6 +480,23 @@ Postgres unchanged. It is measured on the rehearsal data (50k transmissions,
 128k observations) before and after, as the project's performance rule
 requires. *Approved.*
 
+*Measured (2026-10-22, dev box: 8 cores, local disk, Postgres 17 on the same
+host; `postgres_timing_test.go` in cmd/server and cmd/ingestor):*
+
+| | SQLite | Postgres |
+|---|---|---|
+| Server startup load (graph + `LoadChunked`), 3 runs | 4.2-4.5 s | 3.5-3.7 s |
+| Same, Postgres tables without planner statistics | | 7.4-7.8 s |
+| Ingest, 4,990 production packets through `handleMessage` | 11.7 ms each (86/s) | 9.1 ms each (110/s) |
+
+The query behind each 10,000-transmission page takes 146 ms on Postgres
+(merge join on the observation index); the rest is client work shared by
+both. Without statistics the planner picks worse joins, hence `ANALYZE` at
+the end of `topostgres`. SQLite's ingest cost is mostly its `fsync` per
+commit (`synchronous=FULL`); on the cluster, Postgres's commit goes to a
+replicated Longhorn volume, so the ingest figure is to be measured again
+there. Either rate is far above the real feed (about 100 packets an hour).
+
 Slice order: `nodes` + `inactive_nodes` (D13), then
 `observers` (D9), then `transmissions` + `observations` together (D10-D12,
 D14), then the remaining satellite tables, then the Postgres runtime.

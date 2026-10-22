@@ -61,18 +61,14 @@ func openParityPair(t *testing.T) (lite, pg *DB) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	if _, err := dst.Exec(migrate.PostgresSchema); err != nil {
-		t.Fatal(err)
-	}
 	src, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	for _, step := range migrate.Steps {
-		if _, err := step.Copy(src, dst); err != nil {
-			t.Fatalf("%s: %v", step.Name, err)
-		}
+	// As a deployment gets it: the migration tool's checks, copy and ANALYZE.
+	if err := migrate.Run(src, dst, func(string, ...interface{}) {}); err != nil {
+		t.Fatal(err)
 	}
 
 	if lite, err = OpenDB(path); err != nil {
