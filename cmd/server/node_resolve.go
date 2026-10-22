@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
@@ -44,7 +43,7 @@ func (s *Server) handleResolvePrefix(w http.ResponseWriter, r *http.Request) {
 	}
 	// LIMIT 2: we only need to know unique vs ambiguous. nodes.public_key is the
 	// PK and stored lowercase; pfx is validated hex so the LIKE pattern is safe.
-	rows, err := s.db.conn.Query(nodestore.ByPrefix(dialect.SQLite, "public_key, COALESCE(name,'')"), pfx+"%")
+	rows, err := s.db.conn.Query(nodestore.ByPrefix(s.db.dialect, "public_key, COALESCE(name,'')"), pfx+"%")
 	if err != nil {
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return

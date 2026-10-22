@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -15,9 +16,9 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/geofilter"
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/nodestore"
@@ -46,16 +47,17 @@ type DB struct {
 	txRewriteFeedTable      atomic.Bool // tx_rewrite_feed present (#2107); re-probed while absent
 	advertEvidenceReadHook  func()      // test-only: immediately before a bulk mask query
 	conn                    *sql.DB
-	path                    string // filesystem path to the database file
-	isV3                    bool   // v3 schema: observer_idx in observations (vs observer_id in v2)
-	hasResolvedPath         bool   // observations table has resolved_path column
-	hasObsRawHex            bool   // observations table has raw_hex column (#881)
-	hasScopeName            bool   // transmissions.scope_name column exists (#899)
-	hasDefaultScope         bool   // nodes.default_scope column exists (#899)
-	hasConfiguredScope      bool   // nodes.configured_scope column exists (#1865)
-	hasDeclaredRegionsTable bool   // node_declared_regions table exists at startup (#1975); read via declaredRegionsTablePresent
-	hasMultibyteSupCols     bool   // nodes/inactive_nodes have multibyte_sup/multibyte_evidence (#903)
-	hasLastSeen             bool   // transmissions.last_seen column exists (#1690)
+	dialect                 dialect.Dialect // SQL flavour of conn; the zero value is SQLite
+	path                    string          // filesystem path to the database file
+	isV3                    bool            // v3 schema: observer_idx in observations (vs observer_id in v2)
+	hasResolvedPath         bool            // observations table has resolved_path column
+	hasObsRawHex            bool            // observations table has raw_hex column (#881)
+	hasScopeName            bool            // transmissions.scope_name column exists (#899)
+	hasDefaultScope         bool            // nodes.default_scope column exists (#899)
+	hasConfiguredScope      bool            // nodes.configured_scope column exists (#1865)
+	hasDeclaredRegionsTable bool            // node_declared_regions table exists at startup (#1975); read via declaredRegionsTablePresent
+	hasMultibyteSupCols     bool            // nodes/inactive_nodes have multibyte_sup/multibyte_evidence (#903)
+	hasLastSeen             bool            // transmissions.last_seen column exists (#1690)
 
 	// declaredRegionsTableLate latches true once node_declared_regions is found
 	// after startup. The ingestor creates that table, and the two processes
@@ -161,11 +163,51 @@ func OpenDB(path string) (*DB, error) {
 	}
 	conn.SetMaxOpenConns(4)
 	conn.SetMaxIdleConns(2)
+	return openWith(conn, dialect.SQLite, path)
+}
+
+// OpenPostgres opens a Postgres analyzer database read-only. The server never
+// writes measurement data (#1283): every session starts with
+// default_transaction_read_only, so a stray write fails instead of racing the
+// ingestor. Statements keep their ? placeholders; pgconn rewrites them.
+func OpenPostgres(dsn string) (*DB, error) {
+	dsn, err := pgReadOnlyDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := pgconn.Open(dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(8)
+	conn.SetMaxIdleConns(4)
+	return openWith(conn, dialect.Postgres, "")
+}
+
+// pgReadOnlyDSN adds default_transaction_read_only=on to a Postgres URL or
+// keyword/value connection string.
+func pgReadOnlyDSN(dsn string) (string, error) {
+	if !strings.Contains(dsn, "://") {
+		return dsn + " default_transaction_read_only=on", nil
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", fmt.Errorf("postgres dsn: %w", err)
+	}
+	q := u.Query()
+	q.Set("default_transaction_read_only", "on")
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// openWith finishes opening a database: ping, schema detection, prepared
+// statements. path is the SQLite file, empty on Postgres.
+func openWith(conn *sql.DB, dia dialect.Dialect, path string) (*DB, error) {
 	if err := conn.Ping(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("ping failed: %w", err)
 	}
-	d := &DB{conn: conn, path: path}
+	d := &DB{conn: conn, dialect: dia, path: path}
 	// Detect the on-disk schema on a single pinned connection and fail loudly if
 	// it cannot be probed. A swallowed detection failure would silently cache the
 	// wrong schema mode (isV3=false against a v3 DB) for the entire process
@@ -264,7 +306,7 @@ func (db *DB) Close() error {
 // restarted (#1901). Detection is now all-or-nothing — on any probe error the
 // caller aborts startup so the supervisor can retry.
 func (db *DB) detectSchema(ctx context.Context, q rowQuerier) error {
-	obs, err := schemaColumns(ctx, q, "observations")
+	obs, err := db.schemaColumns(ctx, q, "observations")
 	if err != nil {
 		return fmt.Errorf("probe observations: %w", err)
 	}
@@ -272,14 +314,14 @@ func (db *DB) detectSchema(ctx context.Context, q rowQuerier) error {
 	db.hasResolvedPath = obs["resolved_path"]
 	db.hasObsRawHex = obs["raw_hex"]
 
-	tx, err := schemaColumns(ctx, q, "transmissions")
+	tx, err := db.schemaColumns(ctx, q, "transmissions")
 	if err != nil {
 		return fmt.Errorf("probe transmissions: %w", err)
 	}
 	db.hasScopeName = tx["scope_name"]
 	db.hasLastSeen = tx["last_seen"]
 
-	nodes, err := schemaColumns(ctx, q, "nodes")
+	nodes, err := db.schemaColumns(ctx, q, "nodes")
 	if err != nil {
 		return fmt.Errorf("probe nodes: %w", err)
 	}
@@ -291,9 +333,13 @@ func (db *DB) detectSchema(ctx context.Context, q rowQuerier) error {
 	// install, so schemaColumns returns nothing and the flag stays false;
 	// present on deployments that collect the same fact by another route.
 	// A missing table is not an error here.
-	ndr, ndrErr := schemaColumns(ctx, q, "node_declared_regions")
+	ndr, ndrErr := db.schemaColumns(ctx, q, "node_declared_regions")
 	db.hasDeclaredRegionsTable = ndrErr == nil && len(ndr) > 0
 
+	if db.dialect == dialect.Postgres && !db.isV3 {
+		// A Postgres database is created at the final schema (D16); v2 is SQLite history.
+		return fmt.Errorf("postgres database has no observations.observer_idx: not a CoreScope v3 schema")
+	}
 	if db.isV3 {
 		log.Printf("[db] schema mode: v3 (observer_idx)")
 	} else {
@@ -309,29 +355,48 @@ type rowQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// schemaColumns returns the set of column names present on the given table via
-// PRAGMA table_info. Unlike the previous inline scans, a query or scan error is
-// returned rather than swallowed (#1901). The table name is a trusted literal
-// supplied by the caller, not user input.
-func schemaColumns(ctx context.Context, q rowQuerier, table string) (map[string]bool, error) {
-	rows, err := q.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+// schemaColumns returns the set of column names present on the given table
+// (none when it does not exist). Unlike the previous inline scans, a query or
+// scan error is returned rather than swallowed (#1901).
+func (db *DB) schemaColumns(ctx context.Context, q rowQuerier, table string) (map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, db.dialect.ColumnNames(), table)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	cols := make(map[string]bool)
 	for rows.Next() {
-		var cid int
 		var name string
-		var ctype sql.NullString
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
 		cols[name] = true
 	}
 	return cols, rows.Err()
+}
+
+// bestObservationOrder orders a transmission's observations for the one its
+// packet row shows: longest path first, then observationTieOrder.
+func (db *DB) bestObservationOrder() string {
+	return "length(COALESCE(path_json,'')) DESC, " + db.observationTieOrder("")
+}
+
+// observationTieOrder breaks ties between one transmission's observations:
+// lowest observer key, then path text, then id. It is the order SQLite's plans
+// read them through idx_observations_dedup and kept on ties, made explicit so
+// every plan and both databases agree (D18). alias qualifies the columns.
+func (db *DB) observationTieOrder(alias string) string {
+	if alias != "" {
+		alias += "."
+	}
+	return db.dialect.AscNullsFirst(alias+"observer_idx") + ", COALESCE(" + alias + "path_json,''), " + alias + "id"
+}
+
+// tableHasColumn reports whether table has column (false if the table is
+// missing or the probe fails).
+func (db *DB) tableHasColumn(table, column string) bool {
+	cols, err := db.schemaColumns(context.Background(), db.conn, table)
+	return err == nil && cols[column]
 }
 
 // nodeSelectCols returns the SELECT column list for nodes queries.
@@ -357,9 +422,9 @@ func (db *DB) transmissionBaseSQL() (selectCols, observerJoin string) {
 			o.snr, o.rssi, o.path_json, o.direction`
 		observerJoin = `LEFT JOIN observations o ON o.id = (
 				SELECT id FROM observations WHERE transmission_id = t.id
-				ORDER BY length(COALESCE(path_json,'')) DESC LIMIT 1
+				ORDER BY ` + db.bestObservationOrder() + ` LIMIT 1
 			)
-			LEFT JOIN observers obs ON obs.rowid = o.observer_idx`
+			LEFT JOIN observers obs ON ` + db.dialect.ObserverKey("obs") + ` = o.observer_idx`
 	} else {
 		selectCols = `t.id, t.raw_hex, t.hash, t.first_seen, t.route_type, t.payload_type, t.decoded_json,
 			COALESCE((SELECT COUNT(*) FROM observations WHERE transmission_id = t.id), 0) AS observation_count,
@@ -816,20 +881,22 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 	}
 	var querySQL string
 	if db.isV3 {
-		querySQL = fmt.Sprintf(`SELECT t.hash, t.first_seen, t.raw_hex, t.decoded_json, t.payload_type, t.route_type,
+		// Not a Sprintf format: EpochISO's SQLite form contains '%'. Ties on
+		// latest go to the lower id, the order SQLite's table scan gave them (D18).
+		querySQL = `SELECT t.hash, t.first_seen, t.raw_hex, t.decoded_json, t.payload_type, t.route_type,
 			COALESCE((SELECT COUNT(*) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS count,
 			COALESCE((SELECT COUNT(DISTINCT oi.observer_idx) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS observer_count,
-			COALESCE((SELECT MAX(strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', oi.timestamp, 'unixepoch')) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen) AS latest,
+			COALESCE((SELECT MAX(` + db.dialect.EpochISO("oi.timestamp") + `) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen) AS latest,
 			obs.id AS observer_id, obs.name AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
 			o.snr, o.rssi, o.path_json,
-			COALESCE((SELECT GROUP_CONCAT(DISTINCT obi.iata) FROM observations oi JOIN observers obi ON obi.rowid = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas`+scopeNameCol+`
+			COALESCE((SELECT ` + db.dialect.GroupConcatDistinct("obi.iata") + ` FROM observations oi JOIN observers obi ON ` + db.dialect.ObserverKey("obi") + ` = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas` + scopeNameCol + `
 		FROM transmissions t
 		LEFT JOIN observations o ON o.id = (
 			SELECT id FROM observations WHERE transmission_id = t.id
-			ORDER BY length(COALESCE(path_json,'')) DESC LIMIT 1
+			ORDER BY ` + db.bestObservationOrder() + ` LIMIT 1
 		)
-		LEFT JOIN observers obs ON obs.rowid = o.observer_idx
-		%s ORDER BY latest DESC LIMIT ? OFFSET ?`, w)
+		LEFT JOIN observers obs ON ` + db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		` + w + ` ORDER BY latest DESC, t.id LIMIT ? OFFSET ?`
 	} else {
 		querySQL = fmt.Sprintf(`SELECT t.hash, t.first_seen, t.raw_hex, t.decoded_json, t.payload_type, t.route_type,
 			COALESCE((SELECT COUNT(*) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS count,
@@ -1021,7 +1088,7 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 		placeholders := strings.Repeat("?,", len(ids))
 		placeholders = placeholders[:len(placeholders)-1]
 		if db.isV3 {
-			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.rowid = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.id IN ("+placeholders+"))")
+			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON "+db.dialect.ObserverKey("obi")+" = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.id IN ("+placeholders+"))")
 		} else {
 			where = append(where, "EXISTS (SELECT 1 FROM observations oi WHERE oi.transmission_id = t.id AND oi.observer_id IN ("+placeholders+"))")
 		}
@@ -1031,7 +1098,7 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 	}
 	if q.Region != "" {
 		if db.isV3 {
-			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.rowid = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata = ?)")
+			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON "+db.dialect.ObserverKey("obi")+" = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata = ?)")
 		} else {
 			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.id = oi.observer_id WHERE oi.transmission_id = t.id AND obi.iata = ?)")
 		}
@@ -1180,7 +1247,7 @@ func (db *DB) GetNodes(nq NodeQuery) ([]map[string]interface{}, int, map[string]
 	if nq.RegionPubkeys == nil && nq.Region != "" {
 		f.RegionCodes = normalizeRegionCodes(nq.Region)
 	}
-	countSQL, countArgs, pageSQL, pageArgs, err := nodestore.List(dialect.SQLite, db.nodeSelectCols(), f)
+	countSQL, countArgs, pageSQL, pageArgs, err := nodestore.List(db.dialect, db.nodeSelectCols(), f)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -1211,7 +1278,7 @@ func (db *DB) SearchNodes(query string, limit int) ([]map[string]interface{}, er
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := db.conn.Query(nodestore.Search(dialect.SQLite, db.nodeSelectCols()), "%"+query+"%", query+"%", limit)
+	rows, err := db.conn.Query(nodestore.Search(db.dialect, db.nodeSelectCols()), "%"+query+"%", query+"%", limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1247,7 +1314,7 @@ func (db *DB) GetNodeByPrefix(prefix string) (map[string]interface{}, bool, erro
 			return nil, false, nil
 		}
 	}
-	rows, err := db.conn.Query(nodestore.ByPrefix(dialect.SQLite, db.nodeSelectCols()), prefix+"%")
+	rows, err := db.conn.Query(nodestore.ByPrefix(db.dialect, db.nodeSelectCols()), prefix+"%")
 	if err != nil {
 		return nil, false, err
 	}
@@ -1372,12 +1439,12 @@ func (db *DB) getObservationsForTransmissions(txIDs []int) map[int][]map[string]
 
 	var querySQL string
 	if db.isV3 {
-		querySQL = fmt.Sprintf(`SELECT o.transmission_id, o.id, obs.id AS observer_id, obs.name AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
-			o.direction, o.snr, o.rssi, o.path_json, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', o.timestamp, 'unixepoch') AS obs_timestamp
+		querySQL = `SELECT o.transmission_id, o.id, obs.id AS observer_id, obs.name AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
+			o.direction, o.snr, o.rssi, o.path_json, ` + db.dialect.EpochISO("o.timestamp") + ` AS obs_timestamp
 			FROM observations o
-			LEFT JOIN observers obs ON obs.rowid = o.observer_idx
-			WHERE o.transmission_id IN (%s)
-			ORDER BY o.timestamp DESC`, strings.Join(placeholders, ","))
+			LEFT JOIN observers obs ON ` + db.dialect.ObserverKey("obs") + ` = o.observer_idx
+			WHERE o.transmission_id IN (` + strings.Join(placeholders, ",") + `)
+			ORDER BY o.timestamp DESC, o.id DESC`
 	} else {
 		querySQL = fmt.Sprintf(`SELECT o.transmission_id, o.id, o.observer_id, o.observer_name, COALESCE(obs.iata, '') AS observer_iata,
 			o.direction, o.snr, o.rssi, o.path_json, o.timestamp AS obs_timestamp
@@ -1435,10 +1502,10 @@ func (db *DB) GetObservers() ([]Observer, error) {
 	// and the server returns CanRelay=nil so the UI shows no badge.
 	canRelayClause := "COALESCE(can_relay, 1)"
 	canRelaySeenClause := "0"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
+	if !db.tableHasColumn("observers", "can_relay") {
 		canRelayClause = "1"
 	}
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); hasCol {
+	if db.tableHasColumn("observers", "can_relay_seen") {
 		canRelaySeenClause = "COALESCE(can_relay_seen, 0)"
 	}
 	rows, err := db.conn.Query(`SELECT id, name, iata, last_seen, first_seen, packet_count,
@@ -1498,7 +1565,7 @@ func (db *DB) GetObservers() ([]Observer, error) {
 func (db *DB) GetNonRelayObserverPubkeys() ([]string, error) {
 	// Graceful no-op when can_relay column is absent (legacy DB / older
 	// test fixture). Avoids noisy schema-degradation log spam.
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
+	if !db.tableHasColumn("observers", "can_relay") {
 		return nil, nil
 	}
 	rows, err := db.conn.Query(`SELECT LOWER(id) FROM observers
@@ -1524,7 +1591,7 @@ func (db *DB) GetNonRelayObserverPubkeys() ([]string, error) {
 // this to render tri-state — observers NOT in this set are "unknown"
 // and the UI shows no badge.
 func (db *DB) GetCanRelaySeenObserverPubkeys() ([]string, error) {
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); !hasCol {
+	if !db.tableHasColumn("observers", "can_relay_seen") {
 		return nil, nil
 	}
 	rows, err := db.conn.Query(`SELECT LOWER(id) FROM observers
@@ -1553,10 +1620,10 @@ func (db *DB) GetObserverByID(id string) (*Observer, error) {
 	var canRelay, canRelaySeen int
 	canRelayClause := "COALESCE(can_relay, 1)"
 	canRelaySeenClause := "0"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
+	if !db.tableHasColumn("observers", "can_relay") {
 		canRelayClause = "1"
 	}
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); hasCol {
+	if db.tableHasColumn("observers", "can_relay_seen") {
 		canRelaySeenClause = "COALESCE(can_relay_seen, 0)"
 	}
 	err := db.conn.QueryRow(`SELECT id, name, iata, last_seen, first_seen, packet_count,
@@ -1723,16 +1790,16 @@ func (db *DB) GetTraces(hash string) ([]map[string]interface{}, error) {
 	var querySQL string
 	if db.isV3 {
 		querySQL = `SELECT obs.id AS observer_id, obs.name AS observer_name,
-			strftime('%Y-%m-%dT%H:%M:%fZ', o.timestamp, 'unixepoch') AS timestamp,
+			` + db.dialect.EpochISO("o.timestamp") + ` AS timestamp,
 			o.snr, o.rssi, o.path_json
 			FROM observations o
 			JOIN transmissions t ON t.id = o.transmission_id
-			LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+			LEFT JOIN observers obs ON ` + db.dialect.ObserverKey("obs") + ` = o.observer_idx
 			WHERE t.hash = ?
-			ORDER BY o.timestamp ASC`
+			ORDER BY o.timestamp ASC, o.id`
 	} else {
 		querySQL = `SELECT o.observer_id, o.observer_name,
-			strftime('%Y-%m-%dT%H:%M:%fZ', o.timestamp, 'unixepoch') AS timestamp,
+			` + db.dialect.EpochISO("o.timestamp") + ` AS timestamp,
 			o.snr, o.rssi, o.path_json
 			FROM observations o
 			JOIN transmissions t ON t.id = o.transmission_id
@@ -1853,17 +1920,17 @@ func (db *DB) GetChannels(region ...string) ([]map[string]interface{}, error) {
 						MAX(t.first_seen) AS last_activity,
 						(SELECT t2.decoded_json FROM transmissions t2
 						 JOIN observations o2 ON o2.transmission_id = t2.id
-						 LEFT JOIN observers obs2 ON obs2.rowid = o2.observer_idx
+						 LEFT JOIN observers obs2 ON `+db.dialect.ObserverKey("obs2")+` = o2.observer_idx
 						 WHERE t2.channel_hash = t.channel_hash AND t2.payload_type = 5
-						 AND obs2.rowid IS NOT NULL AND UPPER(TRIM(obs2.iata)) IN (%s)
+						 AND `+db.dialect.ObserverKey("obs2")+` IS NOT NULL AND UPPER(TRIM(obs2.iata)) IN (%s)
 						 ORDER BY t2.first_seen DESC LIMIT 1) AS sample_json
 					FROM transmissions t
 					JOIN observations o ON o.transmission_id = t.id
-					LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+					LEFT JOIN observers obs ON `+db.dialect.ObserverKey("obs")+` = o.observer_idx
 					WHERE t.payload_type = 5
 					AND t.channel_hash IS NOT NULL
 					AND t.channel_hash NOT LIKE 'enc_%%'
-					AND obs.rowid IS NOT NULL AND UPPER(TRIM(obs.iata)) IN (%s)
+					AND `+db.dialect.ObserverKey("obs")+` IS NOT NULL AND UPPER(TRIM(obs.iata)) IN (%s)
 					GROUP BY t.channel_hash
 					ORDER BY last_activity DESC`, regionPlaceholder, regionPlaceholder)
 			} else {
@@ -2001,10 +2068,10 @@ func (db *DB) GetEncryptedChannels(region ...string) ([]map[string]interface{}, 
 						MAX(t.first_seen) AS last_activity
 					FROM transmissions t
 					JOIN observations o ON o.transmission_id = t.id
-					LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+					LEFT JOIN observers obs ON `+db.dialect.ObserverKey("obs")+` = o.observer_idx
 					WHERE t.payload_type = 5
 					AND t.channel_hash LIKE 'enc_%%'
-					AND obs.rowid IS NOT NULL AND UPPER(TRIM(obs.iata)) IN (%s)
+					AND `+db.dialect.ObserverKey("obs")+` IS NOT NULL AND UPPER(TRIM(obs.iata)) IN (%s)
 					GROUP BY t.channel_hash
 					ORDER BY last_activity DESC`, regionPlaceholder)
 			} else {
@@ -2141,7 +2208,7 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 		if db.isV3 {
 			regionFilter = fmt.Sprintf(` AND EXISTS (
 				SELECT 1 FROM observations o
-				JOIN observers obs ON obs.rowid = o.observer_idx
+				JOIN observers obs ON `+db.dialect.ObserverKey("obs")+` = o.observer_idx
 				WHERE o.transmission_id = t.id
 				  AND UPPER(TRIM(obs.iata)) IN (%s))`, regionPlaceholders)
 		} else {
@@ -2243,7 +2310,7 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 				obs.id, obs.name, o.snr, o.path_json, o.timestamp` + scopeNameCol + `
 			FROM observations o
 			JOIN transmissions t ON t.id = o.transmission_id
-			LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+			LEFT JOIN observers obs ON ` + db.dialect.ObserverKey("obs") + ` = o.observer_idx
 			WHERE t.id IN (` + strings.Join(idPlaceholders, ",") + `)
 			ORDER BY o.id ASC`
 	} else {
@@ -2441,7 +2508,7 @@ func (db *DB) GetObserverPacketCounts(sinceEpoch int64) map[string]int {
 	if db.isV3 {
 		rows, err = db.conn.Query(`SELECT obs.id, COUNT(*) as cnt
 			FROM observations o
-			JOIN observers obs ON obs.rowid = o.observer_idx
+			JOIN observers obs ON `+db.dialect.ObserverKey("obs")+` = o.observer_idx
 			WHERE o.timestamp > ?
 			GROUP BY obs.id`, sinceEpoch)
 	} else {
@@ -2749,7 +2816,7 @@ type rawMetricsSample = obsmetrics.Sample
 // connection. It holds no state, so building one per call costs nothing and
 // test DBs built without OpenDB get one too.
 func (db *DB) metrics() *obsmetrics.Reader {
-	return obsmetrics.NewReader(db.conn, dialect.SQLite)
+	return obsmetrics.NewReader(db.conn, db.dialect)
 }
 
 // GetObserverMetrics returns time-series metrics with server-side delta computation.
@@ -2982,7 +3049,7 @@ func (db *DB) GetDroppedPackets(limit int, observerID, nodePubkey string) ([]map
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	packets, err := dropped.NewReader(db.conn, dialect.SQLite).List(limit, observerID, nodePubkey)
+	packets, err := dropped.NewReader(db.conn, db.dialect).List(limit, observerID, nodePubkey)
 	if err != nil {
 		return nil, err
 	}
@@ -3052,7 +3119,7 @@ func (db *DB) GetNodePubkeysInArea(entry AreaEntry) ([]string, error) {
 // GetSignatureDropCount returns the total number of dropped packets.
 func (db *DB) GetSignatureDropCount() int64 {
 	// Table may not exist yet if ingestor hasn't run the migration
-	count, err := dropped.NewReader(db.conn, dialect.SQLite).Count()
+	count, err := dropped.NewReader(db.conn, db.dialect).Count()
 	if err != nil {
 		return 0
 	}
@@ -3062,19 +3129,23 @@ func (db *DB) GetSignatureDropCount() int64 {
 // scopeStatsByRegionQuery counts named-region transport transmissions in the
 // window, per region.
 //
-// The unary + on every scope_name reference keeps SQLite off
-// idx_tx_scope_name: with it, the planner walked every scoped transmission in
+// The unary + (dialect.NoIndex) on every scope_name reference keeps SQLite off
+// idx_tx_scope_name: without it, the planner walked every scoped transmission in
 // the database (every non-empty scope_name) and filtered by time afterwards, 2.5-2.9 s on
 // a production database whatever the window. The window is the selective
 // condition, so the query searches idx_transmissions_first_seen and groups in a
-// temp b-tree (same idiom as the advertsByRole query below).
-var scopeStatsByRegionQuery = `
+// temp b-tree (same idiom as the advertsByRole query below). Postgres has no
+// such hint and rejects + on text, so it gets the bare column.
+func scopeStatsByRegionQuery(d dialect.Dialect) string {
+	sn := d.NoIndex("scope_name")
+	return `
 		SELECT scope_name, COUNT(*) AS cnt
 		FROM transmissions
-		WHERE ` + routeTypeTransportSQL + ` AND +scope_name IS NOT NULL AND +scope_name != '' AND first_seen >= ?
-		GROUP BY +scope_name
+		WHERE ` + routeTypeTransportSQL + ` AND ` + sn + ` IS NOT NULL AND ` + sn + ` != '' AND first_seen >= ?
+		GROUP BY ` + sn + `
 		ORDER BY cnt DESC
 	`
+}
 
 func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 	if !db.hasScopeName {
@@ -3087,16 +3158,16 @@ func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 	case "1h":
 		since = time.Now().Add(-1 * time.Hour).UTC().Format(time.RFC3339)
 		// 5-minute buckets
-		bucketExpr = `strftime('%Y-%m-%dT%H:', first_seen) || printf('%02d', (CAST(strftime('%M', first_seen) AS INTEGER) / 5) * 5) || ':00Z'`
+		bucketExpr = db.dialect.MinuteBucket("first_seen", 5)
 	case "7d":
 		since = time.Now().Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)
 		// 6-hour buckets
-		bucketExpr = `strftime('%Y-%m-%dT', first_seen) || printf('%02d', (CAST(strftime('%H', first_seen) AS INTEGER) / 6) * 6) || ':00:00Z'`
+		bucketExpr = db.dialect.MinuteBucket("first_seen", 6*60)
 	default: // "24h"
 		window = "24h"
 		since = time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
 		// 1-hour buckets
-		bucketExpr = `strftime('%Y-%m-%dT%H:00:00Z', first_seen)`
+		bucketExpr = db.dialect.MinuteBucket("first_seen", 60)
 	}
 
 	resp := &ScopeStatsResponse{Window: window}
@@ -3134,7 +3205,7 @@ func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 	resp.Summary.Unscoped += nonTransportUnscoped
 
 	// Per-region counts (named regions only)
-	rows, err := db.conn.Query(scopeStatsByRegionQuery, since)
+	rows, err := db.conn.Query(scopeStatsByRegionQuery(db.dialect), since)
 	if err != nil {
 		return nil, fmt.Errorf("scope byRegion query: %w", err)
 	}
@@ -3226,7 +3297,7 @@ type NodeForGeoPrune struct {
 // GetNodesForGeoPrune returns all nodes with their coordinates for geo-filter evaluation.
 // Read-only — safe on the server's mode=ro handle.
 func (db *DB) GetNodesForGeoPrune() ([]NodeForGeoPrune, error) {
-	rows, err := db.conn.Query(nodestore.ByName(dialect.SQLite))
+	rows, err := db.conn.Query(nodestore.ByName(db.dialect))
 	if err != nil {
 		return nil, err
 	}

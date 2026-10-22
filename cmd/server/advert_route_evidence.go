@@ -16,7 +16,7 @@ func (db *DB) advertEvidencePresent() bool {
 		return true
 	}
 	var exists int
-	if err := db.conn.QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='advert_route_evidence'`).Scan(&exists); err != nil {
+	if err := db.conn.QueryRow(db.dialect.TableExists(), "advert_route_evidence").Scan(&exists); err != nil {
 		return false
 	}
 	db.advertEvidenceTable.Store(true)

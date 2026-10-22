@@ -4,7 +4,6 @@ import (
 	"log"
 	"sync"
 
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
 
@@ -38,7 +37,7 @@ func (db *DB) txRewriteFeedPresent() bool {
 // rewriteFeed returns the tx_rewrite_feed query layer over this read-only
 // connection. It holds no state, so building one per call costs nothing.
 func (db *DB) rewriteFeed() *rewritefeed.Reader {
-	return rewritefeed.NewReader(db.conn, dialect.SQLite)
+	return rewritefeed.NewReader(db.conn, db.dialect)
 }
 
 // pollTxRewrites applies up to limit feed rows to the in-memory store. A

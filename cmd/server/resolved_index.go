@@ -154,12 +154,12 @@ func (s *PacketStore) confirmResolvedPathContains(txID int, pubkey string) bool 
 	if s.db == nil || s.db.conn == nil {
 		return true
 	}
-	// Use INSTR with surrounding quotes for exact match — avoids LIKE escape issues.
+	// A substring test with surrounding quotes for exact match — avoids LIKE escape issues.
 	// resolved_path format: ["pubkey1","pubkey2",...]
 	needle := `"` + strings.ToLower(pubkey) + `"`
 	var count int
 	err := s.db.conn.QueryRow(
-		`SELECT COUNT(*) FROM observations WHERE transmission_id = ? AND INSTR(LOWER(resolved_path), ?) > 0`,
+		`SELECT COUNT(*) FROM observations WHERE transmission_id = ? AND `+s.db.dialect.Contains("LOWER(resolved_path)"),
 		txID, needle,
 	).Scan(&count)
 	if err != nil {

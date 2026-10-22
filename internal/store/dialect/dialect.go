@@ -112,6 +112,103 @@ func (d Dialect) ObserverKey(alias string) string {
 	return alias + ".rowid"
 }
 
+// EpochISO formats a Unix-seconds column as RFC 3339 UTC with milliseconds
+// ("2026-10-22T04:05:06.000Z"), SQLite's strftime('%Y-%m-%dT%H:%M:%fZ', col,
+// 'unixepoch').
+func (d Dialect) EpochISO(col string) string {
+	if d == Postgres {
+		return `to_char(to_timestamp(` + col + `) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+	}
+	return `strftime('%Y-%m-%dT%H:%M:%fZ', ` + col + `, 'unixepoch')`
+}
+
+// MinuteBucket truncates an RFC 3339 TEXT timestamp column to a multiple of
+// minutes within its UTC hour (minutes < 60), or to a multiple of minutes/60
+// hours within its UTC day, formatted "YYYY-MM-DDTHH:MM:00Z". minutes must
+// divide 60 or be a multiple of 60 dividing 1440.
+func (d Dialect) MinuteBucket(col string, minutes int) string {
+	if d == Postgres {
+		return `to_char(date_bin('` + strconv.Itoa(minutes) + ` minutes', ` + col +
+			`::timestamptz AT TIME ZONE 'UTC', TIMESTAMP '2000-01-01'), 'YYYY-MM-DD"T"HH24:MI:00"Z"')`
+	}
+	if minutes < 60 {
+		n := strconv.Itoa(minutes)
+		return `strftime('%Y-%m-%dT%H:', ` + col + `) || printf('%02d', (CAST(strftime('%M', ` + col + `) AS INTEGER) / ` +
+			n + `) * ` + n + `) || ':00Z'`
+	}
+	h := strconv.Itoa(minutes / 60)
+	return `strftime('%Y-%m-%dT', ` + col + `) || printf('%02d', (CAST(strftime('%H', ` + col + `) AS INTEGER) / ` +
+		h + `) * ` + h + `) || ':00:00Z'`
+}
+
+// GroupConcatDistinct joins the distinct non-NULL values of expr with commas,
+// in no particular order.
+func (d Dialect) GroupConcatDistinct(expr string) string {
+	if d == Postgres {
+		return "string_agg(DISTINCT " + expr + ", ',')"
+	}
+	return "GROUP_CONCAT(DISTINCT " + expr + ")"
+}
+
+// Contains renders "col contains the placeholder's text" as a plain substring
+// test, without LIKE's wildcards.
+func (d Dialect) Contains(col string) string {
+	if d == Postgres {
+		return "strpos(" + col + ", ?) > 0"
+	}
+	return "INSTR(" + col + ", ?) > 0"
+}
+
+// JSONArrayValues is a FROM item yielding one row per element of the JSON
+// array in col, as text in alias.value, joined with "JOIN <item> ON 1 = 1".
+// A NULL, malformed or non-array col yields no rows on both databases.
+func (d Dialect) JSONArrayValues(col, alias string) string {
+	if d == Postgres {
+		return "LATERAL json_array_elements_text(CASE WHEN " + col + " IS JSON ARRAY THEN " + col +
+			"::json END) AS " + alias + "(value)"
+	}
+	return "json_each(CASE WHEN json_valid(" + col + ") AND json_type(" + col + ") = 'array' THEN " + col +
+		" END) AS " + alias
+}
+
+// NoIndex marks expr so SQLite's planner does not use an index for it (a
+// unary +). Postgres has no such hint and rejects + on text, so it gets expr.
+func (d Dialect) NoIndex(expr string) string {
+	if d == Postgres {
+		return expr
+	}
+	return "+" + expr
+}
+
+// TableExists is a query with one placeholder, a table name, returning a row
+// when that table exists (in the current schema on Postgres).
+func (d Dialect) TableExists() string {
+	if d == Postgres {
+		return "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?"
+	}
+	return "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+}
+
+// ColumnNames is a query with one placeholder, a table name, returning the
+// name of each of its columns; no rows when the table does not exist.
+func (d Dialect) ColumnNames() string {
+	if d == Postgres {
+		return "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?"
+	}
+	return "SELECT name FROM pragma_table_info(?)"
+}
+
+// SnapshotTx is the option for a read transaction whose queries all see one
+// snapshot. A SQLite read transaction in WAL mode is one already; Postgres's
+// default READ COMMITTED takes a new snapshot per statement, so it needs
+// REPEATABLE READ.
+func (d Dialect) SnapshotTx() *sql.TxOptions {
+	if d == Postgres {
+		return &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	return nil
+}
+
 // False is a condition that matches no row, valid on both databases (a bare
 // 0 is not a boolean on Postgres).
 const False = "1 = 0"
