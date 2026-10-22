@@ -244,6 +244,19 @@ The runtime slice added (each checked against a real Postgres 17):
   the backup download returns 501 (back up with `pg_dump` or the cluster's
   backups), and `/api/perf`'s database size comes from
   `pg_database_size()` with no WAL or freelist figures.
+- **End to end** (2026-10-22): the real server binary started through its
+  `main()` on the production copy, once on the SQLite file and once on a
+  Postgres copy made by `topostgres`, answered 48 API endpoints: 34
+  identical, 8 identical but for the order of equal entries (the
+  analytics' map order, as between two SQLite instances), and 6 different
+  for reasons that are not the database: memory and event-loop figures,
+  time-decayed scores computed a moment apart, the nondeterministic
+  topology analytics, and the neighbour graph. The last was an upstream
+  startup race (#2221's background rebuild can run before the startup load
+  finishes; Postgres's faster first chunk exposed it, a second SQLite
+  instance can hit it too); the recomputer now rebuilds once more when the
+  load is done. The server parity test also compares the whole loaded
+  store, every transmission and observation field: identical.
 - The Dockerfile copies each internal module by name; `internal/pgconn` was
   missing, which broke the image build after the server read slice.
   `scripts/check-docker-stages.sh` rebuilds each Docker stage from the
