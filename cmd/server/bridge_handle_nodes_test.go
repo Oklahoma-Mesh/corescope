@@ -17,12 +17,6 @@ import (
 func TestBridgeScore_HandleNodesSurface(t *testing.T) {
 	db := setupCapabilityTestDB(t)
 	defer db.conn.Close()
-	// handleNodes/db.GetNodes selects a foreign_advert column not in
-	// the minimal capability-test schema.
-	if _, err := db.conn.Exec(`ALTER TABLE nodes ADD COLUMN foreign_advert INTEGER DEFAULT 0`); err != nil {
-		t.Fatal(err)
-	}
-
 	// Four repeater nodes in a line.
 	pks := []string{
 		"aaaa000000000000000000000000000000000000000000000000000000000000",

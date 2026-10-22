@@ -13,7 +13,7 @@ import (
 // extended period; a second component (mqtt_handler) firing concurrent
 // writes must show observable wait_ms in the perf snapshot.
 //
-// This is the gate test for issue #1340: SQLite write-lock instrumentation
+// This is the gate test for issue #1340: write-lock instrumentation
 // per component. If the wait_ms percentile collapses to zero, the
 // observability gap remains and the regression class is invisible again.
 //
@@ -30,11 +30,7 @@ func TestWriterStarvationVisibleInPerf(t *testing.T) {
 	// follower samples can't move p99 above 50s.
 	ResetWriterStatsForTest()
 
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	const blockDur = 60 * time.Second
 
@@ -46,7 +42,7 @@ func TestWriterStarvationVisibleInPerf(t *testing.T) {
 	go func() {
 		defer close(blockerDone)
 		err := s.WriterTx("neighbor_builder", func(tx *sql.Tx) error {
-			if _, err := tx.Exec(`UPDATE nodes SET name = name WHERE 0`); err != nil {
+			if _, err := tx.Exec(`UPDATE nodes SET name = name WHERE false`); err != nil {
 				return err
 			}
 			close(blockStarted)
@@ -74,7 +70,7 @@ func TestWriterStarvationVisibleInPerf(t *testing.T) {
 			defer wg.Done()
 			_, err := s.WriterExec(
 				"mqtt_handler",
-				`INSERT OR IGNORE INTO _migrations (name) VALUES (?)`,
+				`INSERT INTO _migrations (name) VALUES (?) ON CONFLICT DO NOTHING`,
 				fmt.Sprintf("writer_starvation_test_%d", i),
 			)
 			if err != nil {

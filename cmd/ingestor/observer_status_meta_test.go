@@ -53,11 +53,7 @@ func TestStatusMessageMetadataPersisted_Issue1044(t *testing.T) {
 	}
 
 	// Now drive the meta through UpsertObserver and verify the row.
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	if err := s.UpsertObserver("AABBCCDD", "TestObserver", "SJC", meta); err != nil {
 		t.Fatalf("UpsertObserver: %v", err)
@@ -69,7 +65,7 @@ func TestStatusMessageMetadataPersisted_Issue1044(t *testing.T) {
 		gotUptime                                         int64
 		gotNoise                                          float64
 	)
-	err = s.db.QueryRow(`SELECT model, firmware, client_version, radio,
+	err := s.db.QueryRow(`SELECT model, firmware, client_version, radio,
 	                            battery_mv, uptime_secs, noise_floor
 	                     FROM observers WHERE id = 'AABBCCDD'`).Scan(
 		&gotModel, &gotFirmware, &gotClientVersion, &gotRadio,

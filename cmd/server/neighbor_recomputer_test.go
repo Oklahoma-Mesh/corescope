@@ -1,39 +1,18 @@
 package main
 
 import (
-	"database/sql"
-	"path/filepath"
 	"testing"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/dbschema"
 )
 
 // TestNeighborGraphRecomputerLoadsSnapshot enforces #1287 Option 4:
-// the server LOADS its in-memory neighbor graph from the SQLite
+// the server LOADS its in-memory neighbor graph from the database
 // snapshot the ingestor writes. After a write to neighbor_edges (here
 // done synthetically), the recomputer's atomic-swap must reflect it.
 func TestNeighborGraphRecomputerLoadsSnapshot(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "neighbor_recomp.db")
-
-	// Bootstrap a WAL DB with the neighbor_edges table.
-	rw, err := sql.Open("sqlite3", "file:"+dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rw.Close()
-	if _, err := rw.Exec(`CREATE TABLE neighbor_edges (
-		node_a TEXT NOT NULL,
-		node_b TEXT NOT NULL,
-		count INTEGER DEFAULT 1,
-		last_seen TEXT,
-		PRIMARY KEY (node_a, node_b)
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	ensurePreparable(t, rw)
+	d, rw := openTestDBWithWriter(t)
 
 	// Stage one edge.
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -44,12 +23,7 @@ func TestNeighborGraphRecomputerLoadsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Server opens read-only and refreshes via the recomputer.
-	d, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer d.conn.Close()
+	// The server refreshes via the recomputer.
 	store := &PacketStore{db: d}
 	store.graph.Store(NewNeighborGraph())
 
@@ -81,45 +55,18 @@ func TestNeighborGraphRecomputerLoadsSnapshot(t *testing.T) {
 // AssertReady on a DB missing the required columns returns an error
 // listing every missing surface; main.go then calls log.Fatalf.
 func TestServerStartupRequiresMigratedSchema(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "unmigrated.db")
-
-	// Bootstrap with ONLY transmissions/observations (the things
-	// server tries to read) but WITHOUT the columns dbschema asserts
-	// (resolved_path, last_packet_at, iata, foreign_advert, from_pubkey,
-	// neighbor_edges).
-	//
-	// observers.inactive used to be in that list. It no longer is: OpenDB
-	// prepares statements eagerly under github.com/mattn/go-sqlite3 and one of
-	// them selects on inactive, so a fixture without it cannot reach
-	// AssertReady at all. The other missing surfaces above still make
-	// AssertReady fail, which is what this test asserts.
-	rw, err := sql.Open("sqlite3", "file:"+dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rw.Close()
+	// Start from the full schema and take away surfaces dbschema asserts,
+	// as if the ingestor had not created them yet.
+	d, rw := openTestDBWithWriter(t)
 	for _, s := range []string{
-		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT, payload_type INTEGER)`,
-		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER)`,
-		`CREATE TABLE observers (id TEXT PRIMARY KEY, name TEXT, inactive INTEGER)`,
-		`CREATE TABLE nodes (public_key TEXT PRIMARY KEY)`,
-		`CREATE TABLE inactive_nodes (public_key TEXT PRIMARY KEY)`,
+		`DROP TABLE neighbor_edges`,
+		`ALTER TABLE observers DROP COLUMN last_packet_at`,
+		`ALTER TABLE nodes DROP COLUMN foreign_advert`,
 	} {
 		if _, err := rw.Exec(s); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	ensurePreparable(t, rw)
-
-	// Open the read-only server handle and call AssertReady directly
-	// (production path: main.go does this before any business logic).
-	d, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer d.conn.Close()
 
 	// The package-level dbschema.AssertReady requires every missing
 	// surface to be reported. We hit it directly through the same
@@ -138,4 +85,4 @@ func assertReadyForTest(d *DB) error {
 // dbschemaAssertReadyShim wraps the package import so tests don't
 // directly depend on the import being present (production wires it
 // via main.go).
-func dbschemaAssertReadyShim(d *DB) error { return dbschema.AssertReady(d.conn) }
+func dbschemaAssertReadyShim(d *DB) error { return dbschema.AssertReadyDialect(d.conn, d.dialect) }

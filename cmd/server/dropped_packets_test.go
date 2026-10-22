@@ -2,29 +2,8 @@ package main
 
 import "testing"
 
-// createDroppedPacketsTable adds the table the ingestor's dropped_packets_v1
-// migration creates; setupTestDB does not.
-func createDroppedPacketsTable(t *testing.T, db *DB) {
-	t.Helper()
-	if _, err := db.conn.Exec(`CREATE TABLE dropped_packets (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		hash TEXT, raw_hex TEXT, reason TEXT NOT NULL,
-		observer_id TEXT, observer_name TEXT, node_pubkey TEXT, node_name TEXT,
-		dropped_at DATETIME DEFAULT CURRENT_TIMESTAMP)`); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestGetSignatureDropCountWithoutTable(t *testing.T) {
-	db := setupTestDB(t)
-	if n := db.GetSignatureDropCount(); n != 0 {
-		t.Fatalf("count without table = %d, want 0", n)
-	}
-}
-
 func TestGetDroppedPacketsShape(t *testing.T) {
 	db := setupTestDB(t)
-	createDroppedPacketsTable(t, db)
 
 	got, err := db.GetDroppedPackets(0, "", "")
 	if err != nil {

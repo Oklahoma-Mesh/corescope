@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -753,21 +752,6 @@ func TestDecodeAdvertSensorNoName(t *testing.T) {
 	}
 }
 
-// --- db.go: OpenStore error path (invalid dir) ---
-
-func TestOpenStoreInvalidPath(t *testing.T) {
-	// Create a regular file then try to open a DB inside it — impossible on all platforms.
-	f, err := os.CreateTemp(t.TempDir(), "not-a-dir")
-	if err != nil {
-		t.Fatalf("setup: %v", err)
-	}
-	f.Close()
-	_, err = OpenStore(filepath.Join(f.Name(), "db.sqlite"))
-	if err == nil {
-		t.Error("should error on impossible path")
-	}
-}
-
 // --- db.go: InsertTransmission default timestamp ---
 
 func TestInsertTransmissionDefaultTimestamp(t *testing.T) {
@@ -972,7 +956,9 @@ func TestHandleMessageRawLowercaseScore(t *testing.T) {
 	store, source := newTestContext(t)
 
 	rawHex := "0A00D69FD7A5A7475DB07337749AE61FA53A4788E976"
-	payload := []byte(`{"raw":"` + rawHex + `","score":3.5}`)
+	// observations.score is an INTEGER column (the server reads it as one); only
+	// SQLite's type affinity kept a fractional value, Postgres truncates it.
+	payload := []byte(`{"raw":"` + rawHex + `","score":3}`)
 	msg := &mockMessage{topic: "meshcore/SJC/obs1/packets", payload: payload}
 	handleMessage(store, "test", source, msg, nil, nil, &Config{})
 
@@ -980,8 +966,8 @@ func TestHandleMessageRawLowercaseScore(t *testing.T) {
 	if err := store.db.QueryRow("SELECT score FROM observations LIMIT 1").Scan(&score); err != nil {
 		t.Fatal(err)
 	}
-	if score == nil || *score != 3.5 {
-		t.Errorf("score=%v, want 3.5", score)
+	if score == nil || *score != 3 {
+		t.Errorf("score=%v, want 3", score)
 	}
 }
 
@@ -1017,59 +1003,30 @@ func TestHandleMessageStatusNoOrigin(t *testing.T) {
 	}
 }
 
-// --- db.go: applySchema migrations run on fresh DB ---
+// --- db.go: OpenPostgresStore creates the schema on a fresh database ---
 
 func TestApplySchemaMigrationsOnFreshDB(t *testing.T) {
-	// OpenStore already runs all migrations; verify they completed
 	store := newTestStore(t)
-
-	// Check that migrations were recorded
-	var count int
-	if err := store.db.QueryRow("SELECT COUNT(*) FROM _migrations").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count < 3 {
-		t.Errorf("expected at least 3 migrations recorded, got %d", count)
-	}
-
-	// Check observations table exists with dedup index
-	var tblName string
-	err := store.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='observations'").Scan(&tblName)
-	if err != nil {
-		t.Error("observations table should exist")
-	}
-
-	// Check inactive_nodes table exists
-	err = store.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='inactive_nodes'").Scan(&tblName)
-	if err != nil {
-		t.Error("inactive_nodes table should exist")
-	}
-
-	// Check packets_v view exists
-	err = store.db.QueryRow("SELECT name FROM sqlite_master WHERE type='view' AND name='packets_v'").Scan(&tblName)
-	if err != nil {
-		t.Error("packets_v view should exist")
+	// No SQLite migration runs on Postgres (D16), so _migrations stays empty
+	// and the legacy packets_v view is not created; the tables are.
+	for _, table := range []string{"observations", "inactive_nodes"} {
+		if !tableExists(t, store, table) {
+			t.Errorf("%s table should exist", table)
+		}
 	}
 }
 
-// Test OpenStore runs successfully on existing DB (re-open)
+// Test OpenPostgresStore runs successfully on an existing database (re-open)
 func TestOpenStoreExistingDB(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := dir + "/test.db"
-
-	// Open and close
-	s1, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
+	dsn := testStoreDSN(t)
+	for i := 0; i < 2; i++ {
+		s, err := OpenPostgresStore(dsn, filepath.Join(t.TempDir(), "meshcore.db"), 300)
+		if err != nil {
+			t.Fatalf("open %d: %v", i+1, err)
+		}
+		s.WaitForAsyncMigrations()
+		s.Close()
 	}
-	s1.Close()
-
-	// Re-open — should skip migrations (already applied)
-	s2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s2.Close()
 }
 
 // Test MoveStaleNodes with existing inactive nodes (REPLACE behavior)

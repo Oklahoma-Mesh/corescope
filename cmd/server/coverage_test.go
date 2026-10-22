@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -15,77 +14,9 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // --- helpers ---
-
-func setupTestDBv2(t *testing.T) *DB {
-	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Force single connection so all goroutines share the same in-memory DB
-	conn.SetMaxOpenConns(1)
-	schema := `
-		CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-			lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER, temperature_c REAL, foreign_advert INTEGER DEFAULT 0
-		);
-		CREATE TABLE observers (
-			id TEXT PRIMARY KEY, name TEXT, iata TEXT, last_seen TEXT, first_seen TEXT,
-			packet_count INTEGER DEFAULT 0, model TEXT, firmware TEXT,
-			client_version TEXT, radio TEXT, battery_mv INTEGER, uptime_secs INTEGER, noise_floor REAL,
-			inactive INTEGER DEFAULT 0
-		);
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT, raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE, first_seen TEXT NOT NULL,
-			route_type INTEGER, payload_type INTEGER, payload_version INTEGER,
-			decoded_json TEXT, channel_hash TEXT DEFAULT NULL, from_pubkey TEXT DEFAULT NULL, created_at TEXT DEFAULT (datetime('now'))
-		);
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			observer_id TEXT, observer_name TEXT, direction TEXT,
-			snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp INTEGER NOT NULL, raw_hex TEXT
-		);
-		CREATE TRIGGER IF NOT EXISTS test_from_pubkey_advert
-		AFTER INSERT ON transmissions
-		FOR EACH ROW
-		WHEN NEW.from_pubkey IS NULL AND NEW.payload_type = 4 AND NEW.decoded_json IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') <> ''
-		BEGIN
-			UPDATE transmissions
-			SET from_pubkey = json_extract(NEW.decoded_json, '$.pubKey')
-			WHERE id = NEW.id;
-		END;
-		CREATE INDEX IF NOT EXISTS idx_transmissions_from_pubkey ON transmissions(from_pubkey);
-	`
-	if _, err := conn.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-	return &DB{conn: conn, isV3: false}
-}
-
-func seedV2Data(t *testing.T, db *DB) {
-	t.Helper()
-	now := time.Now().UTC()
-	recent := now.Add(-1 * time.Hour).Format(time.RFC3339)
-	epoch := now.Add(-1 * time.Hour).Unix()
-
-	db.conn.Exec(`INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count)
-		VALUES ('obs1', 'Obs One', 'SJC', ?, '2026-01-01T00:00:00Z', 100)`, recent)
-	db.conn.Exec(`INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, advert_count)
-		VALUES ('aabbccdd11223344', 'TestRepeater', 'repeater', 37.5, -122.0, ?, '2026-01-01T00:00:00Z', 50)`, recent)
-	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
-		VALUES ('AABB', 'abc123def4567890', ?, 1, 4, '{"pubKey":"aabbccdd11223344","name":"TestRepeater","type":"ADVERT"}')`, recent)
-	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_id, observer_name, snr, rssi, path_json, timestamp)
-		VALUES (1, 'obs1', 'Obs One', 12.5, -90, '["aa","bb"]', ?)`, epoch)
-}
 
 func setupNoStoreServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
@@ -107,56 +38,6 @@ func TestDetectSchemaV3(t *testing.T) {
 	defer db.Close()
 	if !db.isV3 {
 		t.Error("expected v3 schema (observer_idx)")
-	}
-}
-
-func TestDetectSchemaV2(t *testing.T) {
-	db := setupTestDBv2(t)
-	defer db.Close()
-	if err := db.detectSchema(context.Background(), db.conn); err != nil {
-		t.Fatalf("detectSchema: %v", err)
-	}
-	if db.isV3 {
-		t.Error("expected v2 schema (observer_id), got v3")
-	}
-}
-
-func TestDetectSchemaV2Queries(t *testing.T) {
-	db := setupTestDBv2(t)
-	defer db.Close()
-	seedV2Data(t, db)
-
-	// v2 schema should work with QueryPackets
-	result, err := db.QueryPackets(PacketQuery{Limit: 50, Order: "DESC"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Total != 1 {
-		t.Errorf("expected 1 transmission in v2, got %d", result.Total)
-	}
-
-	// v2 grouped query
-	gResult, err := db.QueryGroupedPackets(PacketQuery{Limit: 50, Order: "DESC"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gResult.Total != 1 {
-		t.Errorf("expected 1 grouped in v2, got %d", gResult.Total)
-	}
-
-	// v2 GetObserverPacketCounts
-	counts := db.GetObserverPacketCounts(0)
-	if counts["obs1"] != 1 {
-		t.Errorf("expected 1 obs count for obs1, got %d", counts["obs1"])
-	}
-
-	// v2 QueryMultiNodePackets
-	mResult, err := db.QueryMultiNodePackets([]string{"aabbccdd11223344"}, 50, 0, "DESC", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mResult.Total != 1 {
-		t.Errorf("expected 1 multi-node packet in v2, got %d", mResult.Total)
 	}
 }
 
@@ -396,32 +277,6 @@ func TestIngestNewFromDB(t *testing.T) {
 	t.Run("default limit", func(t *testing.T) {
 		_, _ = store.IngestNewFromDB(newMax, 0)
 	})
-}
-
-func TestIngestNewFromDBv2(t *testing.T) {
-	db := setupTestDBv2(t)
-	defer db.Close()
-	seedV2Data(t, db)
-	store := NewPacketStore(db, nil)
-	store.Load()
-
-	initialMax := store.MaxTransmissionID()
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
-		VALUES ('EEFF', 'v2newhash12345678', ?, 1, 4, '{"pubKey":"aabbccdd11223344","type":"ADVERT"}')`, now)
-	newTxID := 0
-	db.conn.QueryRow("SELECT MAX(id) FROM transmissions").Scan(&newTxID)
-	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_id, observer_name, snr, rssi, path_json, timestamp)
-		VALUES (?, 'obs1', 'Obs One', 10.0, -92, '["cc"]', ?)`, newTxID, time.Now().Unix())
-
-	broadcastMaps, newMax := store.IngestNewFromDB(initialMax, 100)
-	if newMax <= initialMax {
-		t.Errorf("expected newMax > %d, got %d", initialMax, newMax)
-	}
-	if len(broadcastMaps) < 1 {
-		t.Errorf("expected >=1 broadcast maps, got %d", len(broadcastMaps))
-	}
 }
 
 // --- MaxTransmissionID ---
@@ -1423,31 +1278,6 @@ func TestBuildTransmissionWhereRFC3339(t *testing.T) {
 		}
 		if !strings.Contains(where[0], "iata") {
 			t.Error("expected iata subquery for region")
-		}
-	})
-}
-
-func TestBuildTransmissionWhereV2(t *testing.T) {
-	db := setupTestDBv2(t)
-	defer db.Close()
-	seedV2Data(t, db)
-
-	t.Run("observer v2", func(t *testing.T) {
-		q := PacketQuery{Observer: "obs1"}
-		where, _ := db.buildTransmissionWhere(q)
-		if len(where) != 1 {
-			t.Errorf("expected 1 clause, got %d", len(where))
-		}
-		if !strings.Contains(where[0], "observer_id") {
-			t.Error("expected observer_id subquery for v2")
-		}
-	})
-
-	t.Run("region v2", func(t *testing.T) {
-		q := PacketQuery{Region: "SJC"}
-		where, _ := db.buildTransmissionWhere(q)
-		if len(where) != 1 {
-			t.Errorf("expected 1 clause, got %d", len(where))
 		}
 	})
 }
@@ -4013,34 +3843,6 @@ func TestIngestNewObservations(t *testing.T) {
 	})
 }
 
-func TestIngestNewObservationsV2(t *testing.T) {
-	db := setupTestDBv2(t)
-	defer db.Close()
-	seedV2Data(t, db)
-	store := NewPacketStore(db, nil)
-	store.Load()
-
-	tx := store.byHash["abc123def4567890"]
-	if tx == nil {
-		t.Fatal("expected to find transmission in store")
-	}
-	initialCount := tx.ObservationCount
-
-	maxObsID := db.GetMaxObservationID()
-
-	// Add new observation for existing transmission
-	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_id, observer_name, snr, rssi, path_json, timestamp)
-		VALUES (1, 'obs2', 'Obs Two', 6.0, -98, '["dd","ee"]', ?)`, time.Now().Unix())
-
-	newMaps := store.IngestNewObservations(maxObsID, 500)
-	if len(newMaps) != 1 {
-		t.Errorf("expected 1 observation broadcast map, got %d", len(newMaps))
-	}
-	if tx.ObservationCount != initialCount+1 {
-		t.Errorf("expected obs count %d, got %d", initialCount+1, tx.ObservationCount)
-	}
-}
-
 func TestGetMaxObservationID(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -4195,19 +3997,6 @@ func TestDBSearchNodes(t *testing.T) {
 	}
 	if len(nodes) == 0 {
 		t.Error("expected nodes matching 'Test'")
-	}
-}
-
-// --- Ensure non-panic on GetDBSizeStats with path ---
-
-func TestGetDBSizeStatsMemory(t *testing.T) {
-	db := setupTestDB(t)
-	defer db.Close()
-	seedTestData(t, db)
-
-	stats := db.GetDBSizeStats()
-	if stats["dbSizeMB"] != float64(0) {
-		t.Errorf("expected 0 for in-memory, got %v", stats["dbSizeMB"])
 	}
 }
 

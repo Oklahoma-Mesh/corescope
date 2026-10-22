@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
 	"reflect"
 	"runtime"
@@ -9,8 +8,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // --- Unit tests ---
@@ -1094,31 +1091,18 @@ func TestLRU_CapacityAfterBulkDelete(t *testing.T) {
 // TestConfirmResolvedPathContains_SpecialChars verifies that pubkeys containing
 // SQL LIKE wildcards (%, _) don't cause false positives with the INSTR approach.
 func TestConfirmResolvedPathContains_SpecialChars(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	_, err = db.Exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY,
-		transmission_id INTEGER,
-		resolved_path TEXT
-	)`)
-	if err != nil {
+	db := setupTestDB(t)
+	if _, err := db.conn.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (100, '', 'h100', '2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 
 	// Insert a row with a normal pubkey
-	_, err = db.Exec(`INSERT INTO observations (id, transmission_id, resolved_path)
-		VALUES (1, 100, '["abc123","def456"]')`)
-	if err != nil {
+	if _, err := db.conn.Exec(`INSERT INTO observations (id, transmission_id, timestamp, resolved_path)
+		VALUES (1, 100, 0, '["abc123","def456"]')`); err != nil {
 		t.Fatal(err)
 	}
 
-	store := &PacketStore{
-		db: &DB{conn: db},
-	}
+	store := &PacketStore{db: db}
 
 	// Normal match should work
 	if !store.confirmResolvedPathContains(100, "abc123") {

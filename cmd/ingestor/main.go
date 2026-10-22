@@ -45,6 +45,7 @@ func main() {
 	}
 
 	configPath := flag.String("config", "config.json", "path to config file")
+	initDB := flag.Bool("init-db", false, "create the database's tables and exit (Postgres; e.g. before loading a fixture)")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
@@ -83,6 +84,11 @@ func main() {
 			log.Fatalf("db: %v", err)
 		}
 		log.Printf("Postgres opened")
+		if *initDB {
+			store.Close()
+			log.Printf("-init-db: tables created")
+			return
+		}
 	} else {
 		store, err = OpenStoreWithInterval(cfg.DBPath, cfg.MetricsSampleInterval())
 		if err != nil {

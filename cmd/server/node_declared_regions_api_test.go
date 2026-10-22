@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -118,27 +117,6 @@ func TestHandleNodeDetailExposesDeclaredRegions(t *testing.T) {
 	}
 }
 
-// TestHandleNodesOmitsDeclaredRegionsWithoutASource: on a database that cannot
-// hold a declared answer, an empty list would claim "answered, names nothing".
-func TestHandleNodesOmitsDeclaredRegionsWithoutASource(t *testing.T) {
-	srv, router := setupTestServer(t)
-	if srv.db.hasConfiguredScope || srv.db.hasDeclaredRegionsTable {
-		t.Fatal("fixture has a declared-regions source: this test would prove nothing")
-	}
-	if _, err := srv.db.conn.Exec(`INSERT INTO nodes
-		(public_key, name, role, lat, lon, last_seen, first_seen, advert_count)
-		VALUES ('PK_NOSOURCE_RGN', 'rp', 'repeater', 51.0, 4.0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)`,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	nodes := nodesByPubkey(t, router, "?limit=200")
-
-	if v, present := nodes["PK_NOSOURCE_RGN"]["declared_regions"]; present {
-		t.Errorf("repeater carries declared_regions = %v on a schema with no declared-regions source, want the field absent", v)
-	}
-}
-
 // TestScopeAuditAndNodesAgreeOnDeclaredRegions drives both real handlers over
 // the same stored answers. The region filter on the map and the region search
 // on the Scope Audit page must list a repeater under the same declared names,
@@ -146,12 +124,6 @@ func TestHandleNodesOmitsDeclaredRegionsWithoutASource(t *testing.T) {
 // repeaters.
 func TestScopeAuditAndNodesAgreeOnDeclaredRegions(t *testing.T) {
 	srv, router := setupScopeConfigStateServer(t)
-	if _, err := srv.db.conn.Exec(`ALTER TABLE transmissions ADD COLUMN scope_name TEXT`); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
-		t.Fatal(err)
-	}
 
 	cases := map[string]string{
 		"PK_RGN_HASHSTAR":  "#be,#*",

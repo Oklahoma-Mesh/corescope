@@ -54,7 +54,7 @@ func TestAreaEntryParsing(t *testing.T) {
 }
 
 func TestGetNodePubkeysInArea_Polygon(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('pk-inside', 50.85, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('pk-outside', 48.0, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('pk-nogps', NULL, NULL)`)
@@ -103,7 +103,7 @@ func newTestStoreWithDB(t testing.TB, db *DB, cfg *Config) *PacketStore {
 }
 
 func TestResolveAreaNodes_UnknownKey(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	cfg := &Config{Areas: map[string]AreaEntry{
 		"BEL": {Label: "Belgium", Polygon: [][2]float64{{50.0, 2.5}, {51.5, 2.5}, {51.5, 6.4}, {50.0, 6.4}}},
 	}}
@@ -115,7 +115,7 @@ func TestResolveAreaNodes_UnknownKey(t *testing.T) {
 }
 
 func TestResolveAreaNodes_CacheHit(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('pk1', 50.85, 4.35)`)
 
 	cfg := &Config{Areas: map[string]AreaEntry{
@@ -155,7 +155,7 @@ func ingestAdvert(t *testing.T, s *PacketStore, hash, decodedJSON string) {
 }
 
 func TestFilterPacketsByArea(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('inside-node', 50.85, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('outside-node', 48.0, 4.35)`)
 
@@ -174,7 +174,7 @@ func TestFilterPacketsByArea(t *testing.T) {
 }
 
 func TestAnalyticsRFAreaFilter(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('inside-node', 50.85, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('outside-node', 48.0, 4.35)`)
 
@@ -215,7 +215,7 @@ func ingestChanMsg(t *testing.T, s *PacketStore, hash, senderPK string, chanHash
 }
 
 func TestAnalyticsChannelsAreaFilter(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('inside-node', 50.85, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('outside-node', 48.0, 4.35)`)
 
@@ -244,7 +244,7 @@ func TestAnalyticsChannelsAreaFilter(t *testing.T) {
 }
 
 func TestGetNodePubkeysInArea_BoundingBox(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('in', 50.5, 5.0)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('out', 52.0, 5.0)`)
 
@@ -260,7 +260,7 @@ func TestGetNodePubkeysInArea_BoundingBox(t *testing.T) {
 }
 
 func TestHandleConfigAreas(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	cfg := &Config{Areas: map[string]AreaEntry{
 		"BEL": {Label: "Belgium", Polygon: [][2]float64{{50.0, 2.5}, {51.5, 2.5}, {51.5, 6.4}, {50.0, 6.4}}},
 		"MST": {Label: "Maastricht"},
@@ -297,7 +297,7 @@ func TestHandleConfigAreas(t *testing.T) {
 }
 
 func TestHandleConfigAreasEmpty(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	cfg := &Config{}
 
 	r := mux.NewRouter()
@@ -321,7 +321,7 @@ func TestResolveAreaNodes_CalledBeforeRLock(t *testing.T) {
 	// Verify resolveAreaNodes doesn't deadlock when called concurrently with writes.
 	// This test catches the anti-pattern where resolveAreaNodes (which does a DB
 	// query) is called while holding s.mu.RLock().
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('n1', 50.85, 4.35)`)
 
 	cfg := &Config{Areas: map[string]AreaEntry{
@@ -342,7 +342,7 @@ func TestResolveAreaNodes_CalledBeforeRLock(t *testing.T) {
 }
 
 func TestResolveAreaNodes_PerKeyTTL(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('bel-node', 50.85, 4.35)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('nl-node', 52.4, 4.9)`)
 
@@ -378,7 +378,7 @@ func TestResolveAreaNodes_PerKeyTTL(t *testing.T) {
 }
 
 func TestGetBulkHealth_AreaBypassesCap(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 
 	// Insert 510 nodes inside BEL — all at 50.85, 4.35.
 	for i := 0; i < 510; i++ {

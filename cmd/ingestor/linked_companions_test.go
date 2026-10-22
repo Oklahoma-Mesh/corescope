@@ -42,28 +42,36 @@ func (c *linkClock) add(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// setLinks replaces the companion_links rows of the users.db at path with pks
-// (creating the file and table when needed), as the server would.
-func setLinks(t testing.TB, path string, pks ...string) {
+// setLinks replaces the companion_links rows of the users schema with pks
+// (creating the table when needed), as the server would.
+func setLinks(t testing.TB, f *usersFixture, pks ...string) {
 	t.Helper()
 	stmts := []string{testCompanionLinksDDL, `DELETE FROM companion_links`}
 	for i, pk := range pks {
 		stmts = append(stmts, fmt.Sprintf(`INSERT INTO companion_links (pubkey, user_id, linked_at) VALUES ('%s', 1, %d)`, pk, i))
 	}
-	execUsersDB(t, path, stmts...)
+	f.exec(t, stmts...)
 }
 
-// newTestLinkedSet returns a set over a fresh users.db holding pks, on a
-// frozen clock. It is not read yet.
-func newTestLinkedSet(t testing.TB, pks ...string) (*linkedCompanionSet, string, *linkClock) {
+// newLinkedSetOn returns a set reading f's users schema, on a frozen clock.
+// It is not read yet.
+func newLinkedSetOn(t testing.TB, f *usersFixture) (*linkedCompanionSet, *linkClock) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "users.db")
-	setLinks(t, path, pks...)
 	clk := &linkClock{t: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
-	s := newLinkedCompanionSet(path)
+	s := newLinkedCompanionSet("")
+	s.pgDSN = f.dsn
 	s.now = clk.now
 	t.Cleanup(s.Close)
-	return s, path, clk
+	return s, clk
+}
+
+// newTestLinkedSet returns a set over a fresh users schema holding pks.
+func newTestLinkedSet(t testing.TB, pks ...string) (*linkedCompanionSet, *usersFixture, *linkClock) {
+	t.Helper()
+	f := newUsersFixture(t)
+	setLinks(t, f, pks...)
+	s, clk := newLinkedSetOn(t, f)
+	return s, f, clk
 }
 
 func TestLinkedCompanionsTableIsInUsersSchema(t *testing.T) {
@@ -88,9 +96,9 @@ func TestLinkedCompanionSetAllowsLinkedOnly(t *testing.T) {
 }
 
 func TestLinkedCompanionSetMissRefreshAcceptsNewLink(t *testing.T) {
-	s, path, clk := newTestLinkedSet(t)
+	s, f, clk := newTestLinkedSet(t)
 	s.refresh()
-	setLinks(t, path, testCompanionPK) // linked after the last refresh
+	setLinks(t, f, testCompanionPK) // linked after the last refresh
 	clk.add(linkedCompanionsMissGap - time.Second)
 	if s.Allow(testCompanionPK) {
 		t.Fatal("re-read inside the 5 s gap")
@@ -132,9 +140,9 @@ func TestLinkedCompanionSetMissRefreshCapHoldsUnderFlood(t *testing.T) {
 }
 
 func TestLinkedCompanionSetUnlinkHonouredAfterPeriodicRefresh(t *testing.T) {
-	s, path, clk := newTestLinkedSet(t, testCompanionPK)
+	s, f, clk := newTestLinkedSet(t, testCompanionPK)
 	s.refresh()
-	setLinks(t, path) // unlinked on the server
+	setLinks(t, f) // unlinked on the server
 	clk.add(30 * time.Second)
 	if !s.Allow(testCompanionPK) {
 		t.Fatal("a hit must not re-read; the unlink waits for the periodic refresh")
@@ -149,10 +157,8 @@ func TestLinkedCompanionSetMissingTablePassesAndWarnsOnce(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	defer log.SetOutput(os.Stderr)
-	path := filepath.Join(t.TempDir(), "users.db")
-	writeUsersDB(t, path) // an older users.db: proposals, no companion_links
-	s := newLinkedCompanionSet(path)
-	defer s.Close()
+	f := newUsersFixture(t) // an older server: no companion_links
+	s, _ := newLinkedSetOn(t, f)
 	s.refresh()
 	s.refresh()
 	if !s.Allow(testCompanionPK) {
@@ -161,7 +167,7 @@ func TestLinkedCompanionSetMissingTablePassesAndWarnsOnce(t *testing.T) {
 	if n := strings.Count(buf.String(), "no companion_links table"); n != 1 {
 		t.Fatalf("warned %d times; want once:\n%s", n, buf.String())
 	}
-	setLinks(t, path, testCompanionPK) // the server was upgraded
+	setLinks(t, f, testCompanionPK) // the server was upgraded
 	s.refresh()
 	if !s.Allow(testCompanionPK) {
 		t.Fatal("the table appearing later is not picked up")
@@ -171,48 +177,17 @@ func TestLinkedCompanionSetMissingTablePassesAndWarnsOnce(t *testing.T) {
 	}
 }
 
-func TestLinkedCompanionSetMissingFileLogsOnceAndRecovers(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	defer log.SetOutput(os.Stderr)
-	path := filepath.Join(t.TempDir(), "users.db")
-	s := newLinkedCompanionSet(path)
-	defer s.Close()
-	s.refresh()
-	s.refresh()
-	if !s.Allow(testCompanionPK) {
-		t.Fatal("dropped before users.db was ever read; want pass-through")
-	}
-	if n := strings.Count(buf.String(), "linked companions unavailable"); n != 1 {
-		t.Fatalf("logged %d times; want once:\n%s", n, buf.String())
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("the ingestor created users.db")
-	}
-	setLinks(t, path, testCompanionPK)
-	s.refresh()
-	if !s.Allow(testCompanionPK) {
-		t.Fatal("users.db appearing later is not picked up")
-	}
-	if !strings.Contains(buf.String(), "linked companions readable again") {
-		t.Fatalf("no recovery line:\n%s", buf.String())
-	}
-}
-
 // Pass-through holds only until the first successful read: after that a
 // failed read keeps the last good set, so it fails closed.
 func TestLinkedCompanionSetFailsClosedOnlyAfterFirstRead(t *testing.T) {
-	s, path, clock := newTestLinkedSet(t, testCompanionPK)
+	s, f, clock := newTestLinkedSet(t, testCompanionPK)
 	s.refresh()
 	if s.Allow(testUnlinkedPK) {
 		t.Fatal("an unlinked pubkey passed after a successful read")
 	}
-	s.Close()
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+	f.exec(t, `DROP TABLE companion_links`)
 	clock.add(linkedCompanionsMissGap)
-	s.refresh() // fails: users.db is gone
+	s.refresh() // fails: the table is gone
 	if !s.Allow(testCompanionPK) {
 		t.Fatal("the last good set was dropped on a failed read")
 	}
@@ -223,14 +198,11 @@ func TestLinkedCompanionSetFailsClosedOnlyAfterFirstRead(t *testing.T) {
 }
 
 func TestLinkedCompanionSetIsReadOnly(t *testing.T) {
-	s, path, _ := newTestLinkedSet(t, testCompanionPK)
+	s, _, _ := newTestLinkedSet(t, testCompanionPK)
 	s.refresh()
 	_, err := s.db.Exec(`INSERT INTO companion_links (pubkey, user_id, linked_at) VALUES ('x', 1, 1)`)
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "readonly") {
-		t.Fatalf("write through the ingestor's users.db handle: err = %v; want a read-only refusal", err)
-	}
-	if !strings.Contains(usersDBReadOnlyDSN(path), "mode=ro") {
-		t.Fatal("DSN without mode=ro")
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") {
+		t.Fatalf("write through the ingestor's users handle: err = %v; want a read-only refusal", err)
 	}
 }
 

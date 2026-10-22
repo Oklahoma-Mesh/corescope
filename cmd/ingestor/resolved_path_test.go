@@ -3,7 +3,6 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 )
 
@@ -92,14 +91,7 @@ func TestMarshalResolvedPathRoundtrip(t *testing.T) {
 // whose JSON-decoded length equals the hop count, and the resolved
 // element matches the seeded node's full pubkey.
 func TestInsertTransmissionWritesResolvedPath(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "ingest.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Seed nodes with unique 1-byte prefixes.
 	if _, err := store.db.Exec(
@@ -371,14 +363,7 @@ func TestMarshalResolvedPathAllNilReturnsEmpty(t *testing.T) {
 // kept it non-NULL, and COALESCE(excluded.resolved_path, resolved_path)
 // clobbered the original "bbbbbbbbbb".
 func TestInsertTransmissionDoesNotClobberResolvedPathOnAllNil(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "ingest.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(
 		`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`,

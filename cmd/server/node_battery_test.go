@@ -162,40 +162,38 @@ func TestBatteryThresholds_ConfigOverride(t *testing.T) {
 	}
 }
 
-// #2146: LOWER(observer_id) = ? kept SQLite off the (observer_id, timestamp)
+// #2146: LOWER(observer_id) = ? kept the query off the (observer_id, timestamp)
 // primary-key index, so it walked the timestamp index over every observer's
 // metrics in the window: 29 ms warm and 174 ms cold on 283k rows, against
 // 5.5 ms through the primary key.
 func TestNodeBatteryQueryUsesObserverIndex(t *testing.T) {
 	db := setupTestDB(t)
+	// Many observers, every sample inside the window: only the key narrows it.
 	for _, s := range []string{
-		`ANALYZE`,
-		`DELETE FROM sqlite_stat1`,
-		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
-			('observer_metrics', 'idx_observer_metrics_timestamp', '283070 32'),
-			('observer_metrics', 'sqlite_autoindex_observer_metrics_1', '283070 5001 1')`,
-		`ANALYZE sqlite_master`,
+		`INSERT INTO observer_metrics (observer_id, timestamp, battery_mv)
+			SELECT 'obs' || (i % 500), '2026-02-01T00:00:' || lpad((i / 500)::text, 5, '0'), 3700
+			FROM generate_series(1, 20000) AS i`,
+		`ANALYZE observer_metrics`,
 	} {
 		if _, err := db.conn.Exec(s); err != nil {
 			t.Fatal(err)
 		}
 	}
-	rows, err := db.conn.Query("EXPLAIN QUERY PLAN "+obsmetrics.BatteryHistoryQuery(dialect.SQLite), "ab", "AB", "2026-01-01T00:00:00Z")
+	rows, err := db.conn.Query("EXPLAIN "+obsmetrics.BatteryHistoryQuery(dialect.Postgres), "ab", "AB", "2026-01-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
 	var plan []string
 	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+		var line string
+		if err := rows.Scan(&line); err != nil {
 			t.Fatal(err)
 		}
-		plan = append(plan, detail)
+		plan = append(plan, line)
 	}
-	if len(plan) == 0 || !strings.Contains(plan[0], "sqlite_autoindex_observer_metrics_1") {
-		t.Fatalf("battery history must use the (observer_id, timestamp) index; plan: %q", plan)
+	if p := strings.Join(plan, "\n"); !strings.Contains(p, "observer_metrics_pkey") || strings.Contains(p, "Seq Scan") {
+		t.Fatalf("battery history must use the (observer_id, timestamp) index; plan:\n%s", p)
 	}
 }
 

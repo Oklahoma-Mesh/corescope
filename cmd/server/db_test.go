@@ -6,146 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/meshcore-analyzer/store/dialect"
 )
-
-// setupTestDB creates an in-memory SQLite database with the v3 schema.
-func setupTestDB(t testing.TB) *DB {
-	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Force single connection so all goroutines share the same in-memory DB
-	conn.SetMaxOpenConns(1)
-
-	// Create schema matching MeshCore Analyzer v3
-	schema := `
-		CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT,
-			role TEXT,
-			lat REAL,
-			lon REAL,
-			last_seen TEXT,
-			first_seen TEXT,
-			advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER,
-			temperature_c REAL,
-			foreign_advert INTEGER DEFAULT 0
-		);
-
-		CREATE TABLE observers (
-			id TEXT PRIMARY KEY,
-			name TEXT,
-			iata TEXT,
-			last_seen TEXT,
-			first_seen TEXT,
-			packet_count INTEGER DEFAULT 0,
-			model TEXT,
-			firmware TEXT,
-			client_version TEXT,
-			radio TEXT,
-			battery_mv INTEGER,
-			uptime_secs INTEGER,
-			noise_floor REAL,
-			inactive INTEGER DEFAULT 0,
-			last_packet_at TEXT DEFAULT NULL,
-			clock_skew_seconds INTEGER DEFAULT NULL,
-			clock_skew_count_24h INTEGER DEFAULT 0,
-			clock_last_naive_at TEXT DEFAULT NULL
-		);
-
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			payload_version INTEGER,
-			decoded_json TEXT,
-			channel_hash TEXT DEFAULT NULL,
-			from_pubkey TEXT DEFAULT NULL,
-			created_at TEXT DEFAULT (datetime('now'))
-		);
-
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			observer_idx INTEGER,
-			direction TEXT,
-			snr REAL,
-			rssi REAL,
-			score INTEGER,
-			path_json TEXT,
-			timestamp INTEGER NOT NULL,
-			resolved_path TEXT,
-			raw_hex TEXT
-		);
-
-		CREATE TABLE IF NOT EXISTS observer_metrics (
-			observer_id TEXT NOT NULL,
-			timestamp TEXT NOT NULL,
-			noise_floor REAL,
-			tx_air_secs INTEGER,
-			rx_air_secs INTEGER,
-			recv_errors INTEGER,
-			battery_mv INTEGER,
-			packets_sent INTEGER,
-			packets_recv INTEGER,
-			PRIMARY KEY (observer_id, timestamp)
-		);
-
-		CREATE INDEX IF NOT EXISTS idx_observer_metrics_timestamp ON observer_metrics(timestamp);
-
-		-- Auto-populate from_pubkey for ADVERT rows so existing test fixtures
-		-- (which only set decoded_json) still attribute correctly under #1143's
-		-- exact-match column. Production migration handles legacy data; the
-		-- ingestor sets the column at write time.
-		--
-		-- m4 alignment: prod ingest leaves from_pubkey NULL when pubKey is
-		-- missing or empty (cmd/ingestor/db.go ~1289 guards PubKey != empty-string).
-		-- The trigger mirrors that: only assign when json_extract yields a
-		-- non-empty string. json_extract returns NULL for missing keys, so
-		-- the explicit IS NOT NULL AND <> empty-string guard catches the empty-string
-		-- case too. UPDATE only when we have something to write.
-		CREATE TRIGGER IF NOT EXISTS test_from_pubkey_advert
-		AFTER INSERT ON transmissions
-		FOR EACH ROW
-		WHEN NEW.from_pubkey IS NULL AND NEW.payload_type = 4 AND NEW.decoded_json IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') <> ''
-		BEGIN
-			UPDATE transmissions
-			SET from_pubkey = json_extract(NEW.decoded_json, '$.pubKey')
-			WHERE id = NEW.id;
-		END;
-		CREATE INDEX IF NOT EXISTS idx_transmissions_from_pubkey ON transmissions(from_pubkey);
-
-		-- Mirror prod indexes from internal/dbschema/dbschema.go so query plans
-		-- in tests match prod. idx_observations_transmission_id is required by
-		-- GetChannelMessages's grouped MAX(timestamp) per tx aggregate
-		-- (issue #1366 / PR #1368): without it the perf test on 1500 tx × 50 obs
-		-- blows the 1.5s budget under -race.
-		CREATE INDEX IF NOT EXISTS idx_observations_transmission_id ON observations(transmission_id);
-		CREATE INDEX IF NOT EXISTS idx_observations_timestamp ON observations(timestamp);
-		CREATE INDEX IF NOT EXISTS idx_observations_tx_ts ON observations(transmission_id, timestamp);
-		CREATE INDEX IF NOT EXISTS idx_transmissions_channel_hash ON transmissions(channel_hash);
-	`
-	if _, err := conn.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-
-	return &DB{conn: conn, isV3: true, hasResolvedPath: true}
-}
 
 func seedTestData(t *testing.T, db *DB) {
 	t.Helper()
@@ -257,49 +125,6 @@ func TestGetRoleCounts(t *testing.T) {
 	}
 	if counts["rooms"] != 1 {
 		t.Errorf("expected 1 room, got %d", counts["rooms"])
-	}
-}
-
-func TestGetDBSizeStats(t *testing.T) {
-	db := setupTestDB(t)
-	defer db.Close()
-	seedTestData(t, db)
-
-	stats := db.GetDBSizeStats()
-	// In-memory DB has dbSizeMB=0 and walSizeMB=0
-	if stats["dbSizeMB"] != float64(0) {
-		t.Errorf("expected dbSizeMB=0 for in-memory DB, got %v", stats["dbSizeMB"])
-	}
-
-	rows, ok := stats["rows"].(map[string]int)
-	if !ok {
-		t.Fatal("expected rows map in DB size stats")
-	}
-	if rows["transmissions"] != 3 {
-		t.Errorf("expected 3 transmissions rows, got %d", rows["transmissions"])
-	}
-	if rows["observations"] != 4 {
-		t.Errorf("expected 4 observations rows, got %d", rows["observations"])
-	}
-	if rows["nodes"] != 3 {
-		t.Errorf("expected 3 nodes rows, got %d", rows["nodes"])
-	}
-	if rows["observers"] != 2 {
-		t.Errorf("expected 2 observers rows, got %d", rows["observers"])
-	}
-
-	// Verify new PRAGMA-based fields
-	if _, ok := stats["freelistMB"]; !ok {
-		t.Error("expected freelistMB in DB size stats")
-	}
-	walPages, ok := stats["walPages"].(map[string]interface{})
-	if !ok {
-		t.Fatal("expected walPages object in DB size stats")
-	}
-	for _, key := range []string{"total", "checkpointed", "busy"} {
-		if _, ok := walPages[key]; !ok {
-			t.Errorf("expected %s in walPages", key)
-		}
 	}
 }
 
@@ -1223,141 +1048,6 @@ func TestGetNodesFiltering(t *testing.T) {
 	})
 }
 
-// setupTestDBV2 creates an in-memory SQLite database with the v2 schema
-// where observations use observer_id TEXT instead of observer_idx INTEGER.
-func setupTestDBV2(t *testing.T) *DB {
-	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-
-	schema := `
-		CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT,
-			role TEXT,
-			lat REAL,
-			lon REAL,
-			last_seen TEXT,
-			first_seen TEXT,
-			advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER,
-			temperature_c REAL,
-			foreign_advert INTEGER DEFAULT 0
-		);
-
-		CREATE TABLE observers (
-			id TEXT PRIMARY KEY,
-			name TEXT,
-			iata TEXT,
-			last_seen TEXT,
-			first_seen TEXT,
-			packet_count INTEGER DEFAULT 0,
-			last_packet_at TEXT DEFAULT NULL,
-			inactive INTEGER DEFAULT 0
-		);
-
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			payload_version INTEGER,
-			decoded_json TEXT,
-			channel_hash TEXT DEFAULT NULL,
-			from_pubkey TEXT DEFAULT NULL,
-			created_at TEXT DEFAULT (datetime('now'))
-		);
-
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			observer_id TEXT,
-			observer_name TEXT,
-			direction TEXT,
-			snr REAL,
-			rssi REAL,
-			score INTEGER,
-			path_json TEXT,
-			timestamp INTEGER NOT NULL,
-			raw_hex TEXT
-		);
-
-		CREATE TRIGGER IF NOT EXISTS test_from_pubkey_advert
-		AFTER INSERT ON transmissions
-		FOR EACH ROW
-		WHEN NEW.from_pubkey IS NULL AND NEW.payload_type = 4 AND NEW.decoded_json IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') IS NOT NULL
-			AND json_extract(NEW.decoded_json, '$.pubKey') <> ''
-		BEGIN
-			UPDATE transmissions
-			SET from_pubkey = json_extract(NEW.decoded_json, '$.pubKey')
-			WHERE id = NEW.id;
-		END;
-		CREATE INDEX IF NOT EXISTS idx_transmissions_from_pubkey ON transmissions(from_pubkey);
-	`
-	if _, err := conn.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-
-	return &DB{conn: conn, isV3: false}
-}
-
-func TestGetNodesRegionFilterV2(t *testing.T) {
-	db := setupTestDBV2(t)
-	defer db.Close()
-
-	now := time.Now().UTC()
-	recent := now.Add(-1 * time.Hour).Format(time.RFC3339)
-	recentEpoch := now.Add(-1 * time.Hour).Unix()
-
-	// Seed observer with IATA code
-	db.conn.Exec(`INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count)
-		VALUES ('obs-v2-1', 'V2 Observer', 'LAX', ?, '2026-01-01T00:00:00Z', 10)`, recent)
-
-	// Seed a node
-	db.conn.Exec(`INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, advert_count)
-		VALUES ('v2pubkey11223344', 'V2Node', 'repeater', 34.0, -118.0, ?, '2026-01-01T00:00:00Z', 5)`, recent)
-
-	// Seed an ADVERT transmission for the node
-	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
-		VALUES ('AABB', 'v2hash0001', ?, 1, 4, '{"pubKey":"v2pubkey11223344","name":"V2Node","type":"ADVERT"}')`, recent)
-
-	// Seed v2-style observation: observer_id references observers.id directly
-	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_id, observer_name, snr, rssi, path_json, timestamp)
-		VALUES (1, 'obs-v2-1', 'V2 Observer', 10.0, -90, '[]', ?)`, recentEpoch)
-
-	t.Run("v2 region filter match", func(t *testing.T) {
-		nodes, total, _, err := db.GetNodes(NodeQuery{Limit: 50, Region: "LAX"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if total != 1 {
-			t.Errorf("expected 1 node for LAX region (v2 schema), got %d", total)
-		}
-		if len(nodes) != 1 {
-			t.Fatalf("expected 1 node, got %d", len(nodes))
-		}
-		if nodes[0]["public_key"] != "v2pubkey11223344" {
-			t.Errorf("expected V2Node, got %v", nodes[0]["public_key"])
-		}
-	})
-
-	t.Run("v2 region filter no match", func(t *testing.T) {
-		_, total, _, err := db.GetNodes(NodeQuery{Limit: 50, Region: "JFK"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if total != 0 {
-			t.Errorf("expected 0 nodes for JFK region (v2 schema), got %d", total)
-		}
-	})
-}
-
 func TestGetChannelMessagesDedup(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -1479,29 +1169,8 @@ func TestGetNetworkStatusDateFormats(t *testing.T) {
 }
 
 func TestOpenDBValid(t *testing.T) {
-	// Create a real SQLite database file
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	// Create DB with a table using a writable connection first
-	conn, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = conn.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT)`)
-	if err != nil {
-		conn.Close()
-		t.Fatal(err)
-	}
-	ensurePreparable(t, conn)
-	conn.Close()
-
-	// Now test OpenDB (read-only)
-	database, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB failed: %v", err)
-	}
-	defer database.Close()
+	// Open an empty analyzer database read-only, as production does.
+	database, _ := openPostgresTestDB(t)
 
 	// Verify it works
 	maxID := database.GetMaxTransmissionID()
@@ -1510,79 +1179,15 @@ func TestOpenDBValid(t *testing.T) {
 	}
 }
 
-func TestOpenDBInvalidPath(t *testing.T) {
-	_, err := OpenDB(filepath.Join(t.TempDir(), "nonexistent", "sub", "dir", "test.db"))
-	if err == nil {
-		t.Error("expected error for invalid path")
-	}
-}
-
-// TestDetectSchemaScopeName verifies that OpenDB sets hasScopeName and
-// hasDefaultScope via the real detectSchema path when the columns are present.
-// The existing ScopeStats tests set these flags manually — this test ensures
-// the flag-setting code itself is covered.
+// TestDetectSchemaScopeName verifies that opening the database sets
+// hasScopeName and hasDefaultScope via the real detectSchema path.
 func TestDetectSchemaScopeName(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "detect.db")
-
-	// Create file-based DB with the scope_name and default_scope columns.
-	conn, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	if _, err := conn.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT, scope_name TEXT)`); err != nil {
-		conn.Close()
-		t.Fatalf("create transmissions: %v", err)
-	}
-	if _, err := conn.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, default_scope TEXT)`); err != nil {
-		conn.Close()
-		t.Fatalf("create nodes: %v", err)
-	}
-	if _, err := conn.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY)`); err != nil {
-		conn.Close()
-		t.Fatalf("create observations: %v", err)
-	}
-	ensurePreparable(t, conn)
-	conn.Close()
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer db.Close()
-
+	db, _ := openPostgresTestDB(t)
 	if !db.hasScopeName {
 		t.Error("hasScopeName should be true when scope_name column exists")
 	}
 	if !db.hasDefaultScope {
 		t.Error("hasDefaultScope should be true when default_scope column exists")
-	}
-
-	// Verify the flags stay false when the columns are absent.
-	dbPath2 := filepath.Join(dir, "detect2.db")
-	conn2, err := sql.Open("sqlite3", dbPath2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn2.SetMaxOpenConns(1)
-	conn2.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT)`)
-	conn2.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY)`)
-	conn2.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY)`)
-	ensurePreparable(t, conn2)
-	conn2.Close()
-
-	db2, err := OpenDB(dbPath2)
-	if err != nil {
-		t.Fatalf("OpenDB2: %v", err)
-	}
-	defer db2.Close()
-
-	if db2.hasScopeName {
-		t.Error("hasScopeName should be false when scope_name column is absent")
-	}
-	if db2.hasDefaultScope {
-		t.Error("hasDefaultScope should be false when default_scope column is absent")
 	}
 }
 
@@ -2220,8 +1825,8 @@ func TestPerObservationRawHexEnrich(t *testing.T) {
 	db.conn.Exec(`INSERT INTO observers (id, name) VALUES ('obs-b', 'Observer B')`)
 
 	var rowA, rowB int64
-	db.conn.QueryRow(`SELECT rowid FROM observers WHERE id='obs-a'`).Scan(&rowA)
-	db.conn.QueryRow(`SELECT rowid FROM observers WHERE id='obs-b'`).Scan(&rowB)
+	db.conn.QueryRow(`SELECT idx FROM observers WHERE id='obs-a'`).Scan(&rowA)
+	db.conn.QueryRow(`SELECT idx FROM observers WHERE id='obs-b'`).Scan(&rowB)
 
 	// Insert transmission with raw_hex
 	txHex := "deadbeef"
@@ -2266,36 +1871,19 @@ func TestPerObservationRawHexEnrich(t *testing.T) {
 }
 
 func TestGetScopeStats(t *testing.T) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	conn.SetMaxOpenConns(1)
-	db := &DB{conn: conn}
-	defer db.conn.Close()
-
-	// Create minimal schema
-	db.conn.Exec(`CREATE TABLE IF NOT EXISTS transmissions (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		raw_hex TEXT, hash TEXT, first_seen TEXT, route_type INTEGER,
-		payload_type INTEGER, payload_version INTEGER, decoded_json TEXT,
-		scope_name TEXT DEFAULT NULL, from_pubkey TEXT DEFAULT NULL
-	)`)
-	db.conn.Exec(`CREATE TABLE IF NOT EXISTS nodes (public_key TEXT PRIMARY KEY, role TEXT)`)
-	// Manually set hasScopeName since we bypassed the detector
-	db.hasScopeName = true
+	db := setupTestDB(t)
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	// Transport scoped, known region
-	db.conn.Exec(`INSERT INTO transmissions (hash, first_seen, route_type, scope_name) VALUES ('a', ?, 0, '#belgium')`, now)
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'a', ?, 0, '#belgium')`, now)
 	// Transport scoped, unknown
-	db.conn.Exec(`INSERT INTO transmissions (hash, first_seen, route_type, scope_name) VALUES ('b', ?, 0, '')`, now)
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'b', ?, 0, '')`, now)
 	// Transport unscoped (NULL)
-	db.conn.Exec(`INSERT INTO transmissions (hash, first_seen, route_type, scope_name) VALUES ('c', ?, 0, NULL)`, now)
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'c', ?, 0, NULL)`, now)
 	// Non-transport FLOOD (route_type=1) — inherently unscoped per MeshCore protocol (#1838)
-	db.conn.Exec(`INSERT INTO transmissions (hash, first_seen, route_type, scope_name) VALUES ('d', ?, 1, NULL)`, now)
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'd', ?, 1, NULL)`, now)
 	// Non-transport DIRECT (route_type=2) — inherently unscoped per MeshCore protocol (#1838)
-	db.conn.Exec(`INSERT INTO transmissions (hash, first_seen, route_type, scope_name) VALUES ('e', ?, 2, NULL)`, now)
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'e', ?, 2, NULL)`, now)
 
 	stats, err := db.GetScopeStats("24h")
 	if err != nil {
@@ -2326,26 +1914,9 @@ func TestGetScopeStats(t *testing.T) {
 // scope_name states (NULL is unscoped, an empty string is unknown scope, a
 // name is a named scope).
 func TestGetScopeStatsAdvertsByRole(t *testing.T) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	conn.SetMaxOpenConns(1)
-	db := &DB{conn: conn, hasScopeName: true}
-	defer db.conn.Close()
-
-	for _, stmt := range []string{
-		`CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			hash TEXT, first_seen TEXT, route_type INTEGER, payload_type INTEGER,
-			scope_name TEXT DEFAULT NULL, from_pubkey TEXT DEFAULT NULL
-		)`,
-		`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, role TEXT)`,
-		`INSERT INTO nodes (public_key, role) VALUES ('rpt', 'repeater'), ('cmp', 'companion'), ('sns', 'sensor'), ('norole', '')`,
-	} {
-		if _, err := db.conn.Exec(stmt); err != nil {
-			t.Fatalf("schema: %v", err)
-		}
+	db := setupTestDB(t)
+	if _, err := db.conn.Exec(`INSERT INTO nodes (public_key, role) VALUES ('rpt', 'repeater'), ('cmp', 'companion'), ('sns', 'sensor'), ('norole', '')`); err != nil {
+		t.Fatalf("seed nodes: %v", err)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -2386,7 +1957,7 @@ func TestGetScopeStatsAdvertsByRole(t *testing.T) {
 	}
 	for _, r := range rows {
 		if _, err := db.conn.Exec(
-			`INSERT INTO transmissions (hash, first_seen, route_type, payload_type, scope_name, from_pubkey) VALUES (?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, scope_name, from_pubkey) VALUES ('aa', ?, ?, ?, ?, ?, ?)`,
 			r.hash, r.seen, r.route, r.ptype, r.scope, r.fromKey,
 		); err != nil {
 			t.Fatalf("seed %s: %v", r.hash, err)
@@ -2410,15 +1981,7 @@ func TestGetScopeStatsAdvertsByRole(t *testing.T) {
 }
 
 func TestGetScopeStatsAdvertsByRoleEmpty(t *testing.T) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	conn.SetMaxOpenConns(1)
-	db := &DB{conn: conn, hasScopeName: true}
-	defer db.conn.Close()
-	db.conn.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, first_seen TEXT, route_type INTEGER, payload_type INTEGER, scope_name TEXT, from_pubkey TEXT)`)
-	db.conn.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, role TEXT)`)
+	db := setupTestDB(t)
 
 	stats, err := db.GetScopeStats("1h")
 	if err != nil {
@@ -2475,7 +2038,7 @@ func TestLoadIndexesRelayHopsFromResolvedPath(t *testing.T) {
 	}
 }
 
-// failingQuerier wraps a real *sql.DB but forces the PRAGMA probe for a chosen
+// failingQuerier wraps a real *sql.DB but forces the column probe for a chosen
 // table to fail, so the #1901 fail-loud path can be exercised deterministically.
 type failingQuerier struct {
 	real   *sql.DB
@@ -2495,81 +2058,17 @@ func (f *failingQuerier) QueryContext(ctx context.Context, query string, args ..
 // instead of being silently swallowed and leaving the server in v2 mode against
 // a v3 database for the whole process lifetime.
 func TestDetectSchemaFailsLoudOnProbeError(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "v3.db")
-	conn, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
 	// v3-shaped: observations carries observer_idx.
-	if _, err := conn.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY, observer_idx INTEGER)`); err != nil {
-		conn.Close()
-		t.Fatal(err)
-	}
-	conn.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY)`)
-	conn.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY)`)
-	conn.Close()
-
-	real, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer real.Close()
+	real := setupTestDB(t).conn
 
 	q := &failingQuerier{real: real, failOn: "observations", err: errors.New("injected probe failure")}
-	db := &DB{}
+	db := &DB{dialect: dialect.Postgres}
 	if err := db.detectSchema(context.Background(), q); err == nil {
 		t.Fatal("detectSchema must return an error when a schema probe fails (#1901)")
 	}
 	if db.isV3 {
 		t.Error("isV3 must not be set when detection failed")
 	}
-}
-
-// TestDetectSchemaV3AndV2 verifies detection sets isV3 correctly for both schema
-// shapes via the real OpenDB path, and that both open cleanly.
-func TestDetectSchemaV3AndV2(t *testing.T) {
-	dir := t.TempDir()
-
-	v3 := filepath.Join(dir, "v3.db")
-	c, err := sql.Open("sqlite3", v3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.SetMaxOpenConns(1)
-	c.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY, observer_idx INTEGER)`)
-	c.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT)`)
-	c.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY)`)
-	ensurePreparable(t, c)
-	c.Close()
-	db, err := OpenDB(v3)
-	if err != nil {
-		t.Fatalf("OpenDB v3: %v", err)
-	}
-	if !db.isV3 {
-		t.Error("isV3 should be true when observations.observer_idx exists")
-	}
-	db.Close()
-
-	v2 := filepath.Join(dir, "v2.db")
-	c2, err := sql.Open("sqlite3", v2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c2.SetMaxOpenConns(1)
-	c2.Exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY, observer_id INTEGER)`)
-	c2.Exec(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT)`)
-	c2.Exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY)`)
-	ensurePreparable(t, c2)
-	c2.Close()
-	db2, err := OpenDB(v2)
-	if err != nil {
-		t.Fatalf("OpenDB v2: %v", err)
-	}
-	if db2.isV3 {
-		t.Error("isV3 should be false when observations has no observer_idx")
-	}
-	db2.Close()
 }
 
 // #1899: the sidebar preview must come from the region being filtered on.

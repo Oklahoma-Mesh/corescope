@@ -1,14 +1,11 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // recentTS returns a timestamp string N hours ago, ensuring test data
@@ -17,26 +14,11 @@ func recentTS(hoursAgo int) string {
 	return time.Now().UTC().Add(-time.Duration(hoursAgo) * time.Hour).Format("2006-01-02T15:04:05.000Z")
 }
 
-// setupCapabilityTestDB creates a minimal in-memory DB with nodes table.
+// setupCapabilityTestDB is the database for the capability tests, which seed
+// nodes and observers.
 func setupCapabilityTestDB(t *testing.T) *DB {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	conn.Exec(`CREATE TABLE nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-		lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-		advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL
-	)`)
-	conn.Exec(`CREATE TABLE observers (
-		id TEXT PRIMARY KEY, name TEXT, iata TEXT, last_seen TEXT,
-		first_seen TEXT, packet_count INTEGER DEFAULT 0, model TEXT,
-		firmware TEXT, client_version TEXT, radio TEXT, battery_mv INTEGER,
-		uptime_secs INTEGER
-	)`)
-	return &DB{conn: conn}
+	return setupTestDB(t)
 }
 
 // addTestPacket adds a StoreTx to the store's internal structures including
@@ -443,29 +425,11 @@ func TestMultiByteCapability_AdopterEvidenceTakesPrecedence(t *testing.T) {
 // enforced by the ingestor, not the server — the snapshot can legitimately
 // carry "unknown" entries; the ingestor filters them.
 
-// setupPersistTestDB creates an in-memory DB with multibyte_sup/multibyte_evidence columns.
+// setupPersistTestDB is the database for the persistence tests; nodes and
+// inactive_nodes carry multibyte_sup/multibyte_evidence.
 func setupPersistTestDB(t *testing.T) *DB {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	conn.Exec(`CREATE TABLE nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-		lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-		advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL,
-		foreign_advert INTEGER DEFAULT 0, default_scope TEXT,
-		multibyte_sup INTEGER NOT NULL DEFAULT 0, multibyte_evidence TEXT
-	)`)
-	conn.Exec(`CREATE TABLE inactive_nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-		lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-		advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL,
-		foreign_advert INTEGER DEFAULT 0, default_scope TEXT,
-		multibyte_sup INTEGER NOT NULL DEFAULT 0, multibyte_evidence TEXT
-	)`)
-	return &DB{conn: conn, hasMultibyteSupCols: true}
+	return setupTestDB(t)
 }
 
 // TestMultibyteCapGetMultibyteCapForO1 verifies that GetMultibyteCapFor returns

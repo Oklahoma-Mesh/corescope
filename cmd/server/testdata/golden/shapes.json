@@ -1461,29 +1461,53 @@
           }
         }
       },
-      "sqlite": {
+      "database": {
         "type": "object",
         "keys": {
-          "dbSizeMB": {
+          "backend": {
+            "type": "string"
+          },
+          "sizeMB": {
             "type": "number"
           },
-          "walSizeMB": {
+          "cacheHitRate": {
             "type": "number"
           },
-          "freelistMB": {
+          "connections": {
             "type": "number"
           },
-          "walPages": {
-            "type": "object",
-            "keys": {
-              "total": {
-                "type": "number"
-              },
-              "checkpointed": {
-                "type": "number"
-              },
-              "busy": {
-                "type": "number"
+          "maxConnections": {
+            "type": "number"
+          },
+          "commits": {
+            "type": "number"
+          },
+          "rollbacks": {
+            "type": "number"
+          },
+          "deadlocks": {
+            "type": "number"
+          },
+          "tempBytes": {
+            "type": "number"
+          },
+          "tables": {
+            "type": "array",
+            "elementShape": {
+              "type": "object",
+              "keys": {
+                "name": {
+                  "type": "string"
+                },
+                "sizeMB": {
+                  "type": "number"
+                },
+                "liveRows": {
+                  "type": "number"
+                },
+                "deadRows": {
+                  "type": "number"
+                }
               }
             }
           },

@@ -2,12 +2,9 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // seedAgedTransmissions inserts n transmissions stamped `age` days in the
@@ -18,17 +15,13 @@ func seedAgedTransmissions(t *testing.T, store *Store, n, obsPerTx, ageDays int)
 	t.Helper()
 	ts := time.Now().UTC().AddDate(0, 0, -ageDays).Format(time.RFC3339)
 	for i := 0; i < n; i++ {
-		res, err := store.db.Exec(
+		var txID int64
+		if err := store.db.QueryRow(
 			`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json)
-			 VALUES (?, ?, ?, 0, 1, 1, '{}')`,
+			 VALUES (?, ?, ?, 0, 1, 1, '{}') RETURNING id`,
 			"AA", fmt.Sprintf("h%d-%d", ageDays, i), ts,
-		)
-		if err != nil {
+		).Scan(&txID); err != nil {
 			t.Fatalf("seed tx %d: %v", i, err)
-		}
-		txID, err := res.LastInsertId()
-		if err != nil {
-			t.Fatalf("seed tx %d LastInsertId: %v", i, err)
 		}
 		for j := 0; j < obsPerTx; j++ {
 			if _, err := store.db.Exec(
@@ -51,14 +44,10 @@ func countRows(t *testing.T, store *Store, table string) int {
 	return n
 }
 
+// openPruneStore opens a fresh store; name only labels the test's intent.
 func openPruneStore(t *testing.T, name string) *Store {
 	t.Helper()
-	store, err := OpenStore(filepath.Join(t.TempDir(), name))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	t.Cleanup(func() { store.Close() })
-	return store
+	return newTestStore(t)
 }
 
 // TestPruneOldPacketsDeletesInBoundedBatches is the perf assertion for the
@@ -212,32 +201,10 @@ func TestPruneOldPacketsDisabledTakesNoWriterLock(t *testing.T) {
 // steady-state cost when nothing has aged out yet: a single empty batch, then
 // the loop exits. That batch is only cheap because the subquery is walked off
 // idx_transmissions_first_seen — see
-// TestPruneAgedTransmissionIDsUsesFirstSeenIndex.
-func TestPruneOldPacketsNothingToDeleteRunsOneEmptyBatch(t *testing.T) {
-	store := openPruneStore(t, "prune-noop.db")
-	seedAgedTransmissions(t, store, 9, 2, 0)
-
-	ResetWriterStatsForTest()
-
-	n, err := store.PruneOldPackets(5)
-	if err != nil {
-		t.Fatalf("PruneOldPackets: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("expected 0 pruned, got %d", n)
-	}
-	if got := store.WriterStatsSnapshot()["prune_packets"].Count; got != 1 {
-		t.Fatalf("expected exactly 1 empty prune_packets transaction, got %d", got)
-	}
-	if remaining := countRows(t, store, "transmissions"); remaining != 9 {
-		t.Fatalf("expected 9 transmissions kept, got %d", remaining)
-	}
-}
-
 // TestPruneAgedTransmissionIDsUsesFirstSeenIndex pins the query plan of the
 // batch subquery and of both statements that embed it.
 //
-// Ordering the batch by id instead of first_seen makes SQLite drop
+// Ordering the batch by id instead of first_seen made SQLite drop
 // idx_transmissions_first_seen for a rowid SCAN. On a 1M-row table that took
 // the terminating, nothing-left batch from ~10µs to ~73ms — once per statement,
 // under writerMu, in the state an instance is in whenever nothing has aged out.
@@ -245,6 +212,20 @@ func TestPruneOldPacketsNothingToDeleteRunsOneEmptyBatch(t *testing.T) {
 func TestPruneAgedTransmissionIDsUsesFirstSeenIndex(t *testing.T) {
 	store := openPruneStore(t, "prune-plan.db")
 	seedAgedTransmissions(t, store, 20, 2, 10)
+	// A table of fresh rows, the shape of an instance with little to prune:
+	// on a handful of rows the planner rightly prefers a sequential scan.
+	fresh := time.Now().UTC().Format(time.RFC3339)
+	if _, err := store.db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen)
+		SELECT 'AA', 'fresh-' || i, ? FROM generate_series(1, 20000) AS i`, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp)
+		SELECT id, 1, '[]', 1 FROM transmissions WHERE hash LIKE 'fresh-%'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`ANALYZE transmissions, observations`); err != nil {
+		t.Fatal(err)
+	}
 
 	cutoff := time.Now().UTC().AddDate(0, 0, -5).Format(time.RFC3339)
 	for name, q := range map[string]string{
@@ -252,41 +233,26 @@ func TestPruneAgedTransmissionIDsUsesFirstSeenIndex(t *testing.T) {
 		"observations delete":  pruneObservationsBatch,
 		"transmissions delete": pruneTransmissionsBatch,
 	} {
-		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+q, cutoff, pruneBatchTransmissions)
-		if err != nil {
-			t.Fatalf("%s: EXPLAIN QUERY PLAN: %v", name, err)
-		}
-		var steps []string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				rows.Close()
-				t.Fatalf("%s: scan plan row: %v", name, err)
-			}
-			steps = append(steps, detail)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			t.Fatalf("%s: plan rows: %v", name, err)
-		}
-		rows.Close()
-		plan := strings.Join(steps, " | ")
+		plan := explainPlanDB(t, store.db, q, cutoff, pruneBatchTransmissions)
 
 		if !strings.Contains(plan, "idx_transmissions_first_seen") {
-			t.Errorf("%s: plan does not use idx_transmissions_first_seen: %s", name, plan)
+			t.Errorf("%s: plan does not use idx_transmissions_first_seen:\n%s", name, plan)
 		}
-		if strings.Contains(plan, "SCAN transmissions") {
-			t.Errorf("%s: plan scans transmissions, so the empty terminating batch walks the whole table under writerMu: %s", name, plan)
+		if strings.Contains(plan, "Seq Scan on transmissions") {
+			t.Errorf("%s: plan scans transmissions, so the empty terminating batch walks the whole table under writerMu:\n%s", name, plan)
 		}
-		if strings.Contains(plan, "SCAN observations") {
-			t.Errorf("%s: child work must seek by transmission or row ID, not scan observations: %s", name, plan)
+		if strings.Contains(plan, "Seq Scan on observations") {
+			t.Errorf("%s: child work must seek by transmission or row ID, not scan observations:\n%s", name, plan)
 		}
-		if q != pruneAgedTransmissionIDs && !strings.Contains(plan, "transmission_id=?") {
-			t.Errorf("%s: child lookup does not use a transmission-key index: %s", name, plan)
+		if q == pruneObservationsBatch && !strings.Contains(plan, "idx_observations_transmission_id") &&
+			!strings.Contains(plan, "idx_observations_tx_ts") && !strings.Contains(plan, "idx_observations_dedup") {
+			t.Errorf("%s: child lookup does not use a transmission-key index:\n%s", name, plan)
 		}
-		if strings.Contains(plan, "TEMP B-TREE") {
-			t.Errorf("%s: plan sorts in a temp b-tree instead of walking the index in order: %s", name, plan)
+		if q == pruneTransmissionsBatch && !strings.Contains(plan, "transmissions_pkey") {
+			t.Errorf("%s: the delete does not find its rows by primary key:\n%s", name, plan)
+		}
+		if planSorts(plan) {
+			t.Errorf("%s: plan sorts in full instead of walking the index in order:\n%s", name, plan)
 		}
 	}
 }

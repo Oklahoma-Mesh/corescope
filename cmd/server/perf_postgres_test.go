@@ -71,20 +71,3 @@ func TestPerfSqliteEndpointIsNotFoundOnPostgres(t *testing.T) {
 		t.Fatalf("status %d, want 404", rec.Code)
 	}
 }
-
-// On SQLite /api/perf keeps its sqlite block and has no database block.
-func TestPerfKeepsSqliteBlockOnSqlite(t *testing.T) {
-	_, router := setupTestServer(t)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET", "/api/perf", nil))
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if string(body["sqlite"]) == "null" || body["sqlite"] == nil {
-		t.Error("no sqlite block on SQLite")
-	}
-	if _, ok := body["database"]; ok {
-		t.Error("database block on SQLite")
-	}
-}

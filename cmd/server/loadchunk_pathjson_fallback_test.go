@@ -1,13 +1,9 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // createTestDBPathJSONNoResolvedPath builds a fixture that mirrors the LIVE
@@ -20,67 +16,25 @@ import (
 // The transmission's decoded_json is empty ({}), so relayPubkey is NOT an
 // endpoint (pubKey/destPubKey/srcPubKey). The ONLY way it can enter
 // s.byNode is via path_json → resolvePathForObs relay-hop resolution.
-func createTestDBPathJSONNoResolvedPath(t *testing.T, relayPubkey, hopPrefix, firstSeen string) string {
+func createTestDBPathJSONNoResolvedPath(t *testing.T, relayPubkey, hopPrefix, firstSeen string) *fixtureDB {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
+	// Repeater node so canAppearInPath() admits it to the prefix map.
+	f.exec(t, `INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
+		relayPubkey, "Relay One", "repeater", 10)
+
+	at, err := time.Parse(time.RFC3339, firstSeen)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-
-	exec := func(s string, args ...interface{}) {
-		if _, err := conn.Exec(s, args...); err != nil {
-			t.Fatalf("setup exec failed: %v\nSQL: %s", err, s)
-		}
-	}
-
-	// PREFLIGHT: async=true reason="test fixture: in-memory t.TempDir SQLite, never touches a real DB. Tables are CREATE-from-empty in a one-shot OpenDB call, not a schema migration over existing data."
-	exec(`CREATE TABLE transmissions (
-		id INTEGER PRIMARY KEY,
-		raw_hex TEXT, hash TEXT, first_seen TEXT,
-		route_type INTEGER, payload_type INTEGER, payload_version INTEGER,
-		decoded_json TEXT
-	)`)
-	// resolved_path column present (matches live schema) but left NULL.
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY,
-		transmission_id INTEGER,
-		observer_id TEXT, observer_name TEXT,
-		direction TEXT, snr REAL, rssi REAL, score INTEGER,
-		path_json TEXT, timestamp TEXT,
-		raw_hex TEXT,
-		resolved_path TEXT
-	)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	// Production nodes schema uses public_key (not pubkey) — getAllNodes /
-	// buildPrefixMap reads public_key, role, advert_count, first_seen.
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-		last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0
-	)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE schema_version (version INTEGER)`)
-	exec(`INSERT INTO schema_version (version) VALUES (1)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`)
-
-	// Repeater node so canAppearInPath() admits it to the prefix map.
-	exec(`INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
-		relayPubkey, "Relay One", "repeater", 10)
-
-	exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)",
-		1, "aa", "hashpjf_1", firstSeen, `{}`)
-	// resolved_path explicitly NULL; path_json carries the relay hop prefix.
-	exec("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
-		1, 1, "obs1", "Obs1", "RX", -10.0, -80.0, 5, fmt.Sprintf(`[%q]`, hopPrefix), firstSeen, "")
-
-	return dbPath
+	f.fill(t, func(w *fixtureWriter) {
+		w.tx(fixtureTx{ID: 1, RawHex: "aa", Hash: "hashpjf_1", FirstSeen: firstSeen, PayloadType: 4, PayloadVersion: 1, Decoded: `{}`})
+		// resolved_path NULL; path_json carries the relay hop prefix.
+		w.obs(fixtureObs{TxID: 1, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: fmt.Sprintf(`[%q]`, hopPrefix), Timestamp: at.Unix()})
+	})
+	return f
 }
 
 // TestLoadChunked_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty pins the
@@ -101,13 +55,7 @@ func TestLoadChunked_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *test
 	hop := "aa" // 2-hex-char path hop; unique 2-char prefix of relayPK
 
 	ts := time.Now().UTC().Format(time.RFC3339)
-	dbPath := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, ts)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, ts).open(t)
 
 	if !db.hasResolvedPath {
 		t.Fatalf("setup: fixture should expose resolved_path column; hasResolvedPath=false")
@@ -144,13 +92,7 @@ func TestLoadChunk_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *testin
 
 	// Aged 48h so it falls in the background window, not the hot window.
 	aged := time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339)
-	dbPath := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, aged)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, aged).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,

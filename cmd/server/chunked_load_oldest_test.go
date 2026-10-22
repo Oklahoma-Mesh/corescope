@@ -19,9 +19,7 @@ package main
 // transmissions, not the FirstSeen of the first row in s.packets.
 
 import (
-	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -29,68 +27,26 @@ import (
 // createTestDBReverseTime builds numTx transmissions whose ids run
 // 1..numTx ASC while first_seen runs newest..oldest (id=1 = newest).
 // This mirrors the freshen-fixture-shifted e2e DB exactly.
-func createTestDBReverseTime(tb testing.TB, dbPath string, numTx int) {
+func createTestDBReverseTime(tb testing.TB, numTx int) *fixtureDB {
 	tb.Helper()
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer conn.Close()
-
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS transmissions (
-			id INTEGER PRIMARY KEY,
-			raw_hex TEXT, hash TEXT, first_seen TEXT,
-			route_type INTEGER, payload_type INTEGER,
-			payload_version INTEGER, decoded_json TEXT
-		)`,
-		`CREATE TABLE IF NOT EXISTS observations (
-			id INTEGER PRIMARY KEY,
-			transmission_id INTEGER, observer_id TEXT, observer_name TEXT,
-			direction TEXT, snr REAL, rssi REAL, score INTEGER,
-			path_json TEXT, timestamp TEXT, raw_hex TEXT
-		)`,
-		`CREATE TABLE IF NOT EXISTS observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`,
-		`CREATE TABLE IF NOT EXISTS nodes (
-			public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-			last_seen TEXT, first_seen TEXT, frequency REAL
-		)`,
-		`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)`,
-		`INSERT INTO schema_version (version) VALUES (1)`,
-		`CREATE INDEX IF NOT EXISTS idx_tx_first_seen ON transmissions(first_seen)`,
-	}
-	for _, s := range stmts {
-		if _, err := conn.Exec(s); err != nil {
-			tb.Fatalf("setup exec: %v\nSQL: %s", err, s)
-		}
-	}
-
-	txStmt, _ := conn.Prepare("INSERT INTO transmissions (id, raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-	obsStmt, _ := conn.Prepare("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-	defer txStmt.Close()
-	defer obsStmt.Close()
-
+	f := newFixtureDB(tb)
+	f.observer(tb, 1, "obs1", "Obs1", "")
 	// id=1 is the NEWEST (now); id=numTx is the OLDEST (numTx minutes ago).
 	now := time.Now().UTC().Truncate(time.Second)
-	for i := 1; i <= numTx; i++ {
-		ts := now.Add(-time.Duration(i-1) * time.Minute).Format(time.RFC3339)
-		unixTs := now.Add(-time.Duration(i-1) * time.Minute).Unix()
-		hash := fmt.Sprintf("h%04d", i)
-		txStmt.Exec(i, "aabb", hash, ts, 0, 4, 1, fmt.Sprintf(`{"pubKey":"pk%04d"}`, i))
-		obsStmt.Exec(i, i, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `["aa","bb"]`, unixTs)
-	}
+	f.fill(tb, func(w *fixtureWriter) {
+		for i := 1; i <= numTx; i++ {
+			at := now.Add(-time.Duration(i-1) * time.Minute)
+			w.tx(fixtureTx{ID: i, RawHex: "aabb", Hash: fmt.Sprintf("h%04d", i), FirstSeen: at.Format(time.RFC3339),
+				PayloadType: 4, PayloadVersion: 1, Decoded: fmt.Sprintf(`{"pubKey":"pk%04d"}`, i)})
+			w.obs(fixtureObs{TxID: i, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: `["aa","bb"]`, Timestamp: at.Unix()})
+		}
+	})
+	return f
 }
 
 func openReverseTimeStore(t *testing.T, numTx int) *PacketStore {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "rev.db")
-	createTestDBReverseTime(t, dbPath, numTx)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
+	db := createTestDBReverseTime(t, numTx).open(t)
 	cfg := &PacketStoreConfig{}
 	return NewPacketStore(db, cfg)
 }

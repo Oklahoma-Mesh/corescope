@@ -1,16 +1,11 @@
 package main
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"testing"
 	"time"
-
-	"github.com/mattn/go-sqlite3"
 )
 
 func seedRetentionFanout(tb testing.TB, s *Store, transmissions, observations int) {
@@ -41,6 +36,11 @@ func seedRetentionFanout(tb testing.TB, s *Store, transmissions, observations in
 			tb.Fatal(err)
 		}
 	}
+	// The ids above were given explicitly; move the identity past them so the
+	// ingest that follows does not collide with a seeded row.
+	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('transmissions', 'id'), (SELECT max(id) FROM transmissions))`); err != nil {
+		tb.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		tb.Fatal(err)
 	}
@@ -56,10 +56,7 @@ func BenchmarkRetentionConcurrentIngest(b *testing.B) {
 		b.Run(fixture.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				s, err := OpenStore(filepath.Join(b.TempDir(), "retention-live.db"))
-				if err != nil {
-					b.Fatal(err)
-				}
+				s := openTestStoreAt(b, testStoreDSN(b))
 				seedRetentionFanout(b, s, fixture.transmissions, fixture.observations)
 				ResetWriterStatsForTest()
 				before := s.db.Stats()
@@ -118,86 +115,6 @@ func BenchmarkRetentionConcurrentIngest(b *testing.B) {
 				}{float64(pruneElapsed) / float64(time.Millisecond), waits[len(waits)/2], waits[(len(waits)*95-1)/100], waits[len(waits)-1], completions[(len(completions)*95-1)/100], after.WaitCount - before.WaitCount, float64(after.WaitDuration-before.WaitDuration) / float64(time.Millisecond), s.WriterStatsSnapshot()}
 				data, _ := json.Marshal(result)
 				b.Log(string(data))
-				s.Close()
-			}
-		})
-	}
-}
-
-func retentionHooks(tb testing.TB, db *sql.DB, update func(int, string, string, int64), commit func() int, rollback func()) {
-	tb.Helper()
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer conn.Close()
-	if err := conn.Raw(func(driver any) error {
-		sqlite := driver.(*sqlite3.SQLiteConn)
-		sqlite.RegisterUpdateHook(update)
-		sqlite.RegisterCommitHook(commit)
-		sqlite.RegisterRollbackHook(rollback)
-		return nil
-	}); err != nil {
-		tb.Fatal(err)
-	}
-}
-
-// Run explicitly with -run '^$' -bench BenchmarkRetentionFanout -benchtime=1x.
-// Fixture creation stays outside the timer; all SQLite durability defaults stay
-// at the production WriterDSN settings. No PostgreSQL server is involved.
-func BenchmarkRetentionFanout(b *testing.B) {
-	for _, fixture := range []struct {
-		name                        string
-		transmissions, observations int
-	}{
-		{"typical16", 16000, 256000},
-		{"dense256", 500, 128000},
-		{"singleHot", 1, 64000},
-	} {
-		b.Run(fixture.name, func(b *testing.B) {
-			for n := 0; n < b.N; n++ {
-				b.StopTimer()
-				s, err := OpenStore(filepath.Join(b.TempDir(), "retention.db"))
-				if err != nil {
-					b.Fatal(err)
-				}
-				seedRetentionFanout(b, s, fixture.transmissions, fixture.observations)
-				var inBatch, maxBatch, deleted, batches int
-				retentionHooks(b, s.db, func(op int, _, table string, _ int64) {
-					if op == sqlite3.SQLITE_DELETE && table == "observations" {
-						inBatch++
-						deleted++
-					}
-				}, func() int {
-					if inBatch > maxBatch {
-						maxBatch = inBatch
-					}
-					inBatch = 0
-					batches++
-					return 0
-				}, func() { inBatch = 0 })
-				ResetWriterStatsForTest()
-				poolBefore := s.db.Stats()
-				b.StartTimer()
-				started := time.Now()
-				removed, err := s.PruneOldPackets(5)
-				elapsed := time.Since(started)
-				b.StopTimer()
-				poolAfter := s.db.Stats()
-				if err != nil || removed != int64(fixture.transmissions) || deleted != fixture.observations {
-					b.Fatalf("removed=%d deleted=%d err=%v", removed, deleted, err)
-				}
-				result := struct {
-					Fixture                        string  `json:"fixture"`
-					ElapsedMS                      float64 `json:"elapsed_ms"`
-					MaxObservationDeletes, Commits int
-					PoolWaitCount                  int64
-					PoolWaitMS                     float64
-					Writer                         WriterStatsSnapshot
-				}{fixture.name, float64(elapsed) / float64(time.Millisecond), maxBatch, batches, poolAfter.WaitCount - poolBefore.WaitCount, float64(poolAfter.WaitDuration-poolBefore.WaitDuration) / float64(time.Millisecond), s.WriterStatsSnapshot()["prune_packets"]}
-				encoded, _ := json.Marshal(result)
-				b.Log(string(encoded))
-				retentionHooks(b, s.db, nil, nil, nil)
 				s.Close()
 			}
 		})

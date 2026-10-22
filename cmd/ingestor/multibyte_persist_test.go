@@ -1,19 +1,33 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/meshcore-analyzer/mbcapqueue"
+	"github.com/meshcore-analyzer/store/handoff"
 )
+
+// publishMbcap stores snap the way the server publishes it: the
+// mbcap_snapshot table on Postgres (D27).
+func publishMbcap(t *testing.T, s *Store, snap mbcapqueue.Snapshot) {
+	t.Helper()
+	entries, err := json.Marshal(snap.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handoff.PublishMbcap(s.db, time.Now(), entries); err != nil {
+		t.Fatalf("PublishMbcap: %v", err)
+	}
+}
 
 // TestRunMultibyteCapPersist_AppliesSnapshot enforces the architectural
 // invariant from #1289 + #1322 + #1324 follow-up: the multi-byte
 // capability columns (multibyte_sup / multibyte_evidence) on
 // nodes / inactive_nodes MUST be written by the ingestor, NEVER by the
 // read-only server. The server publishes a snapshot file via
-// internal/mbcapqueue; the ingestor's maintenance loop applies it here.
+// the mbcap_snapshot table; the ingestor's maintenance loop applies it here.
 //
 // Pre-relocation (PR #1324 as-shipped), the server held a write handle
 // and executed UPDATE … nodes SET multibyte_sup directly — which is
@@ -21,13 +35,7 @@ import (
 // asserts the relocated path: snapshot in → UPDATEs out, from the
 // ingestor side.
 func TestRunMultibyteCapPersist_AppliesSnapshot(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Seed two nodes: one active, one inactive.
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name, role, last_seen, multibyte_sup, multibyte_evidence)
@@ -50,13 +58,7 @@ func TestRunMultibyteCapPersist_AppliesSnapshot(t *testing.T) {
 		{PublicKey: "bb22", Status: "suspected", Evidence: "path"},
 		{PublicKey: "cc33", Status: "unknown"}, // must NOT overwrite
 	}}
-	if err := mbcapqueue.WriteSnapshot(dbPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
-	// Sanity: snapshot file landed where we expect.
-	if _, err := os.Stat(filepath.Join(filepath.Dir(dbPath), mbcapqueue.QueueDirName, mbcapqueue.SnapshotFileName)); err != nil {
-		t.Fatalf("snapshot not on disk: %v", err)
-	}
+	publishMbcap(t, store, snap)
 
 	stats, err := store.RunMultibyteCapPersist()
 	if err != nil {
@@ -103,13 +105,7 @@ func TestRunMultibyteCapPersist_AppliesSnapshot(t *testing.T) {
 // step is a clean no-op when the server hasn't written a snapshot yet
 // (cold start; the analytics cycle takes ~15s after server boot).
 func TestRunMultibyteCapPersist_NoSnapshot_NoOp(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	stats, err := store.RunMultibyteCapPersist()
 	if err != nil {
@@ -131,14 +127,10 @@ func TestRunMultibyteCapPersist_NoSnapshot_NoOp(t *testing.T) {
 // can later consume — so a column-rename or snapshot-version drift
 // would slip past.
 func TestRunMultibyteCapPersist_RoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
+	dsn := testStoreDSN(t)
 
 	// --- Phase 1: open store, seed, persist snapshot ---
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
+	store := openTestStoreAt(t, dsn)
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name, role, last_seen, multibyte_sup, multibyte_evidence)
 		VALUES ('dd44', 'Delta', 'repeater', '2026-01-01T00:00:00Z', 0, NULL)`); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -151,9 +143,7 @@ func TestRunMultibyteCapPersist_RoundTrip(t *testing.T) {
 		{PublicKey: "dd44", Status: "confirmed", Evidence: "advert"},
 		{PublicKey: "ee55", Status: "suspected", Evidence: "path"},
 	}}
-	if err := mbcapqueue.WriteSnapshot(dbPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
+	publishMbcap(t, store, snap)
 	if _, err := store.RunMultibyteCapPersist(); err != nil {
 		t.Fatalf("RunMultibyteCapPersist: %v", err)
 	}
@@ -172,11 +162,7 @@ func TestRunMultibyteCapPersist_RoundTrip(t *testing.T) {
 	}
 
 	// --- Phase 2: fresh Store, verify persisted state survived ---
-	store2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore (reopen): %v", err)
-	}
-	defer store2.Close()
+	store2 := openTestStoreAt(t, dsn)
 	var sup int
 	var evid string
 	if err := store2.db.QueryRow(`SELECT multibyte_sup, COALESCE(multibyte_evidence,'') FROM nodes WHERE public_key='dd44'`).Scan(&sup, &evid); err != nil {
@@ -209,20 +195,11 @@ func TestRunMultibyteCapPersist_RoundTrip(t *testing.T) {
 // truncated / wrong-version — RunMultibyteCapPersist error vs.
 // silent-skip behavior is unspecified by any test."
 func TestRunMultibyteCapPersist_MalformedSnapshot(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
-	// Write malformed JSON directly to the snapshot path.
-	if err := mbcapqueue.EnsureDir(dbPath); err != nil {
-		t.Fatalf("EnsureDir: %v", err)
-	}
-	if err := os.WriteFile(mbcapqueue.SnapshotPath(dbPath), []byte("not-json{{{garbage"), 0o644); err != nil {
-		t.Fatalf("write malformed: %v", err)
+	// Store malformed JSON as the snapshot's entries.
+	if err := handoff.PublishMbcap(store.db, time.Now(), []byte("not-json{{{garbage")); err != nil {
+		t.Fatalf("publish malformed: %v", err)
 	}
 
 	// Capture log output to assert the warning is emitted.
@@ -246,66 +223,6 @@ func TestRunMultibyteCapPersist_MalformedSnapshot(t *testing.T) {
 	}
 }
 
-// TestRunMultibyteCapPersist_MissingSchemaColumns verifies the persist
-// path is a clean no-op on a legacy DB that doesn't yet have the
-// multibyte_sup / multibyte_evidence columns. Currently the persist
-// would fail at tx.Prepare with a SQL error; the audit requires it
-// skip cleanly instead.
-//
-// We simulate a legacy DB by DROPping the columns post-migration
-// (SQLite ≥ 3.35 supports ALTER TABLE DROP COLUMN).
-func TestRunMultibyteCapPersist_MissingSchemaColumns(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
-
-	// Drop the multibyte columns from both tables to simulate a legacy DB.
-	for _, stmt := range []string{
-		`ALTER TABLE nodes DROP COLUMN multibyte_sup`,
-		`ALTER TABLE nodes DROP COLUMN multibyte_evidence`,
-		`ALTER TABLE inactive_nodes DROP COLUMN multibyte_sup`,
-		`ALTER TABLE inactive_nodes DROP COLUMN multibyte_evidence`,
-	} {
-		if _, err := store.db.Exec(stmt); err != nil {
-			t.Fatalf("simulate legacy DB (%q): %v", stmt, err)
-		}
-	}
-	// Confirm columns are gone.
-	if columnExists(t, store.db, "nodes", "multibyte_sup") {
-		t.Fatalf("setup failed: nodes.multibyte_sup still present after DROP")
-	}
-
-	snap := mbcapqueue.Snapshot{Entries: []mbcapqueue.Entry{
-		{PublicKey: "ff66", Status: "confirmed", Evidence: "advert"},
-	}}
-	if err := mbcapqueue.WriteSnapshot(dbPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
-
-	logBuf := captureLogs(t)
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("RunMultibyteCapPersist panicked on legacy DB: %v", r)
-		}
-	}()
-	stats, err := store.RunMultibyteCapPersist()
-	if err != nil {
-		t.Errorf("RunMultibyteCapPersist on legacy DB returned error %v; expected clean skip", err)
-	}
-	if stats.UpdatedActive != 0 || stats.UpdatedInactive != 0 {
-		t.Errorf("expected zero writes on legacy DB, got %+v", stats)
-	}
-	// Must explicitly detect + log the skip — otherwise the "clean skip"
-	// is silent UPDATE-affected-zero accident, not defensive code.
-	if !logContains(logBuf, "legacy") && !logContains(logBuf, "schema") && !logContains(logBuf, "multibyte_sup") {
-		t.Errorf("expected explicit log on missing schema columns; got: %s", logBuf.String())
-	}
-}
-
 // TestRunMultibyteCapPersist_PreservesConfirmedOnUnknown is the
 // data-destruction guard the PR claims to enforce: a snapshot Entry
 // with status="unknown" must NEVER overwrite an existing "confirmed"
@@ -313,13 +230,7 @@ func TestRunMultibyteCapPersist_MissingSchemaColumns(t *testing.T) {
 // `if sup == 0 { continue }` guard in multibyte_persist.go — this
 // test must fail.
 func TestRunMultibyteCapPersist_PreservesConfirmedOnUnknown(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Seed a confirmed active node and a suspected inactive node.
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name, role, last_seen, multibyte_sup, multibyte_evidence)
@@ -336,9 +247,7 @@ func TestRunMultibyteCapPersist_PreservesConfirmedOnUnknown(t *testing.T) {
 		{PublicKey: "gg77", Status: "unknown"},
 		{PublicKey: "hh88", Status: "unknown"},
 	}}
-	if err := mbcapqueue.WriteSnapshot(dbPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
+	publishMbcap(t, store, snap)
 
 	stats, err := store.RunMultibyteCapPersist()
 	if err != nil {

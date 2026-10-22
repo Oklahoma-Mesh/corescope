@@ -1,10 +1,7 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -57,25 +54,11 @@ func assertObserverStringsShared(t *testing.T, store *PacketStore, wantObs int) 
 
 func openInternTestStore(t *testing.T, numTx int) *PacketStore {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "intern.db")
-	createTestDBAt(t, dbPath, numTx)
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	// The shared fixture leaves observers empty; give each an IATA code so
-	// the loaders read one for every observation.
-	conn, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(`INSERT INTO observers (id, name, iata) SELECT DISTINCT observer_id, observer_name, 'EDI' FROM observations`); err != nil {
-		t.Fatalf("fixture observers: %v", err)
-	}
-	conn.Close()
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
+	f := createTestDBAt(t, numTx)
+	// The shared fixture's observer has no IATA code; give it one so the
+	// loaders read one for every observation.
+	f.exec(t, `UPDATE observers SET iata = 'EDI'`)
+	db := f.open(t)
 	return NewPacketStore(db, &PacketStoreConfig{})
 }
 

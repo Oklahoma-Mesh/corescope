@@ -24,13 +24,7 @@ import (
 func TestHotStartup_loadChunk_IndexSliceConsistency(t *testing.T) {
 	// 10 recent + 1200 old: 1200 > 2 * mergeBatchSize(500) so the merge
 	// spans 3 batches, widening the inconsistency window for the reader.
-	dbPath := createTestDBWithAgedPackets(t, 10, 1200)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 1200).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,

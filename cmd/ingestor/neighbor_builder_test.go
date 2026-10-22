@@ -1,7 +1,6 @@
 package main
 
 import (
-	"path/filepath"
 	"testing"
 
 	"github.com/meshcore-analyzer/packetpath"
@@ -15,17 +14,9 @@ import (
 // uniquely resolves to a known node, then assert the builder writes
 // the expected edge.
 func TestNeighborEdgesBuilderUpsertsFromObservations(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "build.db")
-
-	// Open via the ingestor's normal opener so applySchema and
-	// dbschema.Apply both run (the builder requires neighbor_edges +
+	// Open via the ingestor's normal opener so the schema is created (the builder requires neighbor_edges +
 	// observers.iata etc.).
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Seed two nodes whose pubkey prefixes will be used as hops.
 	if _, err := store.db.Exec(
@@ -43,27 +34,26 @@ func TestNeighborEdgesBuilderUpsertsFromObservations(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
 
 	// Insert one ADVERT transmission with from_pubkey = aaaaa…
-	res, err := store.db.Exec(
+	var txID int64
+	if err := store.db.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		"", "h1", "2026-01-01T00:00:00Z", 0, payloadADVERT, 0, "{}", "aaaaaaaaaa",
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
-	txID, _ := res.LastInsertId()
 
 	// Insert one observation whose path[0] = "bb" (2-hex prefix unique
 	// to bbbbb… in the nodes table). Expected edge: a↔b.
 	if _, err := store.db.Exec(
 		`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp) VALUES (?, ?, ?, ?)`,
-		txID, obsRowid, `["bb"]`, int64(1735689600),
+		txID, obsIdx, `["bb"]`, int64(1735689600),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -94,14 +84,7 @@ func TestNeighborEdgesBuilderUpsertsFromObservations(t *testing.T) {
 // see db.go's #1143 comment). The builder must fall back to parsing
 // decoded_json for ANON_REQ, exactly as it already does for ADVERT.
 func TestNeighborEdgesBuilderUpsertsFromAnonReqEphemeralPubKey(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "build.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(
 		`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`,
@@ -117,27 +100,26 @@ func TestNeighborEdgesBuilderUpsertsFromAnonReqEphemeralPubKey(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
 
 	// ANON_REQ transmission: from_pubkey left NULL (as real ingest does —
 	// only ADVERT populates it at write time), sender identity carried in
 	// decoded_json.ephemeralPubKey instead.
-	res, err := store.db.Exec(
+	var txID int64
+	if err := store.db.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		"", "h2", "2026-01-01T00:00:00Z", 0, payloadAnonReq, 0, `{"ephemeralPubKey":"aaaaaaaaaa"}`,
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
-	txID, _ := res.LastInsertId()
 
 	if _, err := store.db.Exec(
 		`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp) VALUES (?, ?, ?, ?)`,
-		txID, obsRowid, `["bb"]`, int64(1735689600),
+		txID, obsIdx, `["bb"]`, int64(1735689600),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -166,14 +148,7 @@ func TestNeighborEdgesBuilderUpsertsFromAnonReqEphemeralPubKey(t *testing.T) {
 // not a full pubkey, and was explicitly rejected as an edge source in the
 // #1777 discussion (collision odds ~1/256).
 func TestNeighborEdgesBuilderExcludesOtherNonAdvertTypes(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "build.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(
 		`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`,
@@ -189,25 +164,24 @@ func TestNeighborEdgesBuilderExcludesOtherNonAdvertTypes(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
 
 	const payloadREQ = 2
-	res, err := store.db.Exec(
+	var txID int64
+	if err := store.db.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		"", "h3", "2026-01-01T00:00:00Z", 0, payloadREQ, 0, "{}", "aaaaaaaaaa",
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
-	txID, _ := res.LastInsertId()
 
 	if _, err := store.db.Exec(
 		`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp) VALUES (?, ?, ?, ?)`,
-		txID, obsRowid, `["bb"]`, int64(1735689600),
+		txID, obsIdx, `["bb"]`, int64(1735689600),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -249,22 +223,21 @@ func seedTrustFixture(t *testing.T, store *Store, hop string) {
 	if _, err := store.db.Exec(`INSERT INTO observers (id, name) VALUES (?, ?)`, "obs-1", "observer-1"); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
-	res, err := store.db.Exec(
+	var txID int64
+	if err := store.db.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		"", "h1", "2026-01-01T00:00:00Z", 0, payloadADVERT, 0, "{}", "aaaaaaaaaa",
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
-	txID, _ := res.LastInsertId()
 	if _, err := store.db.Exec(
 		`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp) VALUES (?, ?, ?, ?)`,
-		txID, obsRowid, `["`+hop+`"]`, int64(1735689600),
+		txID, obsIdx, `["`+hop+`"]`, int64(1735689600),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -279,11 +252,7 @@ func seedTrustFixture(t *testing.T, store *Store, hop string) {
 // one byte) a later-joining repeater sharing that byte turns today's
 // "unique" resolution into a wrong edge.
 func TestNeighborEdgesBuilderPathTrustExcludesOneByte(t *testing.T) {
-	store, err := OpenStore(filepath.Join(t.TempDir(), "trust1.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 	seedTrustFixture(t, store, "bb")
 
 	// Pass the threshold explicitly rather than leaning on the package default.
@@ -311,11 +280,7 @@ func TestNeighborEdgesBuilderPathTrustExcludesOneByte(t *testing.T) {
 // so the threshold narrows the evidence base rather than disabling the
 // builder.
 func TestNeighborEdgesBuilderPathTrustAllowsTwoByte(t *testing.T) {
-	store, err := OpenStore(filepath.Join(t.TempDir(), "trust2.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 	seedTrustFixture(t, store, "bbbb")
 
 	if _, err := store.buildAndPersistNeighborEdges(nil); err != nil {
@@ -337,11 +302,7 @@ func TestNeighborEdgesBuilderPathTrustAllowsTwoByte(t *testing.T) {
 // with direction 'tx' is the observer's own radio transmitting, not a
 // reception, so it must not produce an edge.
 func TestNeighborEdgesBuilderSkipsOwnTransmissions(t *testing.T) {
-	store, err := OpenStore(filepath.Join(t.TempDir(), "tx.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(
 		`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`,
@@ -353,22 +314,21 @@ func TestNeighborEdgesBuilderSkipsOwnTransmissions(t *testing.T) {
 	if _, err := store.db.Exec(`INSERT INTO observers (id, name) VALUES (?, ?)`, "obs-1", "observer-1"); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
-	res, err := store.db.Exec(
+	var txID int64
+	if err := store.db.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		"", "h-tx", "2026-01-01T00:00:00Z", 0, payloadADVERT, 0, "{}", "aaaaaaaaaa",
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
-	txID, _ := res.LastInsertId()
 	if _, err := store.db.Exec(
 		`INSERT INTO observations (transmission_id, observer_idx, direction, path_json, timestamp) VALUES (?, ?, 'tx', ?, ?)`,
-		txID, obsRowid, `["bb"]`, int64(1735689600),
+		txID, obsIdx, `["bb"]`, int64(1735689600),
 	); err != nil {
 		t.Fatal(err)
 	}

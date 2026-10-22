@@ -4,8 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -15,32 +13,11 @@ import (
 	"github.com/meshcore-analyzer/packetpath"
 )
 
-func tempDBPath(t *testing.T) string {
-	t.Helper()
-	dir := filepath.Join(".", "testdata")
-	os.MkdirAll(dir, 0o755)
-	p := filepath.Join(dir, t.Name()+".db")
-	// Clean up any previous test DB
-	os.Remove(p)
-	os.Remove(p + "-wal")
-	os.Remove(p + "-shm")
-	t.Cleanup(func() {
-		os.Remove(p)
-		os.Remove(p + "-wal")
-		os.Remove(p + "-shm")
-	})
-	return p
-}
-
 func TestOpenStore(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Verify tables exist
-	rows, err := s.db.Query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+	rows, err := s.db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,24 +43,10 @@ func TestOpenStore(t *testing.T) {
 			t.Errorf("missing table %s, got %v", e, tables)
 		}
 	}
-
-	// Verify packets_v view exists
-	var viewCount int
-	err = s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='packets_v'").Scan(&viewCount)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if viewCount != 1 {
-		t.Error("packets_v view not created")
-	}
 }
 
 func TestInsertTransmission(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	snr := 5.5
 	rssi := -100.0
@@ -128,60 +91,8 @@ func TestInsertTransmission(t *testing.T) {
 	}
 }
 
-func TestPacketsViewQueryable(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	// Insert observer so the LEFT JOIN resolves
-	if err := s.UpsertObserver("obs1", "TestObserver", "SJC", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	snr := 3.5
-	rssi := -95.0
-	data := &PacketData{
-		RawHex:      "AABB",
-		Timestamp:   "2026-01-01T00:00:00Z",
-		ObserverID:  "obs1",
-		Hash:        "viewtesthash",
-		RouteType:   1,
-		PayloadType: 4,
-		PathJSON:    "[]",
-		DecodedJSON: `{"type":"ADVERT"}`,
-		SNR:         &snr,
-		RSSI:        &rssi,
-	}
-	if _, err := s.InsertTransmission(data); err != nil {
-		t.Fatal(err)
-	}
-
-	// Query through packets_v — the view the Go server relies on
-	var obsID, obsName sql.NullString
-	var hash string
-	err = s.db.QueryRow("SELECT observer_id, observer_name, hash FROM packets_v LIMIT 1").Scan(&obsID, &obsName, &hash)
-	if err != nil {
-		t.Fatalf("packets_v query failed: %v", err)
-	}
-	if hash != "viewtesthash" {
-		t.Errorf("hash=%s, want viewtesthash", hash)
-	}
-	if !obsID.Valid || obsID.String != "obs1" {
-		t.Errorf("observer_id=%v, want obs1", obsID)
-	}
-	if !obsName.Valid || obsName.String != "TestObserver" {
-		t.Errorf("observer_name=%v, want TestObserver", obsName)
-	}
-}
-
 func TestUpsertNode(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	lat := 37.0
 	lon := -122.0
@@ -216,11 +127,7 @@ func TestUpsertNode(t *testing.T) {
 }
 
 func TestUpsertObserver(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	if err := s.UpsertObserver("obs1", "Observer1", " sjc ", nil); err != nil {
 		t.Fatal(err)
@@ -237,11 +144,7 @@ func TestUpsertObserver(t *testing.T) {
 }
 
 func TestUpsertObserverWithMeta(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	battery := 3500
 	uptime := int64(86400)
@@ -269,7 +172,7 @@ func TestUpsertObserverWithMeta(t *testing.T) {
 	var uptimeSecs int64
 	var noiseFloor float64
 	var gotModel, gotFirmware, gotClientVersion, gotRadio string
-	err = s.db.QueryRow("SELECT model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor FROM observers WHERE id = 'obs1'").
+	err := s.db.QueryRow("SELECT model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor FROM observers WHERE id = 'obs1'").
 		Scan(&gotModel, &gotFirmware, &gotClientVersion, &gotRadio, &batteryMv, &uptimeSecs, &noiseFloor)
 	if err != nil {
 		t.Fatal(err)
@@ -296,27 +199,24 @@ func TestUpsertObserverWithMeta(t *testing.T) {
 		t.Errorf("noise_floor=%f, want -115.5", noiseFloor)
 	}
 
-	// Verify typeof returns correct SQLite types
+	// The columns hold numbers, not text: the integers as integers and the
+	// noise floor with its fraction.
 	var typBattery, typUptime, typNoise string
-	s.db.QueryRow("SELECT typeof(battery_mv), typeof(uptime_secs), typeof(noise_floor) FROM observers WHERE id = 'obs1'").
+	s.db.QueryRow("SELECT pg_typeof(battery_mv)::text, pg_typeof(uptime_secs)::text, pg_typeof(noise_floor)::text FROM observers WHERE id = 'obs1'").
 		Scan(&typBattery, &typUptime, &typNoise)
 	if typBattery != "integer" {
-		t.Errorf("typeof(battery_mv)=%s, want integer", typBattery)
+		t.Errorf("pg_typeof(battery_mv)=%s, want integer", typBattery)
 	}
 	if typUptime != "integer" {
-		t.Errorf("typeof(uptime_secs)=%s, want integer", typUptime)
+		t.Errorf("pg_typeof(uptime_secs)=%s, want integer", typUptime)
 	}
-	if typNoise != "real" {
-		t.Errorf("typeof(noise_floor)=%s, want real", typNoise)
+	if typNoise != "double precision" {
+		t.Errorf("pg_typeof(noise_floor)=%s, want double precision", typNoise)
 	}
 }
 
 func TestUpsertObserverMetaPreservesExisting(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// First upsert with metadata
 	battery := 3500
@@ -453,44 +353,23 @@ func TestExtractObserverMeta(t *testing.T) {
 }
 
 func TestSchemaNoiseFloorIsReal(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
-	// Check column type affinity via PRAGMA
-	rows, err := s.db.Query("PRAGMA table_info(observers)")
-	if err != nil {
-		t.Fatal(err)
+	// Check the declared column types.
+	cols := tableColumns(t, s.db, "observers")
+	if typ := cols["noise_floor"]; typ != "double precision" {
+		t.Errorf("noise_floor column type=%s, want double precision", typ)
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var cid int
-		var colName, colType string
-		var notNull, pk int
-		var dflt interface{}
-		if rows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk) == nil {
-			if colName == "noise_floor" && colType != "REAL" {
-				t.Errorf("noise_floor column type=%s, want REAL", colType)
-			}
-			if colName == "battery_mv" && colType != "INTEGER" {
-				t.Errorf("battery_mv column type=%s, want INTEGER", colType)
-			}
-			if colName == "uptime_secs" && colType != "INTEGER" {
-				t.Errorf("uptime_secs column type=%s, want INTEGER", colType)
-			}
-		}
+	if typ := cols["battery_mv"]; typ != "integer" {
+		t.Errorf("battery_mv column type=%s, want integer", typ)
+	}
+	if typ := cols["uptime_secs"]; typ != "integer" {
+		t.Errorf("uptime_secs column type=%s, want integer", typ)
 	}
 }
 
 func TestInsertTransmissionWithObserver(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Insert observer first
 	if err := s.UpsertObserver("obs1", "Observer1", "SJC", nil); err != nil {
@@ -522,11 +401,7 @@ func TestInsertTransmissionWithObserver(t *testing.T) {
 // #463: Verify that inserting a packet updates the observer's last_seen,
 // so low-traffic observers don't incorrectly appear offline.
 func TestInsertTransmissionUpdatesObserverLastSeen(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Insert observer with an old last_seen
 	if err := s.UpsertObserver("obs1", "Observer1", "SJC", nil); err != nil {
@@ -578,11 +453,7 @@ func TestInsertTransmissionUpdatesObserverLastSeen(t *testing.T) {
 }
 
 func TestLastPacketAtUpdatedOnPacketOnly(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Insert observer via status path — last_packet_at should be NULL
 	if err := s.UpsertObserver("obs1", "Observer1", "SJC", nil); err != nil {
@@ -641,11 +512,7 @@ func TestLastPacketAtUpdatedOnPacketOnly(t *testing.T) {
 }
 
 func TestEndToEndIngest(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Simulate full pipeline: decode + insert
 	rawHex := "120046D62DE27D4C5194D7821FC5A34A45565DCC2537B300B9AB6275255CEFB65D840CE5C169C94C9AED39E8BCB6CB6EB0335497A198B33A1A610CD3B03D8DCFC160900E5244280323EE0B44CACAB8F02B5B38B91CFA18BD067B0B5E63E94CFC85F758A8530B9240933402E0E6B8F84D5252322D52"
@@ -687,18 +554,14 @@ func TestEndToEndIngest(t *testing.T) {
 }
 
 func TestInsertTransmissionEmptyHash(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	data := &PacketData{
 		RawHex:    "0A00",
 		Timestamp: "2026-03-25T00:00:00Z",
 		Hash:      "", // empty hash → should return nil
 	}
-	_, err = s.InsertTransmission(data)
+	_, err := s.InsertTransmission(data)
 	if err != nil {
 		t.Errorf("empty hash should return nil, got %v", err)
 	}
@@ -711,11 +574,7 @@ func TestInsertTransmissionEmptyHash(t *testing.T) {
 }
 
 func TestInsertTransmissionEmptyTimestamp(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	data := &PacketData{
 		RawHex:    "0A00D69F",
@@ -723,7 +582,7 @@ func TestInsertTransmissionEmptyTimestamp(t *testing.T) {
 		Hash:      "emptyts123456789",
 		RouteType: 2,
 	}
-	_, err = s.InsertTransmission(data)
+	_, err := s.InsertTransmission(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,11 +595,7 @@ func TestInsertTransmissionEmptyTimestamp(t *testing.T) {
 }
 
 func TestInsertTransmissionEarlierFirstSeen(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Insert with later timestamp
 	data := &PacketData{
@@ -772,11 +627,7 @@ func TestInsertTransmissionEarlierFirstSeen(t *testing.T) {
 }
 
 func TestInsertTransmissionLaterFirstSeenNotUpdated(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	data := &PacketData{
 		RawHex:    "0A00D69F",
@@ -807,11 +658,7 @@ func TestInsertTransmissionLaterFirstSeenNotUpdated(t *testing.T) {
 }
 
 func TestInsertTransmissionNilSNRRSSI(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	data := &PacketData{
 		RawHex:    "0A00D69F",
@@ -821,7 +668,7 @@ func TestInsertTransmissionNilSNRRSSI(t *testing.T) {
 		SNR:       nil,
 		RSSI:      nil,
 	}
-	_, err = s.InsertTransmission(data)
+	_, err := s.InsertTransmission(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -926,11 +773,7 @@ func TestBuildPacketDataNilSNRRSSI(t *testing.T) {
 }
 
 func TestUpsertNodeEmptyLastSeen(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	lat := 37.0
 	lon := -122.0
@@ -947,20 +790,13 @@ func TestUpsertNodeEmptyLastSeen(t *testing.T) {
 }
 
 func TestOpenStoreTwice(t *testing.T) {
-	// Opening same DB twice tests the "observations already exists" path in applySchema
-	path := tempDBPath(t)
-	s1, err := OpenStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Opening the same database twice applies the schema over existing tables
+	dsn := testStoreDSN(t)
+	s1 := openTestStoreAt(t, dsn)
 	s1.Close()
 
 	// Second open — observations table already exists
-	s2, err := OpenStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
+	s2 := openTestStoreAt(t, dsn)
 
 	// Verify it still works
 	var count int
@@ -971,11 +807,7 @@ func TestOpenStoreTwice(t *testing.T) {
 }
 
 func TestInsertTransmissionDedupObservation(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// First insert
 	data := &PacketData{
@@ -997,83 +829,37 @@ func TestInsertTransmissionDedupObservation(t *testing.T) {
 
 	var count int
 	s.db.QueryRow("SELECT COUNT(*) FROM observations").Scan(&count)
-	// Should have 2 observations (no observer_idx means both have NULL)
-	// Actually INSERT OR IGNORE — may be 1 due to dedup index
+	// No observer_idx means both rows have NULL there, so the dedup index
+	// may or may not merge them
 	if count < 1 {
 		t.Errorf("should have at least 1 observation, got %d", count)
 	}
 }
 
 func TestSchemaCompatibility(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Verify column names match what Node.js expects
 	expectedTxCols := []string{"id", "raw_hex", "hash", "first_seen", "route_type", "payload_type", "payload_version", "decoded_json", "created_at"}
-	rows, _ := s.db.Query("PRAGMA table_info(transmissions)")
-	var txCols []string
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull int
-		var dflt *string
-		var pk int
-		rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk)
-		txCols = append(txCols, name)
-	}
-	rows.Close()
-
+	txCols := tableColumns(t, s.db, "transmissions")
 	for _, e := range expectedTxCols {
-		found := false
-		for _, c := range txCols {
-			if c == e {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, ok := txCols[e]; !ok {
 			t.Errorf("transmissions missing column %s, got %v", e, txCols)
 		}
 	}
 
 	// Verify observations columns
 	expectedObsCols := []string{"id", "transmission_id", "observer_idx", "direction", "snr", "rssi", "score", "path_json", "timestamp"}
-	rows, _ = s.db.Query("PRAGMA table_info(observations)")
-	var obsCols []string
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull int
-		var dflt *string
-		var pk int
-		rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk)
-		obsCols = append(obsCols, name)
-	}
-	rows.Close()
-
+	obsCols := tableColumns(t, s.db, "observations")
 	for _, e := range expectedObsCols {
-		found := false
-		for _, c := range obsCols {
-			if c == e {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, ok := obsCols[e]; !ok {
 			t.Errorf("observations missing column %s, got %v", e, obsCols)
 		}
 	}
 }
 
 func TestConcurrentWrites(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Pre-create an observer for observer_idx resolution
 	if err := s.UpsertObserver("obs1", "Observer1", "SJC", nil); err != nil {
@@ -1167,11 +953,7 @@ func TestConcurrentWrites(t *testing.T) {
 }
 
 func TestDBStats(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Initial stats should be zero
 	if s.Stats.TransmissionsInserted.Load() != 0 {
@@ -1231,11 +1013,7 @@ func TestDBStats(t *testing.T) {
 }
 
 func TestLoadTestThroughput(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Pre-create observer
 	if err := s.UpsertObserver("obs1", "Observer1", "SJC", nil); err != nil {
@@ -1249,7 +1027,6 @@ func TestLoadTestThroughput(t *testing.T) {
 	// Simulate full pipeline: InsertTransmission + UpsertNode + UpsertObserver + IncrementAdvertCount
 	// This matches the real handleMessage write pattern for ADVERT packets
 	latencies := make([]time.Duration, totalMessages)
-	var busyErrors atomic.Int64
 	var totalErrors atomic.Int64
 	errCh := make(chan error, totalMessages)
 	done := make(chan struct{})
@@ -1282,9 +1059,6 @@ func TestLoadTestThroughput(t *testing.T) {
 				_, err := s.InsertTransmission(data)
 				if err != nil {
 					totalErrors.Add(1)
-					if strings.Contains(err.Error(), "database is locked") || strings.Contains(err.Error(), "SQLITE_BUSY") {
-						busyErrors.Add(1)
-					}
 					errCh <- err
 					continue
 				}
@@ -1294,9 +1068,6 @@ func TestLoadTestThroughput(t *testing.T) {
 				pubKey := fmt.Sprintf("node_%04d_%04d____", gIdx, i)
 				if err := s.UpsertNode(pubKey[:16], "Node", "repeater", &lat, &lon, data.Timestamp); err != nil {
 					totalErrors.Add(1)
-					if strings.Contains(err.Error(), "locked") || strings.Contains(err.Error(), "BUSY") {
-						busyErrors.Add(1)
-					}
 				}
 
 				if err := s.IncrementAdvertCount(pubKey[:16]); err != nil {
@@ -1306,9 +1077,6 @@ func TestLoadTestThroughput(t *testing.T) {
 				obsID := fmt.Sprintf("obs_%04d_%04d_____", gIdx, i)
 				if err := s.UpsertObserver(obsID[:16], "Obs", "SJC", nil); err != nil {
 					totalErrors.Add(1)
-					if strings.Contains(err.Error(), "locked") || strings.Contains(err.Error(), "BUSY") {
-						busyErrors.Add(1)
-					}
 				}
 
 				latencies[idx] = time.Since(msgStart)
@@ -1345,7 +1113,6 @@ func TestLoadTestThroughput(t *testing.T) {
 	t.Logf("Latency p50:  %s", p50.Round(time.Microsecond))
 	t.Logf("Latency p95:  %s", p95.Round(time.Microsecond))
 	t.Logf("Latency p99:  %s", p99.Round(time.Microsecond))
-	t.Logf("SQLITE_BUSY:  %d", busyErrors.Load())
 	t.Logf("Total errors: %d", totalErrors.Load())
 	t.Logf("Stats: tx=%d dupes=%d obs=%d nodes=%d observers=%d write_err=%d",
 		s.Stats.TransmissionsInserted.Load(),
@@ -1357,9 +1124,6 @@ func TestLoadTestThroughput(t *testing.T) {
 	)
 
 	// Hard assertions
-	if busyErrors.Load() > 0 {
-		t.Errorf("SQLITE_BUSY errors: %d (expected 0)", busyErrors.Load())
-	}
 	if totalErrors.Load() > 0 {
 		t.Errorf("Total errors: %d (expected 0)", totalErrors.Load())
 	}
@@ -1372,11 +1136,7 @@ func TestLoadTestThroughput(t *testing.T) {
 }
 
 func TestUpdateNodeTelemetry(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	lat := 37.0
 	lon := -122.0
@@ -1392,7 +1152,7 @@ func TestUpdateNodeTelemetry(t *testing.T) {
 
 	var bv int
 	var tc float64
-	err = s.db.QueryRow("SELECT battery_mv, temperature_c FROM nodes WHERE public_key = 'telem1'").Scan(&bv, &tc)
+	err := s.db.QueryRow("SELECT battery_mv, temperature_c FROM nodes WHERE public_key = 'telem1'").Scan(&bv, &tc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1416,30 +1176,6 @@ func TestUpdateNodeTelemetry(t *testing.T) {
 	}
 	if tc != -5.0 {
 		t.Errorf("temperature_c after update=%f, want -5.0", tc)
-	}
-}
-
-func TestTelemetryMigrationAddsColumns(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	_, err = s.db.Exec("SELECT battery_mv, temperature_c FROM nodes LIMIT 1")
-	if err != nil {
-		t.Errorf("nodes table should have battery_mv and temperature_c columns: %v", err)
-	}
-
-	_, err = s.db.Exec("SELECT battery_mv, temperature_c FROM inactive_nodes LIMIT 1")
-	if err != nil {
-		t.Errorf("inactive_nodes table should have battery_mv and temperature_c columns: %v", err)
-	}
-
-	var count int
-	s.db.QueryRow("SELECT COUNT(*) FROM _migrations WHERE name = 'node_telemetry_v1'").Scan(&count)
-	if count != 1 {
-		t.Errorf("migration node_telemetry_v1 should be recorded, count=%d", count)
 	}
 }
 
@@ -1587,120 +1323,6 @@ func TestExtractObserverMetaNestedNilSkipsTopLevel(t *testing.T) {
 	}
 }
 
-func TestObsTimestampIndexMigration(t *testing.T) {
-	// Case 1: new DB — OpenStore should create idx_observations_timestamp as part
-	// of the observations table schema.
-	t.Run("NewDB", func(t *testing.T) {
-		s, err := OpenStore(tempDBPath(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-
-		var count int
-		err = s.db.QueryRow(
-			"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_observations_timestamp'",
-		).Scan(&count)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if count != 1 {
-			t.Error("idx_observations_timestamp should exist on a new DB")
-		}
-
-		var migCount int
-		err = s.db.QueryRow(
-			"SELECT COUNT(*) FROM _migrations WHERE name='obs_timestamp_index_v1'",
-		).Scan(&migCount)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// On a new DB the index is created inline (not via migration), so the
-		// migration row may or may not be recorded — just verify the index exists.
-		_ = migCount
-	})
-
-	// Case 2: existing DB that has the observations table but lacks the index
-	// and lacks the _migrations entry — simulates an older installation.
-	t.Run("MigrationPath", func(t *testing.T) {
-		path := tempDBPath(t)
-
-		// Build a bare-bones DB that mimics an old installation:
-		// observations table exists but idx_observations_timestamp does NOT.
-		db, err := sql.Open("sqlite3", path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = db.Exec(`
-			CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY);
-			CREATE TABLE IF NOT EXISTS transmissions (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				raw_hex TEXT NOT NULL,
-				hash TEXT NOT NULL UNIQUE,
-				first_seen TEXT NOT NULL,
-				route_type INTEGER,
-				payload_type INTEGER,
-				payload_version INTEGER,
-				decoded_json TEXT,
-				created_at TEXT DEFAULT (datetime('now'))
-			);
-			CREATE TABLE IF NOT EXISTS observations (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-				observer_idx INTEGER,
-				direction TEXT,
-				snr REAL,
-				rssi REAL,
-				score INTEGER,
-				path_json TEXT,
-				timestamp INTEGER NOT NULL
-			);
-		`)
-		if err != nil {
-			db.Close()
-			t.Fatal(err)
-		}
-		// Confirm the index is absent before OpenStore runs.
-		var preCount int
-		db.QueryRow(
-			"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_observations_timestamp'",
-		).Scan(&preCount)
-		db.Close()
-		if preCount != 0 {
-			t.Fatalf("pre-condition failed: idx_observations_timestamp should not exist yet, got count=%d", preCount)
-		}
-
-		// Now open via OpenStore — the migration should add the index.
-		s, err := OpenStore(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-
-		var idxCount int
-		err = s.db.QueryRow(
-			"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_observations_timestamp'",
-		).Scan(&idxCount)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if idxCount != 1 {
-			t.Error("idx_observations_timestamp should exist after migration on old DB")
-		}
-
-		var migCount int
-		err = s.db.QueryRow(
-			"SELECT COUNT(*) FROM _migrations WHERE name='obs_timestamp_index_v1'",
-		).Scan(&migCount)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if migCount != 1 {
-			t.Errorf("migration obs_timestamp_index_v1 should be recorded, got count=%d", migCount)
-		}
-	})
-}
-
 func TestBuildPacketDataScoreAndDirection(t *testing.T) {
 	rawHex := "0A00D69FD7A5A7475DB07337749AE61FA53A4788E976"
 	decoded, err := DecodePacket(rawHex, nil, false)
@@ -1739,13 +1361,11 @@ func TestBuildPacketDataNilScoreDirection(t *testing.T) {
 }
 
 func TestInsertTransmissionWithScoreAndDirection(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
-	score := 7.5
+	// observations.score is INTEGER (the server reads it as an int); 7.5 only
+	// round-tripped through SQLite's type affinity, so the score is whole here.
+	score := 7.0
 	dir := "outgoing"
 	data := &PacketData{
 		RawHex:    "AABB",
@@ -1776,8 +1396,8 @@ func TestInsertTransmissionWithScoreAndDirection(t *testing.T) {
 	if !gotDir.Valid || gotDir.String != "outgoing" {
 		t.Errorf("direction=%v, want outgoing", gotDir)
 	}
-	if !gotScore.Valid || gotScore.Float64 != 7.5 {
-		t.Errorf("score=%v, want 7.5", gotScore)
+	if !gotScore.Valid || gotScore.Float64 != 7 {
+		t.Errorf("score=%v, want 7", gotScore)
 	}
 }
 
@@ -1805,11 +1425,7 @@ func TestRoundToInterval(t *testing.T) {
 }
 
 func TestInsertMetrics(t *testing.T) {
-	store, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	nf := -112.5
 	txAir := 100
@@ -1849,16 +1465,12 @@ func TestInsertMetrics(t *testing.T) {
 }
 
 func TestInsertMetricsIdempotent(t *testing.T) {
-	store, err := OpenStoreWithInterval(tempDBPath(t), 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	nf := -110.0
 	data := &MetricsData{ObserverID: "obs1", NoiseFloor: &nf}
 
-	// Insert twice — should result in 1 row (INSERT OR REPLACE)
+	// Insert twice — should result in 1 row (the second replaces the first)
 	store.InsertMetrics(data)
 	nf2 := -108.0
 	data.NoiseFloor = &nf2
@@ -1879,11 +1491,7 @@ func TestInsertMetricsIdempotent(t *testing.T) {
 }
 
 func TestInsertMetricsNullFields(t *testing.T) {
-	store, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	nf := -115.0
 	data := &MetricsData{
@@ -1908,11 +1516,7 @@ func TestInsertMetricsNullFields(t *testing.T) {
 }
 
 func TestPruneOldMetrics(t *testing.T) {
-	store, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Insert old and new metrics directly
 	oldTs := time.Now().UTC().AddDate(0, 0, -40).Format(time.RFC3339)
@@ -1966,7 +1570,7 @@ func TestExtractObserverMetaNewFields(t *testing.T) {
 // received twice — first without SNR, then with SNR — the SNR is filled in
 // rather than silently discarded. The unique dedup index is
 // (transmission_id, observer_idx, COALESCE(path_json, '')); observer_idx must
-// be non-NULL for the conflict to fire (SQLite treats NULL != NULL).
+// be non-NULL for the conflict to fire (NULLs never compare equal).
 //
 // (Blank line above is deliberate: gofmt's Go-1.19+ doc-comment formatter
 // rewrites a doubled straight-quote pair like '' into a single curly “ once
@@ -1975,11 +1579,7 @@ func TestExtractObserverMetaNewFields(t *testing.T) {
 // idx_observations_dedup CREATE UNIQUE INDEX statements elsewhere in this file.)
 
 func TestInsertObservationSNRFillIn(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Register the observer so observer_idx is non-NULL (required for dedup).
 	if err := s.UpsertObserver("pymc-obs1", "PyMC Observer", "SJC", nil); err != nil {
@@ -2058,11 +1658,7 @@ func TestInsertObservationSNRFillIn(t *testing.T) {
 // TestPerObservationRawHex verifies that two MQTT packets for the same hash
 // from different observers store distinct raw_hex per observation (#881).
 func TestPerObservationRawHex(t *testing.T) {
-	store, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Register two observers
 	store.UpsertObserver("obs-A", "Observer A", "", nil)
@@ -2111,7 +1707,7 @@ func TestPerObservationRawHex(t *testing.T) {
 	rows, err := store.db.Query(`
 		SELECT o.raw_hex, obs.id
 		FROM observations o
-		LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+		LEFT JOIN observers obs ON obs.idx = o.observer_idx
 		ORDER BY o.id ASC
 	`)
 	if err != nil {
@@ -2208,36 +1804,15 @@ func TestBuildPacketData_NonTracePathJSON(t *testing.T) {
 }
 
 func TestScopeNameMigration(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Verify column exists
-	rows, err := store.db.Query("PRAGMA table_info(transmissions)")
-	if err != nil {
-		t.Fatalf("PRAGMA: %v", err)
-	}
-	found := false
-	for rows.Next() {
-		var cid int
-		var colName, colType string
-		var notNull, pk int
-		var dflt interface{}
-		if err := rows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); err == nil && colName == "scope_name" {
-			found = true
-		}
-	}
-	rows.Close()
-	if !found {
+	if _, found := tableColumns(t, store.db, "transmissions")["scope_name"]; !found {
 		t.Fatal("scope_name column not found in transmissions")
 	}
 
 	// Verify column actually stores and retrieves values (NULL and non-NULL).
-	_, err = store.db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, scope_name)
+	_, err := store.db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, scope_name)
 		VALUES ('aabb', 'hash1', '2026-01-01T00:00:00Z', 0, 5, '#belgium')`)
 	if err != nil {
 		t.Fatalf("insert scoped row: %v", err)
@@ -2266,11 +1841,7 @@ func TestScopeNameMigration(t *testing.T) {
 }
 
 func TestTransportCodesStored(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	// Byte order matters: Code1 is the RAW wire hex of the two bytes,
 	// uppercased, with NO little-endian swap (decoder.go:954). Bytes AA BB
@@ -2464,16 +2035,11 @@ func TestBackfillTransportCodes_MultiBatchWithUndecodableRow(t *testing.T) {
 // branch of backfillTransportCodes to fail mid-run by closing the store's DB
 // connection out from under it (simulating a transient DB error), then verifies
 // (a) the guard row is absent afterward and (b) reopening a fresh Store on the
-// same file and running the backfill again still processes the row the failed
+// same database and running the backfill again still processes the row the failed
 // run never reached.
 func TestBackfillTransportCodes_ErrorWithholdsGuardRow(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	store1, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
+	dsn := testStoreDSN(t)
+	store1 := openTestStoreAt(t, dsn)
 
 	raw := "14" + "AABB" + "CCDD" + "00" + strings.Repeat("11", 32)
 	if _, err := store1.db.Exec(
@@ -2490,11 +2056,7 @@ func TestBackfillTransportCodes_ErrorWithholdsGuardRow(t *testing.T) {
 		t.Fatal("backfillTransportCodes on a closed store returned nil error, want non-nil")
 	}
 
-	store2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer store2.Close()
+	store2 := openTestStoreAt(t, dsn)
 
 	var done int
 	if err := store2.db.QueryRow(
@@ -2524,13 +2086,7 @@ func TestBackfillTransportCodes_ErrorWithholdsGuardRow(t *testing.T) {
 // --- Feature 3: default_scope column on nodes (#899) ---
 
 func TestUpdateNodeDefaultScope(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Insert a node into nodes and inactive_nodes so both tables can be updated.
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name) VALUES ('pk1', 'Node1')`); err != nil {
@@ -2590,189 +2146,6 @@ func TestUpdateNodeDefaultScope(t *testing.T) {
 
 // --- Issue #888: Backfill path_json from raw_hex ---
 
-func TestBackfillPathJsonFromRawHex(t *testing.T) {
-	dbPath := tempDBPath(t)
-	s, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Insert a transmission with payload_type != TRACE (e.g. 0x01)
-	// raw_hex: header 0x05 (route FLOOD, payload 0x01), path byte 0x42 (hash_size=2, count=2),
-	// hops: AABB, CCDD, then some payload bytes
-	rawHex := "0542AABBCCDD0000000000000000000000000000"
-	s.db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, payload_type) VALUES (?, 'h1', '2025-01-01T00:00:00Z', 1)`, rawHex)
-
-	// Insert observation with raw_hex but empty path_json
-	s.db.Exec(`INSERT INTO observations (transmission_id, timestamp, raw_hex, path_json) VALUES (1, 1000, ?, '[]')`, rawHex)
-	// Insert observation with raw_hex and NULL path_json
-	s.db.Exec(`INSERT INTO observations (transmission_id, timestamp, raw_hex, path_json) VALUES (1, 1001, ?, NULL)`, rawHex)
-	// Insert observation with existing path_json (should NOT be overwritten)
-	s.db.Exec(`INSERT INTO observations (transmission_id, timestamp, raw_hex, path_json) VALUES (1, 1002, ?, '["XX","YY"]')`, rawHex)
-
-	// Insert a TRACE transmission (payload_type = 0x09) — should be skipped
-	traceRaw := "2604302D0D2359FEE7B100000000006733D63367"
-	s.db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, payload_type) VALUES (?, 'h2', '2025-01-01T00:00:00Z', 9)`, traceRaw)
-	s.db.Exec(`INSERT INTO observations (transmission_id, timestamp, raw_hex, path_json) VALUES (2, 1003, ?, '[]')`, traceRaw)
-
-	// Remove the migration marker so it runs again on reopen
-	s.db.Exec(`DELETE FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'`)
-	s.Close()
-
-	// Reopen — backfill is now async, must trigger explicitly
-	s2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
-
-	// Trigger async backfill and wait for completion
-	s2.BackfillPathJSONAsync()
-	deadline := time.Now().Add(10 * time.Second)
-	var migCount int
-	for time.Now().Before(deadline) {
-		s2.db.QueryRow("SELECT COUNT(*) FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'").Scan(&migCount)
-		if migCount == 1 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if migCount != 1 {
-		t.Fatalf("migration not recorded")
-	}
-
-	// Row 1 (was '[]') is NOT re-processed by the backfill — '[]' means
-	// "already attempted, no hops" and is excluded by the WHERE to avoid the
-	// infinite-loop bug fixed in #1119. It must remain '[]'.
-	var pj1 string
-	s2.db.QueryRow("SELECT path_json FROM observations WHERE id = 1").Scan(&pj1)
-	if pj1 != "[]" {
-		t.Errorf("row 1 path_json = %q, want %q (must not re-process '[]' rows after #1119)", pj1, "[]")
-	}
-
-	// Row 2 (was NULL) should now have decoded hops
-	var pj2 string
-	s2.db.QueryRow("SELECT path_json FROM observations WHERE id = 2").Scan(&pj2)
-	if pj2 != `["AABB","CCDD"]` {
-		t.Errorf("row 2 path_json = %q, want %q", pj2, `["AABB","CCDD"]`)
-	}
-
-	// Row 3 (had existing data) should NOT be overwritten
-	var pj3 string
-	s2.db.QueryRow("SELECT path_json FROM observations WHERE id = 3").Scan(&pj3)
-	if pj3 != `["XX","YY"]` {
-		t.Errorf("row 3 path_json = %q, want %q (should not be overwritten)", pj3, `["XX","YY"]`)
-	}
-
-	// Row 4 (TRACE) should NOT be updated
-	var pj4 string
-	s2.db.QueryRow("SELECT path_json FROM observations WHERE id = 4").Scan(&pj4)
-	if pj4 != "[]" {
-		t.Errorf("row 4 (TRACE) path_json = %q, want %q (should be skipped)", pj4, "[]")
-	}
-}
-
-func TestCleanupLegacyNullHashTimestamp(t *testing.T) {
-	path := tempDBPath(t)
-
-	// Create a bare-bones DB with legacy bad data
-	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.Exec(`CREATE TABLE IF NOT EXISTS transmissions (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		raw_hex TEXT NOT NULL,
-		hash TEXT NOT NULL,
-		first_seen TEXT NOT NULL,
-		route_type INTEGER,
-		payload_type INTEGER,
-		payload_version INTEGER,
-		decoded_json TEXT,
-		created_at TEXT DEFAULT (datetime('now')),
-		channel_hash TEXT DEFAULT NULL
-	)`)
-	db.Exec(`CREATE TABLE IF NOT EXISTS observations (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-		observer_idx INTEGER,
-		direction TEXT,
-		snr REAL,
-		rssi REAL,
-		score INTEGER,
-		path_json TEXT,
-		timestamp INTEGER NOT NULL
-	)`)
-	db.Exec(`CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY)`)
-	db.Exec(`CREATE TABLE IF NOT EXISTS nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL)`)
-	db.Exec(`CREATE TABLE IF NOT EXISTS observers (id TEXT PRIMARY KEY, name TEXT, iata TEXT, last_seen TEXT, first_seen TEXT, packet_count INTEGER DEFAULT 0, model TEXT, firmware TEXT, client_version TEXT, radio TEXT, battery_mv INTEGER, uptime_secs INTEGER, noise_floor REAL, inactive INTEGER DEFAULT 0, last_packet_at TEXT DEFAULT NULL)`)
-
-	// Insert good transmission
-	db.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1, 'aabb', 'abc123', '2024-01-01T00:00:00Z')`)
-	db.Exec(`INSERT INTO observations (transmission_id, observer_idx, timestamp) VALUES (1, 1, 1704067200)`)
-
-	// Insert bad: empty hash
-	db.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (2, 'ccdd', '', '2024-01-01T00:00:00Z')`)
-	db.Exec(`INSERT INTO observations (transmission_id, observer_idx, timestamp) VALUES (2, 1, 1704067200)`)
-
-	// Insert bad: empty first_seen
-	db.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (3, 'eeff', 'def456', '')`)
-	db.Exec(`INSERT INTO observations (transmission_id, observer_idx, timestamp) VALUES (3, 2, 1704067200)`)
-
-	db.Close()
-
-	// Now open via OpenStore which should run the migration
-	s, err := OpenStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	// Good transmission should remain
-	var count int
-	s.db.QueryRow("SELECT COUNT(*) FROM transmissions WHERE id = 1").Scan(&count)
-	if count != 1 {
-		t.Error("good transmission should not be deleted")
-	}
-
-	// Bad transmissions should be gone
-	s.db.QueryRow("SELECT COUNT(*) FROM transmissions WHERE id = 2").Scan(&count)
-	if count != 0 {
-		t.Errorf("transmission with empty hash should be deleted, got count=%d", count)
-	}
-	s.db.QueryRow("SELECT COUNT(*) FROM transmissions WHERE id = 3").Scan(&count)
-	if count != 0 {
-		t.Errorf("transmission with empty first_seen should be deleted, got count=%d", count)
-	}
-
-	// Observations for bad transmissions should be gone
-	s.db.QueryRow("SELECT COUNT(*) FROM observations WHERE transmission_id IN (2, 3)").Scan(&count)
-	if count != 0 {
-		t.Errorf("observations for bad transmissions should be deleted, got count=%d", count)
-	}
-
-	// Observation for good transmission should remain
-	s.db.QueryRow("SELECT COUNT(*) FROM observations WHERE transmission_id = 1").Scan(&count)
-	if count != 1 {
-		t.Error("observation for good transmission should remain")
-	}
-
-	// Migration marker should exist
-	var migCount int
-	s.db.QueryRow("SELECT COUNT(*) FROM _migrations WHERE name = 'cleanup_legacy_null_hash_ts'").Scan(&migCount)
-	if migCount != 1 {
-		t.Error("migration marker cleanup_legacy_null_hash_ts should be recorded")
-	}
-
-	// Idempotent: opening again should not error
-	s.Close()
-	s2, err := OpenStore(path)
-	if err != nil {
-		t.Fatal("second open should not fail:", err)
-	}
-	s2.Close()
-}
-
 func TestBuildPacketDataRegionFromPayload(t *testing.T) {
 	msg := &MQTTPacketMessage{Raw: "0102030405060708", Region: "PDX"}
 	decoded := &DecodedPacket{
@@ -2796,387 +2169,24 @@ func TestBuildPacketDataRegionFallsBackToTopic(t *testing.T) {
 	}
 }
 
-// TestBackfillPathJSONAsync verifies that the path_json backfill does NOT block
-// OpenStore from returning. MQTT connect happens immediately after OpenStore;
-// if the backfill is synchronous, MQTT would be delayed indefinitely on large DBs.
-// This test creates pending backfill rows, opens the store, and asserts that
-// OpenStore returns before the migration is recorded — proving async execution.
-func TestBackfillPathJSONAsync(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "async_test.db")
-
-	// Bootstrap schema manually so we can insert test data BEFORE OpenStore
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Create tables manually (minimal schema for this test)
-	_, err = db.Exec(`
-		CREATE TABLE _migrations (name TEXT PRIMARY KEY);
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			payload_version INTEGER,
-			decoded_json TEXT,
-			created_at TEXT DEFAULT (datetime('now')),
-			channel_hash TEXT
-		);
-		CREATE TABLE observers (
-			id TEXT PRIMARY KEY,
-			name TEXT,
-			iata TEXT,
-			last_seen TEXT,
-			first_seen TEXT,
-			packet_count INTEGER DEFAULT 0,
-			model TEXT,
-			firmware TEXT,
-			client_version TEXT,
-			radio TEXT,
-			battery_mv INTEGER,
-			uptime_secs INTEGER,
-			noise_floor REAL,
-			inactive INTEGER DEFAULT 0,
-			last_packet_at TEXT
-		);
-		CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT, role TEXT, lat REAL, lon REAL,
-			last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER, temperature_c REAL
-		);
-		CREATE TABLE inactive_nodes (
-			public_key TEXT PRIMARY KEY,
-			name TEXT, role TEXT, lat REAL, lon REAL,
-			last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0,
-			battery_mv INTEGER, temperature_c REAL
-		);
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			observer_idx INTEGER,
-			direction TEXT,
-			snr REAL, rssi REAL, score INTEGER,
-			path_json TEXT,
-			timestamp INTEGER NOT NULL,
-			raw_hex TEXT
-		);
-		CREATE UNIQUE INDEX idx_observations_dedup ON observations(transmission_id, observer_idx, COALESCE(path_json, ''));
-		CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
-		CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
-		CREATE INDEX idx_observations_timestamp ON observations(timestamp);
-		CREATE TABLE observer_metrics (
-			observer_id TEXT NOT NULL,
-			timestamp TEXT NOT NULL,
-			noise_floor REAL, tx_air_secs INTEGER, rx_air_secs INTEGER,
-			recv_errors INTEGER, battery_mv INTEGER,
-			packets_sent INTEGER, packets_recv INTEGER,
-			PRIMARY KEY (observer_id, timestamp)
-		);
-		CREATE TABLE dropped_packets (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			hash TEXT, raw_hex TEXT, reason TEXT NOT NULL,
-			observer_id TEXT, observer_name TEXT,
-			node_pubkey TEXT, node_name TEXT,
-			dropped_at DATETIME DEFAULT CURRENT_TIMESTAMP
-		);
-	`)
-	if err != nil {
-		t.Fatal("bootstrap schema:", err)
-	}
-
-	// Mark all migrations as done EXCEPT the path_json backfill
-	for _, m := range []string{
-		"advert_count_unique_v1", "noise_floor_real_v1", "node_telemetry_v1",
-		"obs_timestamp_index_v1", "observer_metrics_v1", "observer_metrics_ts_idx",
-		"observers_inactive_v1", "observer_metrics_packets_v1", "channel_hash_v1",
-		"dropped_packets_v1", "observations_raw_hex_v1", "observers_last_packet_at_v1",
-		"cleanup_legacy_null_hash_ts",
-	} {
-		db.Exec(`INSERT INTO _migrations (name) VALUES (?)`, m)
-	}
-
-	// Insert a transmission + observations with NULL path_json and valid raw_hex
-	// raw_hex "0102AABBCCDD0000" has 2-hop path decodable by packetpath
-	rawHex := "41020304AABBCCDD05060708"
-	_, err = db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, payload_type) VALUES (?, 'hash1', '2025-01-01T00:00:00Z', 4)`, rawHex)
-	if err != nil {
-		t.Fatal("insert tx:", err)
-	}
-	// Insert 100 observations needing backfill
-	for i := 0; i < 100; i++ {
-		_, err = db.Exec(`INSERT INTO observations (transmission_id, observer_idx, timestamp, raw_hex, path_json) VALUES (1, ?, ?, ?, NULL)`,
-			i+1, 1700000000+i, rawHex)
-		if err != nil {
-			// dedup index might fire — use unique observer_idx
-			t.Fatalf("insert obs %d: %v", i, err)
-		}
-	}
-	db.Close()
-
-	// Now open store via OpenStore — this must return QUICKLY (non-blocking)
-	start := time.Now()
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatal("OpenStore:", err)
-	}
-	defer store.Close()
-
-	// OpenStore must return in under 2 seconds (backfill is no longer in applySchema)
-	if elapsed > 2*time.Second {
-		t.Fatalf("OpenStore blocked for %v — backfill must not run in applySchema", elapsed)
-	}
-
-	// Backfill must NOT be recorded yet — it hasn't been triggered
-	var done int
-	err = store.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'").Scan(&done)
-	if err == nil {
-		t.Fatal("migration recorded during OpenStore — backfill must be async via BackfillPathJSONAsync()")
-	}
-
-	// Now trigger the async backfill (simulates what main.go does after OpenStore)
-	store.BackfillPathJSONAsync()
-
-	// Wait for backfill to complete (should be very fast with 100 rows)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		err = store.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'").Scan(&done)
-		if err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatal("backfill never completed within 10s")
-	}
-
-	// Verify backfill actually worked — observations should have non-NULL path_json
-	var nullCount int
-	store.db.QueryRow("SELECT COUNT(*) FROM observations WHERE path_json IS NULL").Scan(&nullCount)
-	if nullCount > 0 {
-		t.Errorf("backfill left %d observations with NULL path_json", nullCount)
-	}
-}
-
-// TestBackfillPathJSONAsyncMethodExists verifies the async backfill API surface
-// exists — BackfillPathJSONAsync must be callable independently from OpenStore.
-func TestBackfillPathJSONAsyncMethodExists(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "method_test.db")
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	// BackfillPathJSONAsync must exist as a method on *Store
-	// This is a compile-time check — if the method doesn't exist, the test won't compile.
-	store.BackfillPathJSONAsync()
-}
-
-// TestBackfillPathJSONAsync_BracketRowsTerminate exercises the infinite-loop bug
-// from issue #1119. Observations whose path_json is already '[]' (meaning a prior
-// backfill pass attempted to decode them and found no hops) must NOT be re-selected
-// by the WHERE clause — otherwise the loop rewrites the same '[]' value forever
-// and never records the migration marker.
-//
-// This test seeds N rows with path_json='[]' and a raw_hex that DecodePathFromRawHex
-// resolves to zero hops. With the bug, the backfill loops infinitely re-UPDATEing
-// the same rows back to '[]', batch is never empty, migration marker is never
-// written. With the fix, no rows match → the very first batch is empty → migration
-// is recorded immediately.
-func TestBackfillPathJSONAsync_BracketRowsTerminate(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "bracket_terminate.db")
-
-	// Bootstrap a minimal schema directly so we can seed pre-existing '[]' rows
-	// before OpenStore runs.
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(`
-		CREATE TABLE _migrations (name TEXT PRIMARY KEY);
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			payload_version INTEGER,
-			decoded_json TEXT,
-			created_at TEXT DEFAULT (datetime('now')),
-			channel_hash TEXT
-		);
-		CREATE TABLE observers (
-			id TEXT PRIMARY KEY, name TEXT, iata TEXT,
-			last_seen TEXT, first_seen TEXT, packet_count INTEGER DEFAULT 0,
-			model TEXT, firmware TEXT, client_version TEXT, radio TEXT,
-			battery_mv INTEGER, uptime_secs INTEGER, noise_floor REAL,
-			inactive INTEGER DEFAULT 0, last_packet_at TEXT
-		);
-		CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-			lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-			advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL
-		);
-		CREATE TABLE inactive_nodes (
-			public_key TEXT PRIMARY KEY, name TEXT, role TEXT,
-			lat REAL, lon REAL, last_seen TEXT, first_seen TEXT,
-			advert_count INTEGER DEFAULT 0, battery_mv INTEGER, temperature_c REAL
-		);
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			observer_idx INTEGER, direction TEXT,
-			snr REAL, rssi REAL, score INTEGER,
-			path_json TEXT,
-			timestamp INTEGER NOT NULL,
-			raw_hex TEXT
-		);
-		CREATE UNIQUE INDEX idx_observations_dedup ON observations(transmission_id, observer_idx, COALESCE(path_json, ''));
-		CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
-		CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
-		CREATE INDEX idx_observations_timestamp ON observations(timestamp);
-		CREATE TABLE observer_metrics (
-			observer_id TEXT NOT NULL, timestamp TEXT NOT NULL,
-			noise_floor REAL, tx_air_secs INTEGER, rx_air_secs INTEGER,
-			recv_errors INTEGER, battery_mv INTEGER,
-			packets_sent INTEGER, packets_recv INTEGER,
-			PRIMARY KEY (observer_id, timestamp)
-		);
-		CREATE TABLE dropped_packets (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			hash TEXT, raw_hex TEXT, reason TEXT NOT NULL,
-			observer_id TEXT, observer_name TEXT,
-			node_pubkey TEXT, node_name TEXT,
-			dropped_at DATETIME DEFAULT CURRENT_TIMESTAMP
-		);
-	`)
-	if err != nil {
-		t.Fatal("bootstrap schema:", err)
-	}
-
-	// Mark all migrations done EXCEPT backfill_path_json_from_raw_hex_v1.
-	for _, m := range []string{
-		"advert_count_unique_v1", "noise_floor_real_v1", "node_telemetry_v1",
-		"obs_timestamp_index_v1", "observer_metrics_v1", "observer_metrics_ts_idx",
-		"observers_inactive_v1", "observer_metrics_packets_v1", "channel_hash_v1",
-		"dropped_packets_v1", "observations_raw_hex_v1", "observers_last_packet_at_v1",
-		"cleanup_legacy_null_hash_ts",
-	} {
-		db.Exec(`INSERT INTO _migrations (name) VALUES (?)`, m)
-	}
-
-	// raw_hex producing ZERO hops via DecodePathFromRawHex:
-	// DIRECT route (type=2), payload_type=2, version=0 → header 0x0A; path byte 0x00.
-	// (See internal/packetpath/path_test.go: TestDecodePathFromRawHex_ZeroHops.)
-	rawHex := "0A00DEADBEEF"
-	_, err = db.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, payload_type) VALUES (?, 'h_brackets', '2025-01-01T00:00:00Z', 2)`, rawHex)
-	if err != nil {
-		t.Fatal("insert tx:", err)
-	}
-	const seedCount = 100
-	for i := 0; i < seedCount; i++ {
-		_, err = db.Exec(`INSERT INTO observations (transmission_id, observer_idx, timestamp, raw_hex, path_json) VALUES (1, ?, ?, ?, '[]')`,
-			i+1, 1700000000+i, rawHex)
-		if err != nil {
-			t.Fatalf("insert obs %d: %v", i, err)
-		}
-	}
-	db.Close()
-
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal("OpenStore:", err)
-	}
-	defer store.Close()
-
-	// Trigger backfill. With the bug, every iteration re-fetches all 100 rows
-	// (because '[]' matches the WHERE), rewrites them to '[]', sleeps 50ms, repeats.
-	// The loop never terminates and the migration marker is never written.
-	store.BackfillPathJSONAsync()
-
-	// Generous deadline: with the fix the marker is written essentially immediately.
-	// With the bug the marker is never written within any bounded time.
-	deadline := time.Now().Add(5 * time.Second)
-	var done int
-	for time.Now().Before(deadline) {
-		err = store.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'backfill_path_json_from_raw_hex_v1'").Scan(&done)
-		if err == nil {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("issue #1119: backfill never recorded migration marker within 5s — infinite loop on path_json='[]' rows")
-	}
-
-	// Verify the seeded '[]' rows still have '[]' (sanity — neither bug nor fix
-	// should change their value), and that there are no NULL/empty path_json rows
-	// the backfill should have processed.
-	var bracketCount int
-	store.db.QueryRow("SELECT COUNT(*) FROM observations WHERE path_json = '[]'").Scan(&bracketCount)
-	if bracketCount != seedCount {
-		t.Errorf("expected %d rows with path_json='[]', got %d", seedCount, bracketCount)
-	}
-}
-
-// TestSchemaMultibyteSupColumns verifies that the multibyte_sup_v1 migration adds
-// the expected columns and is idempotent across multiple OpenStore calls.
+// TestSchemaMultibyteSupColumns verifies that the schema carries the multi-byte
+// capability columns and that opening the store again over it is a no-op.
 func TestSchemaMultibyteSupColumns(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	dsn := testStoreDSN(t)
+	store := openTestStoreAt(t, dsn)
 
 	for _, table := range []string{"nodes", "inactive_nodes"} {
-		rows, err := store.db.Query("PRAGMA table_info(" + table + ")")
-		if err != nil {
-			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
-		}
-		var foundSup, foundEvid bool
-		for rows.Next() {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt interface{}
-			if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil {
-				if name == "multibyte_sup" {
-					foundSup = true
-				}
-				if name == "multibyte_evidence" {
-					foundEvid = true
-				}
-			}
-		}
-		rows.Close()
-		if !foundSup {
+		cols := tableColumns(t, store.db, table)
+		if _, ok := cols["multibyte_sup"]; !ok {
 			t.Errorf("table %s: multibyte_sup column missing", table)
 		}
-		if !foundEvid {
+		if _, ok := cols["multibyte_evidence"]; !ok {
 			t.Errorf("table %s: multibyte_evidence column missing", table)
 		}
 	}
 
-	// Verify migration is present. As of #1324 follow-up the migration
-	// lives in internal/dbschema (column-probe + idempotent ALTER), not
-	// in the legacy _migrations marker table — so we just re-assert the
-	// columns exist and the second OpenStore is a no-op.
 	store.Close()
-	store2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore (second open): %v", err)
-	}
+	store2 := openTestStoreAt(t, dsn)
 	store2.Close()
 }
 
@@ -3187,13 +2197,7 @@ func TestSchemaMultibyteSupColumns(t *testing.T) {
 // belt-and-braces guard recommended by adversarial review (MAJOR-2) and
 // dijkstra review (MINOR-2).
 func TestUpdateNodeDefaultScope_EmptyScopeIsNoop(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name, default_scope) VALUES ('pk1', 'Node1', '#belgium')`); err != nil {
 		t.Fatalf("insert node: %v", err)
@@ -3423,19 +2427,19 @@ func TestInsertClientRfSample(t *testing.T) {
 // this is a regression guard.
 func TestPruneClientRfSamplesUsesIndex(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN DELETE FROM client_rf_samples WHERE sampled_at < ?`, "2026-01-01T00:00:00Z")
-	if err != nil {
+	// Enough rows, spread over time, that the planner prefers the index to a
+	// sequential scan when only the oldest few are due.
+	if _, err := s.db.Exec(`INSERT INTO client_rf_samples (rx_pubkey, sampled_at, ingested_at, lat, lon, stationary, uptime_secs)
+		SELECT 'aa11', to_char(timestamp '2026-01-01' + i * interval '1 minute', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), '2026-01-01T00:00:00Z', 51.2, 4.4, 1, i
+		FROM generate_series(1, 20000) AS i`); err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
+	if _, err := s.db.Exec(`ANALYZE client_rf_samples`); err != nil {
+		t.Fatal(err)
+	}
+	plan := explainPlanDB(t, s.db, `DELETE FROM client_rf_samples WHERE sampled_at < ?`, "2026-01-01T01:00:00Z")
+	if strings.Contains(plan, "Seq Scan on client_rf_samples") {
+		t.Fatalf("retention DELETE must not scan client_rf_samples, plan was:\n%s", plan)
 	}
 	if !strings.Contains(plan, "idx_crf_prune") {
 		t.Fatalf("retention DELETE should use idx_crf_prune, plan was:\n%s", plan)

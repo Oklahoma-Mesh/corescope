@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -13,11 +12,12 @@ func TestLinkedCompanionFilterStartup(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	defer log.SetOutput(os.Stderr)
-	usersPath := filepath.Join(t.TempDir(), "users.db")
-	setLinks(t, usersPath, testCompanionPK)
-	um := func(on bool) *UserManagementConfig { return &UserManagementConfig{Enabled: on, DBPath: usersPath} }
+	users := newUsersFixture(t)
+	setLinks(t, users, testCompanionPK)
+	um := func(on bool) *UserManagementConfig { return &UserManagementConfig{Enabled: on} }
+	db := &DBConfig{Postgres: users.dsn}
 
-	off := &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}, UserManagement: um(true)}
+	off := &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}, UserManagement: um(true), DB: db}
 	if f := newLinkedCompanionFilter(off); f != nil {
 		t.Fatal("filter installed with the setting off")
 	}
@@ -25,7 +25,7 @@ func TestLinkedCompanionFilterStartup(t *testing.T) {
 		t.Fatalf("logged with the setting off:\n%s", buf.String())
 	}
 
-	ignored := &Config{ClientRxCoverage: &ClientRxCoverageConfig{RequireLinkedCompanion: true}, UserManagement: um(false)}
+	ignored := &Config{ClientRxCoverage: &ClientRxCoverageConfig{RequireLinkedCompanion: true}, UserManagement: um(false), DB: db}
 	if f := newLinkedCompanionFilter(ignored); f != nil {
 		t.Fatal("filter installed with user management off")
 	}
@@ -33,7 +33,7 @@ func TestLinkedCompanionFilterStartup(t *testing.T) {
 		t.Fatalf("no startup warning for the ignored setting:\n%s", buf.String())
 	}
 
-	on := &Config{ClientRxCoverage: &ClientRxCoverageConfig{RequireLinkedCompanion: true}, UserManagement: um(true)}
+	on := &Config{ClientRxCoverage: &ClientRxCoverageConfig{RequireLinkedCompanion: true}, UserManagement: um(true), DB: db}
 	f := newLinkedCompanionFilter(on)
 	if f == nil {
 		t.Fatal("no filter with the setting and user management on")

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"reflect"
 	"testing"
 )
@@ -12,16 +11,8 @@ import (
 
 func newPathsBatchStore(t *testing.T) (*PacketStore, map[int][]rpObs) {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	t.Cleanup(func() { conn.Close() })
-	if _, err := conn.Exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY, transmission_id INTEGER, path_json TEXT, resolved_path TEXT)`); err != nil {
-		t.Fatal(err)
-	}
+	db := setupTestDB(t)
+	seedPathsBatchTransmissions(t, db, 7)
 	rows := []struct {
 		id, tx   int
 		path, rp interface{}
@@ -47,7 +38,7 @@ func newPathsBatchStore(t *testing.T) (*PacketStore, map[int][]rpObs) {
 		{11, 7, `["a","b","c"]`, `["cc33cc33","aa11aa11","dd44dd44"]`},
 	}
 	for _, r := range rows {
-		if _, err := conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path) VALUES (?,?,?,?)`,
+		if _, err := db.conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path, timestamp) VALUES (?,?,?,?,0)`,
 			r.id, r.tx, r.path, r.rp); err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +52,17 @@ func newPathsBatchStore(t *testing.T) (*PacketStore, map[int][]rpObs) {
 		6: {{8, `["a","b"]`}},
 		7: {{10, `["a"]`}, {11, `["a","b","c"]`}},
 	}
-	return &PacketStore{db: &DB{conn: conn}}, snapshots
+	return &PacketStore{db: db}, snapshots
+}
+
+// seedPathsBatchTransmissions writes transmissions 1..n for the observations
+// these tests insert to refer to.
+func seedPathsBatchTransmissions(t *testing.T, db *DB, n int) {
+	t.Helper()
+	if _, err := db.conn.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen)
+		SELECT i, '', 'paths-batch-' || i, '' FROM generate_series(1, ?) AS i`, n); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLoadCanonicalResolvedPathsMatchesBestResolvedPath(t *testing.T) {
@@ -89,24 +90,18 @@ func derefAll(rp []*string) []string {
 }
 
 func TestLoadCanonicalResolvedPathsBatchesQueries(t *testing.T) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	defer conn.Close()
-	if _, err := conn.Exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY, transmission_id INTEGER, path_json TEXT, resolved_path TEXT)`); err != nil {
-		t.Fatal(err)
-	}
+	db := setupTestDB(t)
 	const n = 2*resolvedPathBatchSize + 1
+	seedPathsBatchTransmissions(t, db, n)
+	if _, err := db.conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path, timestamp)
+		SELECT i, i, '["a"]', '["aa11aa11"]', 0 FROM generate_series(1, ?) AS i`, n); err != nil {
+		t.Fatal(err)
+	}
 	snapshots := make(map[int][]rpObs, n)
 	for i := 1; i <= n; i++ {
-		conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path) VALUES (?,?,?,?)`,
-			i, i, `["a"]`, `["aa11aa11"]`)
 		snapshots[i] = []rpObs{{i, `["a"]`}}
 	}
-	s := &PacketStore{db: &DB{conn: conn}}
+	s := &PacketStore{db: db}
 	batched, single := 0, 0
 	s.cacheLoadHook = func(kind string) {
 		switch kind {
@@ -179,27 +174,22 @@ func TestLoadCanonicalResolvedPathsUsesLRU(t *testing.T) {
 // production database, so most /paths requests paid this per transmission.
 // The fallback is batched too.
 func TestLoadCanonicalResolvedPathsBatchesFallback(t *testing.T) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	defer conn.Close()
-	if _, err := conn.Exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY, transmission_id INTEGER, path_json TEXT, resolved_path TEXT)`); err != nil {
-		t.Fatal(err)
-	}
+	db := setupTestDB(t)
 	const n = 2*resolvedPathBatchSize + 1
+	seedPathsBatchTransmissions(t, db, n)
+	// Per transmission: the longest observation (id 2tx-1) without a stored
+	// path, a shorter one (id 2tx) with one.
+	if _, err := db.conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path, timestamp)
+		SELECT 2*tx - 1, tx, '["a","b"]', NULL, 0 FROM generate_series(1, ?) AS tx
+		UNION ALL SELECT 2*tx, tx, '["a"]', '["aa11aa11"]', 0 FROM generate_series(1, ?) AS tx`, n, n); err != nil {
+		t.Fatal(err)
+	}
 	snapshots := make(map[int][]rpObs, n)
 	for tx := 1; tx <= n; tx++ {
 		longest, shorter := 2*tx-1, 2*tx
-		conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path) VALUES (?,?,?,NULL)`,
-			longest, tx, `["a","b"]`)
-		conn.Exec(`INSERT INTO observations (id, transmission_id, path_json, resolved_path) VALUES (?,?,?,?)`,
-			shorter, tx, `["a"]`, `["aa11aa11"]`)
 		snapshots[tx] = []rpObs{{longest, `["a","b"]`}, {shorter, `["a"]`}}
 	}
-	s := &PacketStore{db: &DB{conn: conn}}
+	s := &PacketStore{db: db}
 	batched, single := 0, 0
 	s.cacheLoadHook = func(kind string) {
 		switch kind {

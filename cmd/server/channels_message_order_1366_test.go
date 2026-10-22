@@ -206,7 +206,7 @@ func TestChannelMessages_OrderedByLatestSeen_InMemory(t *testing.T) {
 	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 		VALUES (1, 1, 10.0, -90, '["aa"]', ?)`, tOld.Unix())
 	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
-		VALUES (1, 1, 11.0, -88, '["aa"]', ?)`, tFresh.Unix())
+		VALUES (1, 1, 11.0, -88, '["ab"]', ?)`, tFresh.Unix())
 
 	// tx-B: FirstSeen 1h ago, LatestSeen 1h ago. OLDEST.
 	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
@@ -287,7 +287,7 @@ func TestChannelMessages_OrderedByLatestSeen_DB(t *testing.T) {
 	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 		VALUES (1, 1, 10.0, -90, '["aa"]', ?)`, tOld.Unix())
 	db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
-		VALUES (1, 1, 11.0, -88, '["aa"]', ?)`, tFresh.Unix())
+		VALUES (1, 1, 11.0, -88, '["ab"]', ?)`, tFresh.Unix())
 
 	// tx-B: FirstSeen 1h ago, LatestSeen 1h ago. OLDEST LatestSeen.
 	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)

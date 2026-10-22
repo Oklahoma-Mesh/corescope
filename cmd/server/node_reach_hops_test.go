@@ -23,13 +23,13 @@ func canon(rows []pathRow) []string {
 func newHopIndexedTestDB(t *testing.T) *DB {
 	t.Helper()
 	db := newReachScanTestDB(t)
-	db.conn.SetMaxOpenConns(1)
 	// Extra rows: mixed hop widths, a path hitting two tokens, one row outside
 	// the window, and one lower-case hop (LIKE ignores ASCII case, so the index
 	// must too). Inserted BEFORE the schema so the backfill path is what
 	// indexes them, as on an upgraded DB.
 	for _, s := range []string{
-		`INSERT INTO transmissions (id, from_pubkey, payload_type) VALUES (4,'',5),(5,'',5),(6,'',5),(7,'',5)`,
+		`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type) VALUES
+			(4,'','reach-4','','',5),(5,'','reach-5','','',5),(6,'','reach-6','','',5),(7,'','reach-7','','',5)`,
 		`INSERT INTO observations (id, transmission_id, observer_idx, snr, path_json, timestamp) VALUES
 			(4,4,1,1.0,'["01FA","01FAB2"]',2000),
 			(5,5,1,2.0,'["01FAB2","DD"]',2000),
@@ -56,7 +56,6 @@ func TestScanReachRows_IndexedMatchesLike(t *testing.T) {
 
 func indexedMatchesLike(t *testing.T, toks map[string]bool) {
 	db := newHopIndexedTestDB(t)
-	defer db.conn.Close()
 	srv := &Server{db: db}
 
 	if srv.reachHopIndexCovers(context.Background(), 500) {
@@ -78,7 +77,7 @@ func indexedMatchesLike(t *testing.T, toks map[string]bool) {
 		// seeded coverage is "now": window starting at 500 is NOT covered yet.
 		t.Fatal("coverage seeded at now must not cover an old window before the backfill")
 	}
-	db.conn.Exec(`UPDATE observation_hops_coverage SET since = 0`)
+	mustExecDB(t, db, `UPDATE observation_hops_coverage SET since = 0`)
 	if !srv.reachHopIndexCovers(context.Background(), 500) {
 		t.Fatal("coverage since=0 must cover the window")
 	}
@@ -103,7 +102,6 @@ func indexedMatchesLike(t *testing.T, toks map[string]bool) {
 // still surfaces as an error (#1631), not as an empty reach.
 func TestScanReachRows_IndexRemovedMidRequestFallsBackToLike(t *testing.T) {
 	db := newHopIndexedTestDB(t)
-	defer db.conn.Close()
 	srv := &Server{db: db}
 	toks := map[string]bool{"01FA": true, "01FAB2": true}
 	like, err := srv.scanReachRows(context.Background(), toks, 500)
@@ -113,7 +111,7 @@ func TestScanReachRows_IndexRemovedMidRequestFallsBackToLike(t *testing.T) {
 	if err := dbschema.EnsureObservationHopsSchema(db.conn, db.dialect, nil); err != nil {
 		t.Fatal(err)
 	}
-	db.conn.Exec(`UPDATE observation_hops_coverage SET since = 0`)
+	mustExecDB(t, db, `UPDATE observation_hops_coverage SET since = 0`)
 	// The state the in-flight request sees: the coverage row its check read,
 	// and no table left to scan.
 	if _, err := db.conn.Exec(`DROP TABLE observation_hops`); err != nil {
@@ -141,7 +139,6 @@ func TestScanReachRows_IndexRemovedMidRequestFallsBackToLike(t *testing.T) {
 // half-finished backfill can never silently drop old observations.
 func TestScanReachRows_PartialCoverageFallsBackToLike(t *testing.T) {
 	db := newHopIndexedTestDB(t)
-	defer db.conn.Close()
 	srv := &Server{db: db}
 	if err := dbschema.EnsureObservationHopsSchema(db.conn, db.dialect, nil); err != nil {
 		t.Fatal(err)

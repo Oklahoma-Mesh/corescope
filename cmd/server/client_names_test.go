@@ -5,18 +5,6 @@ import (
 	"testing"
 )
 
-// createClientNodeNames creates client_node_names the way the ingestor does
-// (cmd/ingestor/db.go); the server never creates it.
-func createClientNodeNames(t *testing.T, db *DB) {
-	t.Helper()
-	mustExecDB(t, db, `CREATE TABLE client_node_names (
-		id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, rx_pubkey TEXT NOT NULL,
-		observed_at TEXT NOT NULL, ingested_at TEXT NOT NULL, name TEXT NOT NULL,
-		lat REAL, lon REAL, pos_acc_m REAL, repeater_clock INTEGER,
-		UNIQUE(target, rx_pubkey, observed_at))`)
-	mustExecDB(t, db, `CREATE INDEX idx_cnn_target ON client_node_names(target, observed_at)`)
-}
-
 // heardDirect records one discover reception of pk: a name only counts once the
 // repeater was heard directly (clientNameHeard).
 func heardDirect(t *testing.T, db *DB, pk string) {
@@ -44,8 +32,7 @@ const (
 
 func seedClientNames(t *testing.T) *Server {
 	t.Helper()
-	db := seedCoverageDB(t)
-	createClientNodeNames(t, db)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role) VALUES ('`+cnnNoNamePK+`','','repeater')`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role) VALUES ('`+cnnAdvertPK+`','FromAdvert','repeater')`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role) VALUES ('`+cnnClashNode+`','Aegis','repeater')`)
@@ -112,26 +99,6 @@ func TestResolvePrefixClientNames(t *testing.T) {
 	}
 	if r := resolve("c4c4"); r.Name != "" || r.Pubkey != "" || r.Ambiguous {
 		t.Errorf("blacklisted client-named node must resolve as not-found: %+v", r)
-	}
-}
-
-// A database without the table (an older ingestor) resolves from nodes alone,
-// and picks the table up once the ingestor creates it, without a restart.
-func TestClientNodeNamesTableAbsentThenCreated(t *testing.T) {
-	db := seedCoverageDB(t)
-	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role) VALUES ('`+cnnAdvertPK+`','FromAdvert','repeater')`)
-	srv := &Server{db: db, cfg: &Config{}}
-
-	got := srv.batchResolveHeardKeys([]string{"c2c2", "c0cd"})
-	if got["c2c2"] != [2]string{cnnAdvertPK, "FromAdvert"} || got["c0cd"] != [2]string{"c0cd", ""} {
-		t.Fatalf("without the table: %v", got)
-	}
-
-	createClientNodeNames(t, db)
-	insClientName(t, db, cnnOnlyPK, "Self Named", "2026-10-16T10:00:00.000Z")
-	heardDirect(t, db, cnnOnlyPK)
-	if got := srv.batchResolveHeardKeys([]string{"c0cd"}); got["c0cd"] != [2]string{cnnOnlyPK, "Self Named"} {
-		t.Fatalf("after the ingestor created the table: %v", got)
 	}
 }
 

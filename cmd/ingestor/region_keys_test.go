@@ -391,25 +391,10 @@ func TestDeclaredRegionSourcesIgnoresWildcard(t *testing.T) {
 	}
 }
 
-// insertDeclaredRegionsRow seeds one node_declared_regions answer, creating
-// the table first. That table is optional: this ingestor never creates it, and
-// declaredRegionSources probes sqlite_master before reading it. A test that
-// wants the optional source has to bring it.
+// insertDeclaredRegionsRow seeds one node_declared_regions answer; the
+// Postgres store creates that table with the rest of the schema.
 func insertDeclaredRegionsRow(t *testing.T, s *Store, target, observedAt, regionsCSV string) {
 	t.Helper()
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS node_declared_regions (
-			id          INTEGER PRIMARY KEY AUTOINCREMENT,
-			target      TEXT NOT NULL,
-			rx_pubkey   TEXT NOT NULL,
-			observed_at TEXT NOT NULL,
-			ingested_at TEXT NOT NULL,
-			regions_csv TEXT NOT NULL,
-			truncated   INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(target, rx_pubkey, observed_at)
-		)`); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := s.db.Exec(
 		`INSERT INTO node_declared_regions (target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated)
 		 VALUES (?, 'rx', ?, ?, ?, 0)`, target, observedAt, observedAt, regionsCSV); err != nil {

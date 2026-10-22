@@ -6,8 +6,8 @@ import (
 )
 
 // resetScopeMatchCounters zeroes the package-level tally and puts it back
-// afterwards. The counters are global and OpenStore restores them from the
-// DB, so every test here has to start from a known state; no test in this
+// afterwards. The counters are global and opening a store restores them from
+// the DB, so every test here has to start from a known state; no test in this
 // package calls t.Parallel, which is what makes that safe.
 func resetScopeMatchCounters(t *testing.T) {
 	t.Helper()
@@ -35,12 +35,9 @@ func resetScopeMatchCounters(t *testing.T) {
 // held the previous number, so a measurement in progress was unrecoverable.
 func TestScopeMatchTallySurvivesReopen(t *testing.T) {
 	resetScopeMatchCounters(t)
-	dbPath := t.TempDir() + "/tally.db"
+	dsn := testStoreDSN(t)
 
-	s, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := openTestStoreAt(t, dsn)
 	since := scopeMatchCounters.sinceUnix.Load()
 	scopeMatchCounters.unique.Store(19692)
 	scopeMatchCounters.ambiguous.Store(80)
@@ -58,11 +55,7 @@ func TestScopeMatchTallySurvivesReopen(t *testing.T) {
 	scopeMatchCounters.none.Store(0)
 	scopeMatchCounters.sinceUnix.Store(0)
 
-	s2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
+	openTestStoreAt(t, dsn) // restores the tally
 
 	if got := scopeMatchCounters.unique.Load(); got != 19692 {
 		t.Errorf("unique = %d, want 19692 restored from the previous run", got)
@@ -89,11 +82,7 @@ func TestScopeMatchTallyAnchorsSinceOnFirstOpen(t *testing.T) {
 	resetScopeMatchCounters(t)
 	before := time.Now().Unix()
 
-	s, err := OpenStore(t.TempDir() + "/tally.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	since := scopeMatchCounters.sinceUnix.Load()
 	if since < before || since > time.Now().Unix() {
@@ -113,12 +102,9 @@ func TestScopeMatchTallyAnchorsSinceOnFirstOpen(t *testing.T) {
 // carried total rather than counting from zero again.
 func TestScopeMatchTallyContinuesAfterRestore(t *testing.T) {
 	resetScopeMatchCounters(t)
-	dbPath := t.TempDir() + "/tally.db"
+	dsn := testStoreDSN(t)
 
-	s, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := openTestStoreAt(t, dsn)
 	scopeMatchCounters.unique.Store(10)
 	scopeMatchCounters.ambiguous.Store(2)
 	if err := s.SaveScopeMatchTotals(); err != nil {
@@ -126,11 +112,7 @@ func TestScopeMatchTallyContinuesAfterRestore(t *testing.T) {
 	}
 	s.Close()
 
-	s2, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
+	s2 := openTestStoreAt(t, dsn)
 
 	recordScopeMatch(scopeMatch{Reason: scopeReasonUnique, Name: "#be"})
 	recordScopeMatch(scopeMatch{Reason: scopeReasonAmbiguous, Candidates: []string{"#be", "#nl"}})
@@ -154,11 +136,7 @@ func TestScopeMatchTallyContinuesAfterRestore(t *testing.T) {
 func TestScopeMatchTallySaveIsIdempotent(t *testing.T) {
 	resetScopeMatchCounters(t)
 
-	s, err := OpenStore(t.TempDir() + "/tally.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	for i := 0; i < 3; i++ {
 		scopeMatchCounters.unique.Add(1)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	_ "github.com/mattn/go-sqlite3"
 )
 
 func serveReach(srv *Server, path string) *httptest.ResponseRecorder {
@@ -51,49 +49,35 @@ func resetReachState(t *testing.T, servers ...*Server) {
 	t.Cleanup(clear)
 }
 
-// newReachIntegrationDB builds a complete observer_idx-schema DB with a target
-// node N, two neighbours A/B, and one observation on obsPath so the HTTP handler
-// exercises real directional attribution. Pass a path that omits N's token to
-// build the zero-reach case (identifiable node, no matching observations).
+// newReachIntegrationDB builds a DB with a target node N, two neighbours A/B,
+// and one observation on obsPath so the HTTP handler exercises real
+// directional attribution. Pass a path that omits N's token to build the
+// zero-reach case (identifiable node, no matching observations).
 func newReachIntegrationDB(t *testing.T, obsPath string) (*DB, string) {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := setupTestDB(t)
 	n := pk64("01fa") // target — unique 2-byte token "01fa"
 	a := pk64("aabb") // predecessor → we hear A
 	b := pk64("ccdd") // successor → B hears us
 	now := time.Now().Unix()
-	stmts := []string{
-		`CREATE TABLE nodes (public_key TEXT, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, advert_count INTEGER)`,
-		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, from_pubkey TEXT, payload_type INTEGER)`,
-		`CREATE TABLE observers (id TEXT, inactive INTEGER)`,
-		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_idx INTEGER, snr REAL, path_json TEXT, timestamp INTEGER)`,
-		`CREATE TABLE neighbor_edges (node_a TEXT, node_b TEXT, count INTEGER)`,
-	}
-	for _, s := range stmts {
-		if _, err := conn.Exec(s); err != nil {
-			t.Fatal(err)
-		}
-	}
+	const node = `INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, advert_count) VALUES (?, ?, 'repeater', ?, ?, '2026-06-07T00:00:00Z', '2026-06-01T00:00:00Z', ?)`
 	ins := []struct {
 		q    string
 		args []interface{}
 	}{
-		{`INSERT INTO nodes VALUES (?, 'N', 'repeater', 50.9, 5.4, ?, '2026-06-01T00:00:00Z', 3)`, []interface{}{n, "2026-06-07T00:00:00Z"}},
-		{`INSERT INTO nodes VALUES (?, 'A', 'repeater', 51.0, 5.5, ?, '2026-06-01T00:00:00Z', 1)`, []interface{}{a, "2026-06-07T00:00:00Z"}},
-		{`INSERT INTO nodes VALUES (?, 'B', 'repeater', 51.1, 5.6, ?, '2026-06-01T00:00:00Z', 1)`, []interface{}{b, "2026-06-07T00:00:00Z"}},
-		{`INSERT INTO observers (id) VALUES ('OBS1')`, nil},
-		{`INSERT INTO transmissions (id, from_pubkey, payload_type) VALUES (1, '', 5)`, nil},
+		{node, []interface{}{n, "N", 50.9, 5.4, 3}},
+		{node, []interface{}{a, "A", 51.0, 5.5, 1}},
+		{node, []interface{}{b, "B", 51.1, 5.6, 1}},
+		{`INSERT INTO observers (id, idx) VALUES ('OBS1', 1)`, nil},
+		{`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type) VALUES (1, '', 'reach-1', '', '', 5)`, nil},
 		{`INSERT INTO observations (id, transmission_id, observer_idx, snr, path_json, timestamp) VALUES (1,1,1,-7.0,?,?)`, []interface{}{obsPath, now}},
 	}
 	for _, in := range ins {
-		if _, err := conn.Exec(in.q, in.args...); err != nil {
+		if _, err := db.conn.Exec(in.q, in.args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return &DB{conn: conn, isV3: true}, n
+	return db, n
 }
 
 func TestClampDays(t *testing.T) {
@@ -125,7 +109,7 @@ func TestNodeReach_InvalidPubkey(t *testing.T) {
 
 func TestNodeReach_ValidPubkeyNotInNodes(t *testing.T) {
 	resetReachState(t)
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	cfg := &Config{}
 	srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
 	// Syntactically valid pubkey that was never inserted → real 404 path.
@@ -148,7 +132,6 @@ func TestNodeReach_BlacklistedReturns404(t *testing.T) {
 func TestNodeReach_AttributionAndCacheHit(t *testing.T) {
 	resetReachState(t)
 	db, n := newReachIntegrationDB(t, `["AABB","01FA","CCDD"]`)
-	defer db.conn.Close()
 	cfg := &Config{}
 	srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
 
@@ -198,7 +181,6 @@ func TestNodeReach_AttributionAndCacheHit(t *testing.T) {
 func TestNodeReach_ZeroReach(t *testing.T) {
 	resetReachState(t)
 	db, n := newReachIntegrationDB(t, `["AABB","CCDD"]`) // path omits N's "01FA" token
-	defer db.conn.Close()
 	cfg := &Config{}
 	srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
 
@@ -221,26 +203,10 @@ func TestNodeReach_ZeroReach(t *testing.T) {
 
 func TestNodeReach_ShapeAndClamp(t *testing.T) {
 	resetReachState(t)
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	const pk = "01fa326b475800a31105abcb9e4cac000b3e5d9e2b5ba0739981ce8d5f3a6754"
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, advert_count)
 		VALUES ('`+pk+`', 'BE-Test', 'repeater', 50.9, 5.4, '2026-06-07T00:00:00Z', '2026-06-01T00:00:00Z', 3)`)
-	// scanReachRows joins observations on observer_idx; the v2 schema's
-	// observations table lacks that column. Previously the scan error was
-	// swallowed (issue #1631) and the test still saw empty arrays. With the
-	// fix that returns 500, we rebuild observations to the observer_idx
-	// shape (empty — no rows needed for shape/clamp assertions).
-	mustExecDB(t, db, `DROP TABLE observations`)
-	// PREFLIGHT: async=true reason="test-only in-memory schema rebuild; not a production migration"
-	mustExecDB(t, db, `CREATE TABLE observations (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		transmission_id INTEGER,
-		observer_idx INTEGER,
-		snr REAL,
-		path_json TEXT,
-		timestamp INTEGER
-	)`)
-
 	cfg := &Config{}
 	srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
 
@@ -275,7 +241,6 @@ func TestNodeReach_ShapeAndClamp(t *testing.T) {
 func TestNodeReach_ScanDBErrorReturns500(t *testing.T) {
 	resetReachState(t)
 	db, n := newReachIntegrationDB(t, `["AABB","01FA","CCDD"]`)
-	defer db.conn.Close()
 	cfg := &Config{}
 	srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
 

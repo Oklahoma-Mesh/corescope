@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -24,41 +22,12 @@ var (
 	testFullPubkeyB = "bbbb" + strings.Repeat("22", 30) // 64 hex chars
 )
 
-// setupScopeConformanceDB builds an in-memory transmissions/observations pair
-// carrying exactly the columns ScopeConformance reads: code1/scope_name/
-// first_seen/route_type on transmissions, path_json on observations. Mirrors
-// the live ingestor schema (cmd/ingestor/db.go) rather than a convenient
-// fiction, so the join behaves the way it does against a real database.
+// setupScopeConformanceDB is the analyzer database ScopeConformance reads:
+// code1/scope_name/first_seen/route_type on transmissions, path_json on
+// observations, as the ingestor creates them.
 func setupScopeConformanceDB(t *testing.T) *DB {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	schema := `
-		CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE,
-			first_seen TEXT NOT NULL,
-			route_type INTEGER,
-			payload_type INTEGER,
-			code1 TEXT,
-			code2 TEXT,
-			scope_name TEXT
-		);
-		CREATE TABLE observations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			transmission_id INTEGER NOT NULL REFERENCES transmissions(id),
-			path_json TEXT,
-			timestamp INTEGER NOT NULL
-		);
-	`
-	if _, err := conn.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-	return &DB{conn: conn}
+	return setupTestDB(t)
 }
 
 // newScopeTestStore wires a *PacketStore to a freshly seeded scope-conformance
@@ -115,17 +84,13 @@ func seedTransmissionRouteAt(t *testing.T, s *PacketStore, forwarder string, see
 	scopeSeedCounter++
 	hash := fmt.Sprintf("scopehash%d", scopeSeedCounter)
 
-	res, err := s.db.conn.Exec(
+	var txID int64
+	if err := s.db.conn.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, code1, code2, scope_name)
-		 VALUES ('AA', ?, ?, ?, 1, ?, '00', ?)`,
+		 VALUES ('AA', ?, ?, ?, 1, ?, '00', ?) RETURNING id`,
 		hash, firstSeen, routeType, seed.code1, seed.scopeName,
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatalf("seed transmission: %v", err)
-	}
-	txID, err := res.LastInsertId()
-	if err != nil {
-		t.Fatalf("seed transmission id: %v", err)
 	}
 
 	pathJSON := fmt.Sprintf(`["%s"]`, strings.ToUpper(forwarder))
@@ -210,29 +175,16 @@ func TestScopeAuditForwardingAmbiguousHopCreditsNeitherTarget(t *testing.T) {
 
 // --- GET /api/scope-audit handler tests ---
 
-// setupScopeAuditServer builds a *Server over the ScopeConformance schema
-// plus a nodes table carrying the confirmed-scope columns from #1865/#1971,
-// which is where this endpoint reads its declared side. detectSchema must run
-// after the columns exist so hasConfiguredScope is picked up; without it the
+// setupScopeAuditServer builds a *Server over the ScopeConformance schema,
+// whose nodes table carries the confirmed-scope columns from #1865/#1971,
+// where this endpoint reads its declared side. Without hasConfiguredScope the
 // handler correctly serves an empty audit and every assertion below would pass
 // vacuously.
 func setupScopeAuditServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	db := setupScopeConformanceDB(t)
-	if _, err := db.conn.Exec(`CREATE TABLE nodes (
-		public_key TEXT PRIMARY KEY,
-		name TEXT,
-		role TEXT,
-		configured_scope TEXT,
-		configured_scope_at TEXT
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.detectSchema(context.Background(), db.conn); err != nil {
-		t.Fatal(err)
-	}
 	if !db.hasConfiguredScope {
-		t.Fatal("hasConfiguredScope is false after creating the column: the fixture would test nothing")
+		t.Fatal("hasConfiguredScope is false: the fixture would test nothing")
 	}
 	cfg := &Config{Port: 3000}
 	hub := NewHub()
@@ -613,28 +565,6 @@ func TestHandleScopeAuditFiltersHiddenNamePrefix(t *testing.T) {
 	}
 }
 
-// TestHandleScopeAuditNoDeclaredRegionsTable covers the missing-table
-// degrade path (mirrors TestHandleNodeScopesNoDeclaredRegionsTable): an
-// older database predating the configured_scope column must not fail the
-// request: the audit simply has no declared side to report.
-func TestHandleScopeAuditWithoutConfiguredScopeColumn(t *testing.T) {
-	// setupScopeConformanceDB creates no nodes table, so detectSchema leaves
-	// hasConfiguredScope false: exactly an instance that has not yet ingested a
-	// /neighbors report or is on a schema predating #1971.
-	db := setupScopeConformanceDB(t)
-	cfg := &Config{Port: 3000}
-	hub := NewHub()
-	srv := NewServer(db, cfg, hub)
-	srv.store = newTestStoreWithDB(t, db, cfg)
-	router := mux.NewRouter()
-	srv.RegisterRoutes(router)
-
-	got := getScopeAudit(t, router, "")
-	if len(got.Repeaters) != 0 {
-		t.Errorf("repeaters = %+v, want empty when configured_scope does not exist", got.Repeaters)
-	}
-}
-
 // --- Scope audit config-state classification ---
 
 // TestScopeAuditConfigStateClassification is a table-driven test of the pure
@@ -722,66 +652,12 @@ func TestHandleScopeAuditConfigStateAllFourShapes(t *testing.T) {
 
 // --- Merging confirmed-scope sources (#1975) ---
 
-// createDeclaredRegionsTable adds the optional second source and re-probes the
-// schema, so hasDeclaredRegionsTable flips. Without the re-probe the merge
-// would skip the table and every assertion below would pass vacuously.
+// createDeclaredRegionsTable checks the second source is there, so the merge
+// reads it. Without it every assertion below would pass vacuously.
 func createDeclaredRegionsTable(t *testing.T, srv *Server) {
 	t.Helper()
-	if _, err := srv.db.conn.Exec(`
-		CREATE TABLE node_declared_regions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			target TEXT NOT NULL,
-			rx_pubkey TEXT NOT NULL,
-			observed_at TEXT NOT NULL,
-			ingested_at TEXT NOT NULL,
-			regions_csv TEXT NOT NULL,
-			truncated INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(target, rx_pubkey, observed_at)
-		)`); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
-		t.Fatal(err)
-	}
 	if !srv.db.hasDeclaredRegionsTable {
-		t.Fatal("hasDeclaredRegionsTable is false after creating the table: the fixture would test nothing")
-	}
-}
-
-// TestDeclaredRegionsTableCreatedAfterStartupIsRead covers the first run of a
-// build whose ingestor creates node_declared_regions: supervisord starts both
-// processes together, so the server's startup probe can run before the table
-// exists. The merge must still find it without a restart.
-func TestDeclaredRegionsTableCreatedAfterStartupIsRead(t *testing.T) {
-	srv, _ := setupScopeAuditServer(t)
-	if srv.db.declaredRegionsTablePresent() {
-		t.Fatal("precondition: the fixture must start without node_declared_regions")
-	}
-	// Created behind the server's back, with no detectSchema re-probe: exactly
-	// what happens when the ingestor creates it after the server started.
-	if _, err := srv.db.conn.Exec(`
-		CREATE TABLE node_declared_regions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			target TEXT NOT NULL,
-			rx_pubkey TEXT NOT NULL,
-			observed_at TEXT NOT NULL,
-			ingested_at TEXT NOT NULL,
-			regions_csv TEXT NOT NULL,
-			truncated INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(target, rx_pubkey, observed_at)
-		)`); err != nil {
-		t.Fatal(err)
-	}
-	if srv.db.hasDeclaredRegionsTable {
-		t.Fatal("precondition: the startup flag must still be false, or this tests nothing")
-	}
-	seedSecondSource(t, srv, testFullPubkeyA, "2026-09-18T09:09:32Z", "*,hu", 0)
-	got, ok := declaredFor(t, srv, testFullPubkeyA)
-	if !ok || got.RegionsCSV != "*,hu" {
-		t.Fatalf("got %+v (found=%v), want the answer from the late-created table", got, ok)
-	}
-	if !srv.db.declaredRegionsTableLate.Load() {
-		t.Error("the late sighting should latch so later calls skip the probe")
+		t.Fatal("hasDeclaredRegionsTable is false: the fixture would test nothing")
 	}
 }
 
@@ -881,6 +757,7 @@ func TestDeclaredRegionsMergeCarriesTruncatedFromTheSourceThatHasIt(t *testing.T
 	}
 }
 
+// Both sources exist on Postgres; with no answer stored in either the merge is empty.
 func TestDeclaredRegionsMergeWithNoSourcesIsEmptyNotAnError(t *testing.T) {
 	db := setupScopeConformanceDB(t)
 	rows, err := db.AllCurrentDeclaredRegions()
@@ -911,17 +788,13 @@ func seedTransmissionPathAt(t *testing.T, s *PacketStore, hops []string, seed sc
 	scopeSeedCounter++
 	hash := fmt.Sprintf("scopehash%d", scopeSeedCounter)
 
-	res, err := s.db.conn.Exec(
+	var txID int64
+	if err := s.db.conn.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, code1, code2, scope_name)
-		 VALUES ('AA', ?, ?, ?, 1, ?, '00', ?)`,
+		 VALUES ('AA', ?, ?, ?, 1, ?, '00', ?) RETURNING id`,
 		hash, firstSeen, routeType, seed.code1, seed.scopeName,
-	)
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatalf("seed transmission: %v", err)
-	}
-	txID, err := res.LastInsertId()
-	if err != nil {
-		t.Fatalf("seed transmission id: %v", err)
 	}
 
 	quoted := make([]string, len(hops))
@@ -1328,15 +1201,11 @@ func seedUnmatchedRawAt(t *testing.T, s *PacketStore, forwarder, rawHex string, 
 	t.Helper()
 	scopeSeedCounter++
 	hash := fmt.Sprintf("scoperaw%d", scopeSeedCounter)
-	res, err := s.db.conn.Exec(
+	var txID int64
+	if err := s.db.conn.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, code1, code2, scope_name)
-		 VALUES (?, ?, ?, ?, 5, '9209', '0000', '')`,
-		rawHex, hash, firstSeen, routeType)
-	if err != nil {
-		t.Fatal(err)
-	}
-	txID, err := res.LastInsertId()
-	if err != nil {
+		 VALUES (?, ?, ?, ?, 5, '9209', '0000', '') RETURNING id`,
+		rawHex, hash, firstSeen, routeType).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.conn.Exec(

@@ -1,57 +1,20 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // createTestDBWithResolvedPath creates a fixture DB containing numTx old
 // transmissions (48h ago, outside any default hot window) where each
-// observation has a non-empty resolved_path JSON listing relay-hop pubkeys.
-// Mirrors createTestDBWithAgedPackets shape but adds the resolved_path
-// column so loadChunk's hasResolvedPath branch is exercised.
+// observation has a non-empty resolved_path JSON listing relay-hop pubkeys,
+// so loadChunk's hasResolvedPath branch is exercised. It returns the
+// database's DSN (other fixtures build on it).
 func createTestDBWithResolvedPath(t *testing.T, numTx int, relayPubkeys []string) string {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	exec := func(s string, args ...interface{}) {
-		if _, err := conn.Exec(s, args...); err != nil {
-			t.Fatalf("setup exec failed: %v\nSQL: %s", err, s)
-		}
-	}
-
-	exec(`CREATE TABLE transmissions (
-		id INTEGER PRIMARY KEY,
-		raw_hex TEXT, hash TEXT, first_seen TEXT,
-		route_type INTEGER, payload_type INTEGER, payload_version INTEGER,
-		decoded_json TEXT
-	)`)
-	exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY,
-		transmission_id INTEGER,
-		observer_id TEXT, observer_name TEXT,
-		direction TEXT, snr REAL, rssi REAL, score INTEGER,
-		path_json TEXT, timestamp TEXT,
-		raw_hex TEXT,
-		resolved_path TEXT
-	)`)
-	exec(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	exec(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, frequency REAL)`)
-	exec(`CREATE TABLE schema_version (version INTEGER)`)
-	exec(`INSERT INTO schema_version (version) VALUES (1)`)
-	exec(`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`)
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 
 	// Build resolved_path JSON array of pubkey strings: ["pk1","pk2",...]
 	rpJSON := "["
@@ -64,15 +27,16 @@ func createTestDBWithResolvedPath(t *testing.T, numTx int, relayPubkeys []string
 	rpJSON += "]"
 
 	now := time.Now().UTC()
-	for i := 0; i < numTx; i++ {
-		ts := now.Add(-48 * time.Hour).Add(time.Duration(i) * time.Second).Format(time.RFC3339)
-		hash := fmt.Sprintf("hash1558_%d", i)
-		exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)",
-			i+1, "aa", hash, ts, `{}`)
-		exec("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-			i+1, i+1, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `[]`, ts, "", rpJSON)
-	}
-	return dbPath
+	f.fill(t, func(w *fixtureWriter) {
+		for i := 0; i < numTx; i++ {
+			at := now.Add(-48 * time.Hour).Add(time.Duration(i) * time.Second)
+			w.tx(fixtureTx{ID: i + 1, RawHex: "aa", Hash: fmt.Sprintf("hash1558_%d", i), FirstSeen: at.Format(time.RFC3339),
+				PayloadType: 4, PayloadVersion: 1, Decoded: `{}`})
+			w.obs(fixtureObs{TxID: i + 1, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: `[]`,
+				Timestamp: at.Unix(), ResolvedPath: rpJSON})
+		}
+	})
+	return f.dsn
 }
 
 // TestLoadChunk_IndexesResolvedPathPubkeys_Issue1558 verifies the
@@ -105,13 +69,7 @@ func TestLoadChunk_IndexesResolvedPathPubkeys_Issue1558(t *testing.T) {
 	relayPK1 := "1111111111111111111111111111111111111111111111111111111111111111"
 	relayPK2 := "2222222222222222222222222222222222222222222222222222222222222222"
 
-	dbPath := createTestDBWithResolvedPath(t, 3, []string{relayPK1, relayPK2})
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := openTestDBAt(t, createTestDBWithResolvedPath(t, 3, []string{relayPK1, relayPK2}))
 
 	if !db.hasResolvedPath {
 		t.Fatalf("setup: fixture should expose resolved_path column; hasResolvedPath=false")

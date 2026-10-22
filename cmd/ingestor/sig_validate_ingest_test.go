@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 // buildAdvertHex constructs a full ADVERT packet hex string.
@@ -46,12 +47,7 @@ func makeAppdata(name string) []byte {
 }
 
 func TestSigValidation_ValidAdvertStored(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	appdata := makeAppdata("TestNode")
@@ -72,12 +68,7 @@ func TestSigValidation_ValidAdvertStored(t *testing.T) {
 }
 
 func TestSigValidation_TamperedSignatureDropped(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	appdata := makeAppdata("BadNode")
@@ -137,12 +128,7 @@ func TestSigValidation_TamperedSignatureDropped(t *testing.T) {
 }
 
 func TestSigValidation_TruncatedAppdataDropped(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	appdata := makeAppdata("TruncNode")
@@ -167,12 +153,7 @@ func TestSigValidation_TruncatedAppdataDropped(t *testing.T) {
 }
 
 func TestSigValidation_DisabledByConfig(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	appdata := makeAppdata("NoValNode")
@@ -203,12 +184,7 @@ func TestSigValidation_DisabledByConfig(t *testing.T) {
 }
 
 func TestSigValidation_DropCounterIncrements(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	source := MQTTSource{Name: "test"}
@@ -235,12 +211,7 @@ func TestSigValidation_DropCounterIncrements(t *testing.T) {
 
 func TestSigValidation_LogContainsFields(t *testing.T) {
 	// This test verifies the dropped_packets row has all required fields
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	appdata := makeAppdata("LogTestNode")
@@ -261,7 +232,7 @@ func TestSigValidation_LogContainsFields(t *testing.T) {
 	handleMessage(store, "test", source, msg, nil, nil, cfg)
 
 	var hash, reason, obsID, obsName, pubkey, nodeName string
-	err = store.db.QueryRow("SELECT hash, reason, observer_id, observer_name, node_pubkey, node_name FROM dropped_packets LIMIT 1").
+	err := store.db.QueryRow("SELECT hash, reason, observer_id, observer_name, node_pubkey, node_name FROM dropped_packets LIMIT 1").
 		Scan(&hash, &reason, &obsID, &obsName, &pubkey, &nodeName)
 	if err != nil {
 		t.Fatal(err)
@@ -288,16 +259,17 @@ func TestSigValidation_LogContainsFields(t *testing.T) {
 }
 
 func TestPruneDroppedPackets(t *testing.T) {
-	dbPath := t.TempDir() + "/test.db"
-	store, err := OpenStoreWithInterval(dbPath, 300)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
-	// Insert an old dropped packet
-	store.db.Exec(`INSERT INTO dropped_packets (hash, reason, dropped_at) VALUES ('old', 'test', datetime('now', '-60 days'))`)
-	store.db.Exec(`INSERT INTO dropped_packets (hash, reason, dropped_at) VALUES ('new', 'test', datetime('now'))`)
+	// Insert an old dropped packet and a new one, in the stored
+	// "YYYY-MM-DD HH:MM:SS" form (internal/store/dropped).
+	now := time.Now().UTC()
+	for hash, at := range map[string]time.Time{"old": now.AddDate(0, 0, -60), "new": now} {
+		if _, err := store.db.Exec(`INSERT INTO dropped_packets (hash, reason, dropped_at) VALUES (?, 'test', ?)`,
+			hash, at.Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	n, err := store.PruneDroppedPackets(30)
 	if err != nil {

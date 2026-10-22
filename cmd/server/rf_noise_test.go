@@ -185,18 +185,6 @@ func TestRfNoiseRouteGatedOn(t *testing.T) {
 
 // --- End-to-end: query + aggregation through the handler ---
 
-func seedRfNoiseDB(t *testing.T) *DB {
-	db := setupTestDBv2(t)
-	mustExecDB(t, db, `CREATE TABLE client_rf_samples (
-		id INTEGER PRIMARY KEY AUTOINCREMENT, rx_pubkey TEXT, sampled_at TEXT, ingested_at TEXT,
-		lat REAL, lon REAL, pos_acc_m REAL, stationary INTEGER NOT NULL DEFAULT 0,
-		uptime_secs INTEGER, battery_mv INTEGER, queue_len INTEGER, errors INTEGER,
-		noise_floor INTEGER, last_rssi INTEGER, last_snr REAL, tx_air_secs INTEGER,
-		rx_air_secs INTEGER, recv INTEGER, sent INTEGER, flood_rx INTEGER, direct_rx INTEGER,
-		flood_tx INTEGER, direct_tx INTEGER, recv_errors INTEGER)`)
-	return db
-}
-
 func serveRfNoise(srv *Server, path string) *httptest.ResponseRecorder {
 	router := mux.NewRouter()
 	router.HandleFunc("/api/rf-noise", srv.handleRfNoise).Methods("GET")
@@ -207,23 +195,27 @@ func serveRfNoise(srv *Server, path string) *httptest.ResponseRecorder {
 }
 
 func TestRfNoiseEndpointGeoJSON(t *testing.T) {
-	db := seedRfNoiseDB(t)
+	db := setupTestDB(t)
 	now := time.Now().UTC().Format(time.RFC3339)
+	// (rx_pubkey, sampled_at) is unique: one companion samples once per moment.
+	earlier := func(minutes int) string {
+		return time.Now().UTC().Add(-time.Duration(minutes) * time.Minute).Format(time.RFC3339)
+	}
 	outsideWindow := time.Now().UTC().AddDate(0, 0, -40).Format(time.RFC3339)
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
 		VALUES ('comp','`+now+`','t',51.05,3.72,0,100,-112)`)
 	// A parked sample in the same cell/window must not affect the response.
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
-		VALUES ('comp','`+now+`','t',51.05,3.72,1,100,-90)`)
+		VALUES ('comp','`+earlier(1)+`','t',51.05,3.72,1,100,-90)`)
 	// A row with no noise_floor reading must be skipped, not counted/crash.
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
-		VALUES ('comp','`+now+`','t',51.05,3.72,0,100,NULL)`)
+		VALUES ('comp','`+earlier(2)+`','t',51.05,3.72,0,100,NULL)`)
 	// A row outside the days=30 window (#3) must not be counted.
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
 		VALUES ('comp','`+outsideWindow+`','t',51.05,3.72,0,100,-105)`)
 	// A row outside the bbox=50,3,52,4 window (#3) must not be counted.
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
-		VALUES ('comp','`+now+`','t',10.0,10.0,0,100,-105)`)
+		VALUES ('comp','`+earlier(3)+`','t',10.0,10.0,0,100,-105)`)
 	srv := &Server{db: db, cfg: &Config{ClientRfSamples: &ClientRfSamplesConfig{Enabled: true}}}
 
 	rr := serveRfNoise(srv, "/api/rf-noise?bbox=50,3,52,4&z=12&days=30")
@@ -253,7 +245,7 @@ func TestRfNoiseEndpointGeoJSON(t *testing.T) {
 // checked after the query would also 404 here) — that ordering is correct
 // by inspection of handleRfNoise, not exercised by this test.
 func TestRfNoiseEndpointGatedOff404sEvenWithData(t *testing.T) {
-	db := seedRfNoiseDB(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs,noise_floor)
 		VALUES ('comp','2026-06-01T10:00:00Z','t',51.05,3.72,0,100,-112)`)
 	srv := &Server{db: db, cfg: &Config{}}

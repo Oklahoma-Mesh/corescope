@@ -1,9 +1,7 @@
 package main
 
 import (
-	"database/sql"
 	"math"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -89,56 +87,20 @@ func TestStoreMemoryBreakdown_Empty(t *testing.T) {
 // falling back to the parent transmission. If this regresses, obs raw_hex would
 // be silently lost — so this is the safety gate for dropping obs.RawHex.
 func TestObsRawHexNotRetainedOnLoad(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "obsrawhex.db")
-
 	const txHex = "deadbeefcafe"
 	const obsHex = "c0ffee0102" // distinct from txHex: proves we DON'T keep it
 
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := []string{
-		`CREATE TABLE transmissions (
-			id INTEGER PRIMARY KEY, raw_hex TEXT, hash TEXT, first_seen TEXT,
-			route_type INTEGER, payload_type INTEGER, payload_version INTEGER, decoded_json TEXT
-		)`,
-		`CREATE TABLE observations (
-			id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_id TEXT,
-			observer_name TEXT, direction TEXT, snr REAL, rssi REAL, score INTEGER,
-			path_json TEXT, timestamp TEXT, raw_hex TEXT
-		)`,
-		`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`,
-		`CREATE TABLE nodes (
-			public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-			last_seen TEXT, first_seen TEXT, frequency REAL
-		)`,
-		`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`,
-	}
-	for _, st := range stmts {
-		if _, err := conn.Exec(st); err != nil {
-			t.Fatalf("schema exec: %v\nSQL: %s", err, st)
-		}
-	}
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 	now := time.Now().UTC().Truncate(time.Second)
-	if _, err := conn.Exec(
-		`INSERT INTO transmissions (id, raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		1, txHex, "hashobs", now.Add(-time.Minute).Format(time.RFC3339), 1, 5, 0, `{"type":"CHAN"}`); err != nil {
-		t.Fatalf("insert tx: %v", err)
-	}
-	// Observation carries its OWN non-empty raw_hex in the DB.
-	if _, err := conn.Exec(
-		`INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp, raw_hex) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		1, 1, "obs1", "Obs1", "rx", 5.0, -95.0, 0, `["AA"]`, now.Add(-time.Minute).Unix(), obsHex); err != nil {
-		t.Fatalf("insert obs: %v", err)
-	}
-	conn.Close()
+	f.fill(t, func(w *fixtureWriter) {
+		w.tx(fixtureTx{ID: 1, RawHex: txHex, Hash: "hashobs", FirstSeen: now.Add(-time.Minute).Format(time.RFC3339),
+			RouteType: 1, PayloadType: 5, Decoded: `{"type":"CHAN"}`})
+		// Observation carries its OWN non-empty raw_hex in the DB.
+		w.obs(fixtureObs{TxID: 1, Observer: 1, Direction: "rx", SNR: 5, RSSI: -95, Path: `["AA"]`, Timestamp: now.Add(-time.Minute).Unix(), RawHex: obsHex})
+	})
 
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
+	db := f.open(t)
 	if !db.hasObsRawHex {
 		t.Fatal("fixture precondition: observations.raw_hex must be detected (hasObsRawHex)")
 	}

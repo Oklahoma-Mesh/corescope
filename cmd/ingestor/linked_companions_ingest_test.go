@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // allClientFeatures turns on every client sub-topic and the linked-only
@@ -93,21 +94,20 @@ func TestLinkedOnlyFilterDropsUnlinkedBeforeEveryHandler(t *testing.T) {
 	}
 }
 
+// On Postgres the stats go to the ingestor_stats table (D27).
 func TestStatsFileCarriesClientUnlinkedDropped(t *testing.T) {
-	statsPath := filepath.Join(t.TempDir(), "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
 	store := newTestStore(t)
 	store.Stats.ClientUnlinkedDropped.Add(3)
 	stop := StartStatsFileWriter(store, 20*time.Millisecond)
 	defer stop()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		b, err := os.ReadFile(statsPath)
+		b, _, err := handoff.IngestorStats(store.db)
 		if err == nil && strings.Contains(string(b), `"client_unlinked_dropped":3`) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("stats file never showed client_unlinked_dropped=3: %s (err %v)", b, err)
+			t.Fatalf("ingestor_stats never showed client_unlinked_dropped=3: %s (err %v)", b, err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

@@ -1,68 +1,44 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // createTestDBMultiDay creates a test DB with packets spread across numDays days.
 // txPerDay transmissions are inserted per day, oldest day first.
 // Packets within each day are spaced 1 minute apart.
-func createTestDBMultiDay(t *testing.T, numDays, txPerDay int) string {
+func createTestDBMultiDay(t *testing.T, numDays, txPerDay int) *fixtureDB {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	execOrFail := func(s string) {
-		if _, err := conn.Exec(s); err != nil {
-			t.Fatalf("createTestDBMultiDay setup: %v", err)
-		}
-	}
-	execOrFail(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, raw_hex TEXT, hash TEXT, first_seen TEXT, route_type INTEGER, payload_type INTEGER, payload_version INTEGER, decoded_json TEXT)`)
-	execOrFail(`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_id TEXT, observer_name TEXT, direction TEXT, snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp TEXT, raw_hex TEXT)`)
-	execOrFail(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	execOrFail(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, frequency REAL)`)
-	execOrFail(`CREATE TABLE schema_version (version INTEGER)`)
-	execOrFail(`INSERT INTO schema_version (version) VALUES (1)`)
-	execOrFail(`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`)
-
-	id := 1
 	now := time.Now().UTC()
-	for day := numDays; day >= 1; day-- {
-		// Offset by +30 minutes so day boundaries don't coincide exactly with
-		// hotStartupHours/retentionHours cutoffs, preventing timing-boundary flakiness.
-		// E.g. for numDays=3: day3 starts at now-71.5h, day2 at now-47.5h, day1 at now-23.5h.
-		base := now.Add(-time.Duration(day)*24*time.Hour + 30*time.Minute)
-		for i := 0; i < txPerDay; i++ {
-			ts := base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
-			hash := fmt.Sprintf("hash%06d", id)
-			if _, err := conn.Exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)", id, "aa", hash, ts, `{}`); err != nil {
-				t.Fatalf("createTestDBMultiDay insert tx: %v", err)
+	f.fill(t, func(w *fixtureWriter) {
+		id := 1
+		for day := numDays; day >= 1; day-- {
+			// Offset by +30 minutes so day boundaries don't coincide exactly with
+			// hotStartupHours/retentionHours cutoffs, preventing timing-boundary flakiness.
+			// E.g. for numDays=3: day3 starts at now-71.5h, day2 at now-47.5h, day1 at now-23.5h.
+			base := now.Add(-time.Duration(day)*24*time.Hour + 30*time.Minute)
+			for i := 0; i < txPerDay; i++ {
+				at := base.Add(time.Duration(i) * time.Minute)
+				w.tx(fixtureTx{ID: id, RawHex: "aa", Hash: fmt.Sprintf("hash%06d", id), FirstSeen: at.Format(time.RFC3339),
+					PayloadType: 4, PayloadVersion: 1, Decoded: `{}`})
+				w.obs(fixtureObs{TxID: id, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: `[]`, Timestamp: at.Unix()})
+				id++
 			}
-			if _, err := conn.Exec("INSERT INTO observations VALUES (?,?,?,?,?,?,?,?,?,?,?)", id, id, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `[]`, ts, ""); err != nil {
-				t.Fatalf("createTestDBMultiDay insert obs: %v", err)
-			}
-			id++
 		}
-	}
-	return dbPath
+	})
+	return f
 }
 
 // waitForBackgroundLoad polls backgroundLoadDone until true or timeout.
@@ -79,13 +55,7 @@ func waitForBackgroundLoad(t *testing.T, store *PacketStore, timeout time.Durati
 }
 
 func TestHotStartupConfig_Clamp(t *testing.T) {
-	dbPath := createTestDB(t, 10)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDB(t, 10).open(t)
 
 	// hotStartupHours > retentionHours → must be clamped
 	store := NewPacketStore(db, &PacketStoreConfig{
@@ -98,13 +68,7 @@ func TestHotStartupConfig_Clamp(t *testing.T) {
 }
 
 func TestHotStartupConfig_ZeroIsDisabled(t *testing.T) {
-	dbPath := createTestDB(t, 10)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDB(t, 10).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  24,
@@ -117,13 +81,7 @@ func TestHotStartupConfig_ZeroIsDisabled(t *testing.T) {
 
 func TestHotStartup_LoadsOnlyHotWindow(t *testing.T) {
 	// 50 old packets (48h ago), 10 recent (30min ago)
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -154,13 +112,7 @@ func TestHotStartup_LoadsOnlyHotWindow(t *testing.T) {
 
 func TestHotStartup_DisabledWhenZero(t *testing.T) {
 	// 50 old (48h ago), 10 recent (30min ago) — all within 72h retention
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -178,13 +130,7 @@ func TestHotStartup_DisabledWhenZero(t *testing.T) {
 
 func TestHotStartup_loadChunk_AddsOlderData(t *testing.T) {
 	// 50 old packets (48h ago), 10 recent (30min ago)
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -227,13 +173,7 @@ func TestHotStartup_loadChunk_AddsOlderData(t *testing.T) {
 
 func TestHotStartup_BackgroundFillsToRetention(t *testing.T) {
 	// 3 days × 50 tx/day = 150 total
-	dbPath := createTestDBMultiDay(t, 3, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBMultiDay(t, 3, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -267,12 +207,7 @@ func TestHotStartup_BackgroundFillsToRetention(t *testing.T) {
 }
 
 func TestHotStartup_ChunkErrorRecovery(t *testing.T) {
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -312,13 +247,7 @@ func TestHotStartup_ChunkErrorRecovery(t *testing.T) {
 
 func TestHotStartup_SQLFallback_TriggeredForOldDate(t *testing.T) {
 	// 50 old packets (48h ago), 10 recent (30min ago)
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	// Hot load: only last 1h → 10 recent packets in memory
 	store := NewPacketStore(db, &PacketStoreConfig{
@@ -343,13 +272,7 @@ func TestHotStartup_SQLFallback_TriggeredForOldDate(t *testing.T) {
 }
 
 func TestHotStartup_PerfStats(t *testing.T) {
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -374,13 +297,7 @@ func TestHotStartup_PerfStats(t *testing.T) {
 
 func TestHotStartup_SQLFallback_NotTriggeredForRecentDate(t *testing.T) {
 	// 50 old packets (48h ago), 10 recent (30min ago)
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	// Hot load: last 1h → 10 recent packets in memory
 	store := NewPacketStore(db, &PacketStoreConfig{
@@ -403,13 +320,7 @@ func TestHotStartup_SQLFallback_NotTriggeredForRecentDate(t *testing.T) {
 
 func TestHotStartup_SQLFallback_Until(t *testing.T) {
 	// 50 old packets (48h ago), 10 recent (30min ago)
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	// Hot load: only last 1h → 10 recent in memory, oldestLoaded ~1h ago
 	store := NewPacketStore(db, &PacketStoreConfig{
@@ -434,13 +345,7 @@ func TestHotStartup_SQLFallback_Until(t *testing.T) {
 }
 
 func TestHotStartup_PerfStoreHTTP(t *testing.T) {
-	dbPath := createTestDBWithAgedPackets(t, 10, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBWithAgedPackets(t, 10, 50).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -483,13 +388,7 @@ func TestHotStartup_PerfStoreHTTP(t *testing.T) {
 func TestHotStartup_ConcurrentQueryDuringBackgroundLoad(t *testing.T) {
 	// 5 days × 200 tx/day = 1000 total — small enough to run in CI fast,
 	// large enough to give pollers >=1 query during the background fill.
-	dbPath := createTestDBMultiDay(t, 5, 200)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBMultiDay(t, 5, 200).open(t)
 
 	// Hot load: only last 24h → ~200 packets in memory
 	store := NewPacketStore(db, &PacketStoreConfig{
@@ -581,12 +480,7 @@ func (a *atomicSamples) get() int64 {
 // — instead it surfaces backgroundLoadFailed=true via GetPerfStoreStats so
 // operators see a visible failure rather than silent data loss. Munger r2 #3.
 func TestHotStartup_BackgroundLoadFailureSurfacesInPerf(t *testing.T) {
-	dbPath := createTestDBMultiDay(t, 3, 50)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := createTestDBMultiDay(t, 3, 50).open(t)
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
 		HotStartupHours: 24,

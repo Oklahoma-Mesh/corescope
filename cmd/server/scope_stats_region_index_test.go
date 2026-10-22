@@ -1,15 +1,14 @@
 package main
 
 import (
-	"database/sql"
-	"fmt"
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 // /api/scope-stats took 2.6 s on average on a production instance (17.7 s
@@ -27,93 +26,47 @@ func scopeStatsFixtureDB(tb testing.TB, numTx int) *DB {
 	tb.Helper()
 	log.SetOutput(io.Discard)
 	tb.Cleanup(func() { log.SetOutput(os.Stderr) })
-	path := filepath.Join(tb.TempDir(), "scope-stats.db")
-	rw, err := sql.Open("sqlite3", path+"?_journal_mode=WAL")
+	dsn := testSchemaDSN(tb)
+	rw, err := pgconn.Open(dsn)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	// The tables and the two competing indexes as production has them:
-	// idx_transmissions_first_seen from the ingestor's base schema
-	// (cmd/ingestor/db.go), idx_tx_scope_name (partial) from
-	// dbschema.ensureScopeNameColumn.
-	for _, ddl := range []string{
-		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY AUTOINCREMENT, raw_hex TEXT NOT NULL,
-			hash TEXT NOT NULL UNIQUE, first_seen TEXT NOT NULL, route_type INTEGER, payload_type INTEGER,
-			payload_version INTEGER, decoded_json TEXT, from_pubkey TEXT, scope_name TEXT DEFAULT NULL)`,
-		`CREATE INDEX idx_transmissions_first_seen ON transmissions(first_seen)`,
-		`CREATE INDEX idx_transmissions_payload_type ON transmissions(payload_type)`,
-		`CREATE INDEX idx_transmissions_from_pubkey ON transmissions(from_pubkey)`,
-		`CREATE INDEX idx_tx_scope_name ON transmissions(scope_name) WHERE scope_name IS NOT NULL`,
-		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_id TEXT,
-			observer_name TEXT, direction TEXT, snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp TEXT)`,
-		`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`,
-		`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-			last_seen TEXT, first_seen TEXT, frequency REAL)`,
-	} {
-		if _, err := rw.Exec(ddl); err != nil {
-			tb.Fatalf("fixture schema: %v\n%s", err, ddl)
-		}
-	}
-	regions := []string{"#be", "#be-van", "#be-ant", "#be-gnt", "#be-lge", "#nl", "#nl-ams", "#de"}
-	now := time.Now().UTC()
-	if _, err := rw.Exec("BEGIN"); err != nil {
+	defer rw.Close()
+	// Row i is i steps of 45 days / numTx before now; every fourth row is
+	// TRANSPORT_FLOOD with a named region, the rest FLOOD (unscoped by protocol).
+	if _, err := rw.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, scope_name)
+		SELECT 'aa', 'h' || lpad(i::text, 8, '0'),
+			to_char(now() AT TIME ZONE 'UTC' - i * (interval '45 days' / ?), 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+			CASE WHEN i % 4 = 0 THEN 0 ELSE 1 END, 5,
+			CASE WHEN i % 4 = 0 THEN (ARRAY['#be', '#be-van', '#be-ant', '#be-gnt', '#be-lge', '#nl', '#nl-ams', '#de'])[i % 8 + 1] END
+		FROM generate_series(0, ? - 1) AS i`, numTx, numTx); err != nil {
 		tb.Fatal(err)
 	}
-	stmt, err := rw.Prepare(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, scope_name)
-		VALUES ('aa', ?, ?, ?, 5, ?)`)
-	if err != nil {
+	if _, err := rw.Exec("ANALYZE transmissions"); err != nil { // autoanalyze would, given time
 		tb.Fatal(err)
 	}
-	// One step, computed once: i * 45 days in nanoseconds would overflow int64.
-	step := (45 * 24 * time.Hour) / time.Duration(numTx)
-	for i := 0; i < numTx; i++ {
-		ts := now.Add(-time.Duration(i) * step).Format(time.RFC3339)
-		var scope interface{}
-		route := 1 // FLOOD, unscoped by protocol
-		if i%4 == 0 {
-			route = 0 // TRANSPORT_FLOOD
-			scope = regions[i%len(regions)]
-		}
-		if _, err := stmt.Exec(fmt.Sprintf("h%08d", i), ts, route, scope); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	stmt.Close()
-	if _, err := rw.Exec("COMMIT"); err != nil {
-		tb.Fatal(err)
-	}
-	if _, err := rw.Exec("ANALYZE"); err != nil { // production runs a bounded ANALYZE (#2072)
-		tb.Fatal(err)
-	}
-	rw.Close()
-	db, err := OpenDB(path)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() { db.Close() })
-	return db
+	return openTestDBAt(tb, dsn)
 }
 
 func TestScopeStatsByRegion_UsesFirstSeenIndex(t *testing.T) {
 	db := scopeStatsFixtureDB(t, 40000)
 	since := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
-	rows, err := db.conn.Query("EXPLAIN QUERY PLAN "+scopeStatsByRegionQuery(db.dialect), since)
+	rows, err := db.conn.Query("EXPLAIN "+scopeStatsByRegionQuery(db.dialect), since)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
 	var plan []string
 	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+		var line string
+		if err := rows.Scan(&line); err != nil {
 			t.Fatal(err)
 		}
-		plan = append(plan, detail)
+		plan = append(plan, line)
 	}
-	got := strings.Join(plan, " | ")
-	if !strings.Contains(got, "idx_transmissions_first_seen") || strings.Contains(got, "idx_tx_scope_name") {
-		t.Fatalf("per-region scope count must search the window on idx_transmissions_first_seen, plan: %s", got)
+	got := strings.Join(plan, "\n")
+	if !strings.Contains(got, "idx_transmissions_first_seen") || strings.Contains(got, "idx_tx_scope_name") || strings.Contains(got, "Seq Scan") {
+		t.Fatalf("per-region scope count must search the window on idx_transmissions_first_seen, plan:\n%s", got)
 	}
 }
 

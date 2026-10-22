@@ -89,18 +89,6 @@ func TestAggregateGapsCapsKeepsMostSampled(t *testing.T) {
 
 // --- endpoint ---
 
-func seedGapsDB(t *testing.T) *DB {
-	db := seedCoverageDB(t)
-	mustExecDB(t, db, `CREATE TABLE client_rf_samples (
-		id INTEGER PRIMARY KEY AUTOINCREMENT, rx_pubkey TEXT, sampled_at TEXT, ingested_at TEXT,
-		lat REAL, lon REAL, pos_acc_m REAL, stationary INTEGER NOT NULL DEFAULT 0,
-		uptime_secs INTEGER, battery_mv INTEGER, queue_len INTEGER, errors INTEGER,
-		noise_floor INTEGER, last_rssi INTEGER, last_snr REAL, tx_air_secs INTEGER,
-		rx_air_secs INTEGER, recv INTEGER, sent INTEGER, flood_rx INTEGER, direct_rx INTEGER,
-		flood_tx INTEGER, direct_tx INTEGER, recv_errors INTEGER)`)
-	return db
-}
-
 func insTrack(t *testing.T, db *DB, rx, at string, lat, lon float64, stationary int) {
 	mustExecDB(t, db, fmt.Sprintf(
 		`INSERT INTO client_rf_samples (rx_pubkey,sampled_at,ingested_at,lat,lon,stationary,uptime_secs) VALUES ('%s','%s','t',%f,%f,%d,1)`,
@@ -116,17 +104,19 @@ func serveCoverage(srv *Server, path string) *httptest.ResponseRecorder {
 }
 
 func gapsServer(t *testing.T, rfOn bool) *Server {
-	db := seedGapsDB(t)
-	// seedCoverageDB already holds receptions; start from a known state.
-	mustExecDB(t, db, `DELETE FROM client_receptions`)
+	db := setupTestDB(t)
 	now := time.Now().UTC().Format(time.RFC3339)
 	old := time.Now().UTC().AddDate(0, 0, -40).Format(time.RFC3339)
-	insRx(t, db, "compa", "aabbcc", now, 51.30, 3.90) // heard here
-	insTrack(t, db, "compa", now, 51.30, 3.90, 0)     // driven and heard: no gap
-	insTrack(t, db, "compa", now, 51.05, 3.72, 0)     // driven, nothing: gap
-	insTrack(t, db, "compb", now, 51.10, 3.60, 0)     // other companion, nothing: gap unless ?rx=compa
-	insTrack(t, db, "compa", now, 51.20, 3.50, 1)     // parked: no gap
-	insTrack(t, db, "compa", old, 51.40, 3.40, 0)     // outside the 7-day window: no gap
+	// One companion samples once per moment: (rx_pubkey, sampled_at) is unique.
+	sampled := func(minutesAgo int) string {
+		return time.Now().UTC().Add(-time.Duration(minutesAgo) * time.Minute).Format(time.RFC3339)
+	}
+	insRx(t, db, "compa", "aabbcc", now, 51.30, 3.90)    // heard here
+	insTrack(t, db, "compa", now, 51.30, 3.90, 0)        // driven and heard: no gap
+	insTrack(t, db, "compa", sampled(1), 51.05, 3.72, 0) // driven, nothing: gap
+	insTrack(t, db, "compb", now, 51.10, 3.60, 0)        // other companion, nothing: gap unless ?rx=compa
+	insTrack(t, db, "compa", sampled(2), 51.20, 3.50, 1) // parked: no gap
+	insTrack(t, db, "compa", old, 51.40, 3.40, 0)        // outside the 7-day window: no gap
 	cfg := &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}}
 	if rfOn {
 		cfg.ClientRfSamples = &ClientRfSamplesConfig{Enabled: true}
@@ -193,4 +183,11 @@ func TestRxCoverageGapsOnlyWhenAskedAndAvailable(t *testing.T) {
 			t.Fatalf("%s: payload must not carry gaps, got %s", c.name, rr.Body.String())
 		}
 	}
+}
+
+// seedGapsDB is seedCoverageDB: the analyzer schema already holds
+// client_rf_samples.
+func seedGapsDB(t *testing.T) *DB {
+	t.Helper()
+	return seedCoverageDB(t)
 }

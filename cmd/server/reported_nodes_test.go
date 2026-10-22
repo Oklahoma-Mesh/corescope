@@ -120,8 +120,7 @@ func insRec(t *testing.T, db *DB, hk, src string, dN, dE, snr float64, at string
 
 func seedReported(t *testing.T) *Server {
 	t.Helper()
-	db := seedCoverageDB(t)
-	createClientNodeNames(t, db)
+	db := setupTestDB(t)
 	insClientName(t, db, repA, "Self Named", "2026-10-16T10:00:00.000Z")
 	insClientName(t, db, repB, "Lonely", "2026-10-16T09:00:00.000Z")
 	insClientName(t, db, repC, "Has Advert", "2026-10-16T08:00:00.000Z")
@@ -221,15 +220,6 @@ func TestReportedNodesBlacklisted(t *testing.T) {
 		if n.Pubkey == repA {
 			t.Fatal("blacklisted repeater listed")
 		}
-	}
-}
-
-// Without client_node_names (an older ingestor) the endpoint answers an empty
-// list, not an error.
-func TestReportedNodesWithoutTable(t *testing.T) {
-	srv := &Server{db: setupTestDBv2(t), cfg: &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}}}
-	if resp := getReported(t, srv); len(resp.Nodes) != 0 {
-		t.Fatalf("nodes = %v, want none", resp.Nodes)
 	}
 }
 

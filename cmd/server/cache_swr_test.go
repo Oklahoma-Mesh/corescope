@@ -210,7 +210,7 @@ func TestRegionObsColdMissDoesNotBlockCachedRegion(t *testing.T) {
 }
 
 func TestAreaNodesServesStaleWhileRefreshing(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, lat, lon) VALUES ('pk-fresh', 50.85, 4.35)`)
 	cfg := &Config{Areas: map[string]AreaEntry{
 		"BEL": {Label: "Belgium", Polygon: [][2]float64{{50.0, 2.5}, {51.5, 2.5}, {51.5, 6.4}, {50.0, 6.4}}},

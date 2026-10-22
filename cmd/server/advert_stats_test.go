@@ -20,9 +20,6 @@ func insertAdvertTx(t *testing.T, db *DB, pubkey, hash string, rt int, ts time.T
 		t.Fatalf("insert transmission: %v", err)
 	}
 	// Fixtures represent ingestor output: canonical routing alone is not evidence.
-	if _, err := db.conn.Exec(`CREATE TABLE IF NOT EXISTS advert_route_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT,tx_id INTEGER,bit INTEGER,UNIQUE(tx_id,bit))`); err != nil {
-		t.Fatal(err)
-	}
 	if rt == RouteFlood {
 		if _, err := db.conn.Exec(`INSERT INTO advert_route_evidence(tx_id,bit) SELECT id,1 FROM transmissions WHERE hash=?`, hash); err != nil {
 			t.Fatal(err)
@@ -64,9 +61,6 @@ func TestCountFloodAdverts(t *testing.T) {
 // counting recent flood adverts only (zero-hop and out-of-window excluded).
 func TestNodeDetailIncludesFloodAdvertCount(t *testing.T) {
 	srv, router := setupTestServer(t)
-	if _, err := srv.db.conn.Exec(`CREATE TABLE advert_route_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT,tx_id INTEGER,bit INTEGER,UNIQUE(tx_id,bit))`); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
 	ins := func(hash string, rt int, ts time.Time) {
 		insertAdvertTx(t, srv.db, "aabbccdd11223344", hash, rt, ts)
@@ -131,10 +125,10 @@ func TestNodeDetailFloodCountAgreesWithRouteEvidence(t *testing.T) {
 	for _, firstRoute := range []int{RouteDirect, RouteFlood, RouteTransportFlood} {
 		t.Run(fmt.Sprint(firstRoute), func(t *testing.T) {
 			srv, router := setupTestServer(t)
-			if _, err := srv.db.conn.Exec(`CREATE TABLE IF NOT EXISTS advert_route_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id INTEGER, bit INTEGER, UNIQUE(tx_id,bit))`); err != nil {
+			const pubkey = "aabbccdd11223344"
+			if _, err := srv.db.conn.Exec(`DELETE FROM observations WHERE transmission_id IN (SELECT id FROM transmissions WHERE from_pubkey=?)`, pubkey); err != nil {
 				t.Fatal(err)
 			}
-			const pubkey = "aabbccdd11223344"
 			if _, err := srv.db.conn.Exec(`DELETE FROM transmissions WHERE from_pubkey=?`, pubkey); err != nil {
 				t.Fatal(err)
 			}
@@ -155,28 +149,5 @@ func TestNodeDetailFloodCountAgreesWithRouteEvidence(t *testing.T) {
 				t.Errorf("mixed advert must contribute one flood count regardless of first route %d: %v", firstRoute, response.Node["flood_advert_count_7d"])
 			}
 		})
-	}
-}
-
-func TestNodeDetailLegacyFloodCountIsUnavailable(t *testing.T) {
-	srv, router := setupTestServer(t)
-	if _, err := srv.db.conn.Exec(`DROP TABLE IF EXISTS advert_route_evidence`); err != nil {
-		t.Fatal(err)
-	}
-	insertAdvertTx(t, srv.db, "aabbccdd11223344", "legacy-flood", RouteFlood, time.Now().Add(-time.Hour))
-	if _, err := srv.db.conn.Exec(`DROP TABLE advert_route_evidence`); err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/nodes/aabbccdd11223344", nil))
-	var response NodeDetailResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if w.Code != 200 {
-		t.Fatal(w.Code)
-	}
-	if _, ok := response.Node["flood_advert_count_7d"]; ok {
-		t.Errorf("missing evidence table must not report a proven count: %v", response.Node["flood_advert_count_7d"])
 	}
 }

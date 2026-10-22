@@ -1,7 +1,6 @@
 package main
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -370,7 +369,7 @@ func TestDeclaredRegionsCurrentIsLatestObservation(t *testing.T) {
 			t.Fatalf("insert %s: %v", at, err)
 		}
 	}
-	// Deliberately inserted newest-first, so a query ordering by rowid or by
+	// Deliberately inserted newest-first, so a query ordering by id or by
 	// ingest order would pick the wrong one.
 	ins("2026-08-18T10:00:00.000Z", "be,be-vlg,be-van")
 	ins("2026-08-17T10:00:00.000Z", "be,be-vlg")
@@ -480,23 +479,8 @@ func TestCurrentDeclaredRegionsNormalizesTargetCase(t *testing.T) {
 // index seek on idx_ndr_prune rather than a full table scan.
 func TestPruneClientDeclaredRegionsUsesIndex(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN DELETE FROM node_declared_regions WHERE observed_at < ?`, "2026-01-01T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
-	if !strings.Contains(plan, "idx_ndr_prune") {
-		t.Fatalf("retention DELETE should use idx_ndr_prune, plan was:\n%s", plan)
-	}
+	plan := explainPlan(t, s, `DELETE FROM node_declared_regions WHERE observed_at < ?`, "2026-01-01T00:00:00Z")
+	assertIndexScan(t, plan, "idx_ndr_prune", "node_declared_regions")
 }
 
 // TestPruneOldClientDeclaredRegions verifies the declared-regions reaper

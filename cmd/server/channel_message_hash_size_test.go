@@ -10,7 +10,7 @@ import (
 // sent with, as path_hash_size (not hash_size: nodes already use that key for
 // the size a node is observed to use). /api/channels/{hash}/messages is served
 // by the DB query when a DB is attached and by the in-memory store otherwise,
-// and the DB query has a v3 and a pre-v3 shape, so all three must carry it.
+// so both must carry it.
 // 0 = the packet does not encode one (see packetpath.HashSize).
 
 var chHashSizeWant = map[string]float64{
@@ -26,7 +26,7 @@ func setupChannelHashSizeDB(t *testing.T) *DB {
 }
 
 // seedChannelHashSize writes one channel message per chHashSizeWant entry, each
-// heard by one observation, in the observation shape of db's schema.
+// heard by one observation.
 func seedChannelHashSize(t *testing.T, db *DB) *DB {
 	t.Helper()
 	if _, err := db.conn.Exec(`INSERT INTO observers (id, name, iata) VALUES ('obs1', 'Observer One', 'BRU')`); err != nil {
@@ -44,20 +44,15 @@ func seedChannelHashSize(t *testing.T, db *DB) *DB {
 	}
 	for i, r := range rows {
 		ts := now.Add(time.Duration(i-len(rows)) * time.Minute)
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
-			VALUES (?, ?, ?, ?, 5, '{"type":"CHAN","channel":"#hashsize","text":"Alice: msg"}', '#hashsize')`,
-			r.rawHex, r.hash, ts.Format(time.RFC3339), r.routeType)
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
+			VALUES (?, ?, ?, ?, 5, '{"type":"CHAN","channel":"#hashsize","text":"Alice: msg"}', '#hashsize') RETURNING id`,
+			r.rawHex, r.hash, ts.Format(time.RFC3339), r.routeType).Scan(&txID)
 		if err != nil {
 			t.Fatalf("insert tx %s: %v", r.hash, err)
 		}
-		txID, _ := res.LastInsertId()
-		obsSQL := `INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
-			VALUES (?, 1, 9.5, -90, '[]', ?)`
-		if !db.isV3 {
-			obsSQL = `INSERT INTO observations (transmission_id, observer_id, observer_name, snr, rssi, path_json, timestamp)
-			VALUES (?, 'obs1', 'Observer One', 9.5, -90, '[]', ?)`
-		}
-		if _, err := db.conn.Exec(obsSQL, txID, ts.Unix()); err != nil {
+		if _, err := db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
+			VALUES (?, 1, 9.5, -90, '[]', ?)`, txID, ts.Unix()); err != nil {
 			t.Fatalf("insert obs %s: %v", r.hash, err)
 		}
 	}
@@ -99,19 +94,6 @@ func assertChannelMessageHashSizes(t *testing.T, messages []map[string]interface
 func TestDBGetChannelMessagesCarriesHashSize(t *testing.T) {
 	db := setupChannelHashSizeDB(t)
 	defer db.Close()
-	messages, _, err := db.GetChannelMessages("#hashsize", 100, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertChannelMessageHashSizes(t, messages)
-}
-
-func TestDBGetChannelMessagesCarriesHashSizeV2Schema(t *testing.T) {
-	db := seedChannelHashSize(t, setupTestDBv2(t))
-	defer db.Close()
-	if db.isV3 {
-		t.Fatal("precondition: setupTestDBv2 must give the pre-v3 schema")
-	}
 	messages, _, err := db.GetChannelMessages("#hashsize", 100, 0)
 	if err != nil {
 		t.Fatal(err)

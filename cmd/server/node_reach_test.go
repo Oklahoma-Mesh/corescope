@@ -2,39 +2,31 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"strconv"
 	"strings"
 	"testing"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
-// newReachScanTestDB builds a minimal observer_idx-schema DB with two rows whose
-// path contains "01FA" and one that does not, for scanReachRows coverage.
+// newReachScanTestDB builds a DB with two rows whose path contains "01FA" and
+// one that does not, for scanReachRows coverage.
 func newReachScanTestDB(t *testing.T) *DB {
 	t.Helper()
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := setupTestDB(t)
 	stmts := []string{
-		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, from_pubkey TEXT, payload_type INTEGER)`,
-		`CREATE TABLE observers (id TEXT, inactive INTEGER)`,
-		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_idx INTEGER, snr REAL, path_json TEXT, timestamp INTEGER)`,
-		`INSERT INTO observers (id) VALUES ('OBS1')`, // rowid 1
-		`INSERT INTO transmissions (id, from_pubkey, payload_type) VALUES (1,'FF00',4),(2,'',5),(3,'',5)`,
+		`INSERT INTO observers (id, idx) VALUES ('OBS1', 1)`,
+		`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type) VALUES
+			(1,'','reach-1','','FF00',4),(2,'','reach-2','','',5),(3,'','reach-3','','',5)`,
 		`INSERT INTO observations (id, transmission_id, observer_idx, snr, path_json, timestamp) VALUES
 			(1,1,1,-7.0,'["AA","01FA","BB"]',1000),
 			(2,2,1,NULL,'["01FA","CC"]',1000),
 			(3,3,1,-5.0,'["AA","CC"]',1000)`, // no 01FA → excluded
 	}
 	for _, s := range stmts {
-		if _, err := conn.Exec(s); err != nil {
+		if _, err := db.conn.Exec(s); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return &DB{conn: conn}
+	return db
 }
 
 // resolver that only resolves the exact tokens it's told are unique.
@@ -178,7 +170,6 @@ func TestScanReachRows_CapTruncates(t *testing.T) {
 	defer func(orig int) { reachScanRowLimit = orig }(reachScanRowLimit)
 	reachScanRowLimit = 1 // newReachScanTestDB has 2 matching rows
 	db := newReachScanTestDB(t)
-	defer db.conn.Close()
 	srv := &Server{db: db}
 	rows, _ := srv.scanReachRows(context.Background(), map[string]bool{"01FA": true}, 0)
 	if len(rows) != 1 {
@@ -263,7 +254,6 @@ func TestAttributeDirections_ObserverAggregatesAcrossRows(t *testing.T) {
 
 func TestScanReachRows_DecodesRows(t *testing.T) {
 	db := newReachScanTestDB(t)
-	defer db.conn.Close()
 	srv := &Server{db: db}
 	rows, _ := srv.scanReachRows(context.Background(), map[string]bool{"01FA": true}, 0)
 	if len(rows) != 2 {
@@ -295,47 +285,26 @@ func TestScanReachRows_DecodesRows(t *testing.T) {
 // With the default join order SQLite picked SCAN transmissions (every row)
 // and probed observations per transmission: 3.2-3.3 s on an 18M-observation
 // database against 1.8-2.0 s when it starts from idx_observations_timestamp.
+// On Postgres: a window holding a sliver of the rows must be read through
+// idx_observations_timestamp, with no sequential scan of observations or
+// transmissions (the one-row observers table may be scanned).
 func TestReachScanStartsFromObservationsTimeIndex(t *testing.T) {
 	db := newReachScanTestDB(t)
-	// The planner's choice depends on sqlite_stat1. These are the statistics
-	// ANALYZE produced on that database (18.3M observations, 1.5M
-	// transmissions), loaded so the test plans like production does.
 	for _, s := range []string{
-		`CREATE INDEX idx_observations_timestamp ON observations(timestamp)`,
-		`CREATE INDEX idx_observations_tx_ts ON observations(transmission_id, timestamp)`,
+		`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type)
+			SELECT i, '', 'reach-bulk-' || i, '', '', 5 FROM generate_series(10, 20009) AS i`,
+		`INSERT INTO observations (id, transmission_id, observer_idx, snr, path_json, timestamp)
+			SELECT i, i, 1, -5.0, '["AA","CC"]', 1000 + i FROM generate_series(10, 20009) AS i`,
 		`ANALYZE`,
-		`DELETE FROM sqlite_stat1`,
-		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
-			('observations', 'idx_observations_timestamp', '18270402 4'),
-			('observations', 'idx_observations_tx_ts', '18270402 11 3'),
-			('observations', NULL, '18270402'),
-			('transmissions', NULL, '1517599'),
-			('observers', NULL, '88')`,
-		`ANALYZE sqlite_master`,
 	} {
 		if _, err := db.conn.Exec(s); err != nil {
 			t.Fatal(err)
 		}
 	}
-	args := []interface{}{int64(0), `%"01FA"%`, `%"01FA00"%`, 10}
-	rows, err := db.conn.Query("EXPLAIN QUERY PLAN "+reachScanSQL(db.dialect, 2), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var steps []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		steps = append(steps, detail)
-	}
-	if len(steps) == 0 {
-		t.Fatal("no query plan")
-	}
-	if !strings.Contains(steps[0], "o USING INDEX idx_observations_timestamp") {
-		t.Fatalf("reach scan must start from observations by timestamp; plan: %q", steps)
+	args := []interface{}{int64(20990), `%"01FA"%`, `%"01FA00"%`, 10}
+	plan := explainPlan(t, db.conn, reachScanSQL(db.dialect, 2), args...)
+	if !strings.Contains(plan, "idx_observations_timestamp") ||
+		strings.Contains(plan, "Seq Scan on observations") || strings.Contains(plan, "Seq Scan on transmissions") {
+		t.Fatalf("reach scan must start from observations by timestamp; plan:\n%s", plan)
 	}
 }

@@ -13,11 +13,7 @@ import (
 )
 
 func TestIssue1690_LastSeenUpdatedOnObservation(t *testing.T) {
-	s, err := OpenStore(tempDBPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := newTestStore(t)
 
 	hash := "abcdef1690cafebabe"
 	weekAgo := time.Now().UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339)

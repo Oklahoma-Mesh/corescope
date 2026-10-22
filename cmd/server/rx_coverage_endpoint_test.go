@@ -8,17 +8,8 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func seedCoverageDB(t *testing.T) *DB {
-	db := setupTestDBv2(t)
-	mustExecDB(t, db, `CREATE TABLE client_receptions (
-		id INTEGER PRIMARY KEY AUTOINCREMENT, rx_pubkey TEXT, heard_key TEXT, heard_keylen INTEGER,
-		rssi INTEGER, snr REAL, lat REAL, lon REAL, pos_acc_m REAL, rx_at TEXT, ingested_at TEXT, src TEXT)`)
-	mustExecDB(t, db, `CREATE TABLE client_observers (pubkey TEXT PRIMARY KEY, name TEXT, last_seen TEXT)`)
-	return db
-}
-
 func TestQueryCoverageRowsByPrefixAndBBox(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src)
 		VALUES ('comp','aabbcc',3,-6,51.05,3.72,'t','t','rxlog')`)
 	srv := &Server{db: db, cfg: &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}}}
@@ -37,7 +28,7 @@ func TestQueryCoverageRowsByPrefixAndBBox(t *testing.T) {
 }
 
 func TestMobileRxStats(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src) VALUES ('compA','aabbcc',3,-6,51.05,3.72,'t1','t','rxlog')`)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src) VALUES ('compB','aabbcc',3,-8,51.06,3.73,'t2','t','rxlog')`)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src) VALUES ('compA','ffeedd',3,-5,51.07,3.74,'t3','t','rxlog')`)
@@ -61,7 +52,7 @@ func serveRxCoverage(srv *Server, path string) *httptest.ResponseRecorder {
 const nodePK = "aabbcc0000000000000000000000000000000000000000000000000000000000"
 
 func TestRxCoverageEndpointGeoJSON(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src)
 		VALUES ('comp','aabbcc',3,-6,51.05,3.72,'t','t','rxlog')`)
 	srv := &Server{db: db, cfg: &Config{ClientRxCoverage: &ClientRxCoverageConfig{Enabled: true}}}
@@ -97,7 +88,7 @@ func TestRxCoverageEndpointGeoJSON(t *testing.T) {
 // hides — not just the node name.
 func TestNodeRxCoverageHidesBlacklistedAndHidden(t *testing.T) {
 	const hidPK = "ddee110000000000000000000000000000000000000000000000000000000000"
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src)
 		VALUES ('comp','aabbcc',3,-6,51.05,3.72,'t','t','rxlog')`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key,name,role,last_seen,first_seen,advert_count) VALUES ('`+hidPK+`','🚫Secret','repeater','t','t',1)`)
@@ -113,4 +104,11 @@ func TestNodeRxCoverageHidesBlacklistedAndHidden(t *testing.T) {
 	if code := serveRxCoverage(srv, "/api/nodes/"+hidPK+"/rx-coverage?bbox=50,3,52,4").Code; code != 404 {
 		t.Fatalf("hidden-prefix node coverage should be 404, got %d", code)
 	}
+}
+
+// seedCoverageDB is the database the client-reception tests start from. The
+// analyzer schema already holds client_receptions and client_observers.
+func seedCoverageDB(t *testing.T) *DB {
+	t.Helper()
+	return setupTestDB(t)
 }

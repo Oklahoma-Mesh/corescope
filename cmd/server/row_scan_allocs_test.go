@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -13,21 +11,13 @@ import (
 // into the []interface{}), so every row allocated them all again, plus the
 // slice and its growth: about 330MB of the allocations loadChunk made over a
 // startup on a week of a busy network. Scan overwrites every target on each
-// row, so one set serves the whole loop. On this fixture that took each
-// loader from about 89 allocations per row to about 67; the limits sit
-// between.
+// row, so one set serves the whole loop: about 22 fewer allocations per row.
+// On this fixture the loaders make about 56 allocations per row on Postgres;
+// the limits sit halfway to the cost of rebuilding the targets.
 
 func rowScanStore(t *testing.T, n int) *PacketStore {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "rows.db")
-	createTestDBAt(t, dbPath, n)
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := createTestDBAt(t, n).open(t)
 	return NewPacketStore(db, &PacketStoreConfig{})
 }
 
@@ -54,9 +44,9 @@ func TestBulkLoadersReuseScanTargets(t *testing.T) {
 		limit float64
 		load  func(*PacketStore) error
 	}{
-		{"Load", 78, func(s *PacketStore) error { return s.Load() }},
-		{"LoadChunked", 83, func(s *PacketStore) error { return s.LoadChunked(500) }},
-		{"loadChunk", 78, func(s *PacketStore) error {
+		{"Load", 67, func(s *PacketStore) error { return s.Load() }},
+		{"LoadChunked", 68, func(s *PacketStore) error { return s.LoadChunked(500) }},
+		{"loadChunk", 67, func(s *PacketStore) error {
 			from := time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
 			return s.loadChunk(from, from.Add(72*time.Hour))
 		}},

@@ -14,22 +14,13 @@ import (
 // alone cannot reconstruct the complete set of known route families.
 func advertEvidenceFixture(t *testing.T, raw string, bits ...int) (*DB, *sql.DB) {
 	t.Helper()
-	path := createTestDBWithResolvedPath(t, 1, []string{"fixture-relay"})
-	w, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_foreign_keys=on")
-	if err != nil {
+	db, w := openTestDBWithWriter(t)
+	seedRelayedTx(t, w, "fixture-relay")
+	now := time.Now().UTC().Add(-time.Minute)
+	if _, err := w.Exec(`UPDATE transmissions SET raw_hex=?, route_type=?, first_seen=?, last_seen=?, from_pubkey='fixture-origin'`, raw, int(raw[1]-'0')&3, now.Format(time.RFC3339), now.Unix()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { w.Close() })
-	for _, stmt := range []string{
-		`ALTER TABLE transmissions ADD COLUMN from_pubkey TEXT`,
-		`CREATE TABLE advert_route_evidence (id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id INTEGER NOT NULL REFERENCES transmissions(id) ON DELETE CASCADE, bit INTEGER NOT NULL CHECK (bit IN (1,2)), UNIQUE(tx_id,bit))`,
-	} {
-		if _, err := w.Exec(stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	now := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
-	if _, err := w.Exec(`UPDATE transmissions SET raw_hex=?, route_type=?, first_seen=?, from_pubkey='fixture-origin'; UPDATE observations SET raw_hex=?, timestamp=?`, raw, int(raw[1]-'0')&3, now, raw, now); err != nil {
+	if _, err := w.Exec(`UPDATE observations SET raw_hex=?, timestamp=?`, raw, now.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	for _, bit := range bits {
@@ -37,18 +28,13 @@ func advertEvidenceFixture(t *testing.T, raw string, bits ...int) (*DB, *sql.DB)
 			t.Fatal(err)
 		}
 	}
-	db, err := OpenDB(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.conn.Close() })
 	return db, w
 }
 
 func TestAdvertRouteEvidenceNodeAPIHonorsRequestedLimit(t *testing.T) {
 	db, w := advertEvidenceFixture(t, "1100aa", 1)
 	for id := 2; id <= 24; id++ {
-		if _, err := w.Exec(`INSERT INTO transmissions(id,hash,raw_hex,first_seen,payload_type,route_type,from_pubkey) SELECT ?,?,'1100aa',first_seen,4,1,'fixture-origin' FROM transmissions WHERE id=1`, id, fmt.Sprintf("node-advert-%d", id)); err != nil {
+		if _, err := w.Exec(`INSERT INTO transmissions(id,hash,raw_hex,first_seen,last_seen,payload_type,route_type,from_pubkey) SELECT ?,?,'1100aa',first_seen,last_seen,4,1,'fixture-origin' FROM transmissions WHERE id=1`, id, fmt.Sprintf("node-advert-%d", id)); err != nil {
 			t.Fatal(err)
 		}
 		mask := id % 4
@@ -79,19 +65,14 @@ func TestAdvertRouteEvidenceNodeAPIHonorsRequestedLimit(t *testing.T) {
 // Measures the added bulk-load work and an idle feed at a 30K-packet scale.
 // Both paths touch indexed compact evidence, never observation raw frames.
 func BenchmarkAdvertEvidence30K(b *testing.B) {
-	conn, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
+	db := setupTestDB(b)
+	if _, err := db.conn.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen)
+			SELECT n, '', 'bench-' || n, '' FROM generate_series(1, 30000) AS n;
+		INSERT INTO advert_route_evidence(tx_id,bit) SELECT n, 1 FROM generate_series(1, 30000) AS n
+			UNION ALL SELECT n, 2 FROM generate_series(1, 30000) AS n;
+		ANALYZE advert_route_evidence`); err != nil {
 		b.Fatal(err)
 	}
-	conn.SetMaxOpenConns(1)
-	defer conn.Close()
-	if _, err := conn.Exec(`CREATE TABLE advert_route_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT,tx_id INTEGER,bit INTEGER,UNIQUE(tx_id,bit));
-		WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<30000)
-		INSERT INTO advert_route_evidence(tx_id,bit) SELECT n,1 FROM ids UNION ALL SELECT n,2 FROM ids`); err != nil {
-		b.Fatal(err)
-	}
-	db := &DB{conn: conn}
-	db.advertEvidenceTable.Store(true)
 	ids := make([]int, 30000)
 	for i := range ids {
 		ids[i] = i + 1
@@ -208,7 +189,7 @@ func TestAdvertRouteEvidencePollRetryAndUnknownTransmission(t *testing.T) {
 		t.Fatal("failed feed read advanced cursor")
 	}
 	if _, err := w.Exec(`ALTER TABLE evidence_unavailable RENAME TO advert_route_evidence;
-		INSERT INTO transmissions(id,hash,raw_hex,first_seen,payload_type,route_type,from_pubkey) SELECT 2,'late-advert','1100aa',first_seen,4,1,'fixture-late' FROM transmissions WHERE id=1;
+		INSERT INTO transmissions(id,hash,raw_hex,first_seen,last_seen,payload_type,route_type,from_pubkey) SELECT 2,'late-advert','1100aa',first_seen,last_seen,4,1,'fixture-late' FROM transmissions WHERE id=1;
 		INSERT INTO advert_route_evidence(tx_id,bit) VALUES(2,1),(2,2),(1,2)`); err != nil {
 		t.Fatal(err)
 	}
@@ -309,8 +290,17 @@ func TestAdvertRouteEvidencePollSameObservationID(t *testing.T) {
 			maxObs, maxTx := db.GetMaxObservationID(), db.GetMaxTransmissionID()
 			// This matches the ingestor's conflict update: neither observation
 			// ID nor timestamp advances, and the final raw matches the first.
-			if _, err := w.Exec(`UPDATE observations SET raw_hex=? WHERE id=1; INSERT INTO advert_route_evidence(tx_id,bit) VALUES(1,?); UPDATE observations SET raw_hex=? WHERE id=1`, tc.second, tc.secondBit, tc.first); err != nil {
-				t.Fatal(err)
+			for _, st := range []struct {
+				q   string
+				arg interface{}
+			}{
+				{`UPDATE observations SET raw_hex=? WHERE id=1`, tc.second},
+				{`INSERT INTO advert_route_evidence(tx_id,bit) VALUES(1,?)`, tc.secondBit},
+				{`UPDATE observations SET raw_hex=? WHERE id=1`, tc.first},
+			} {
+				if _, err := w.Exec(st.q, st.arg); err != nil {
+					t.Fatal(err)
+				}
 			}
 			s.IngestNewFromDB(maxTx, 100)
 			s.IngestNewObservations(maxObs, 100)
@@ -333,71 +323,16 @@ func TestAdvertRouteEvidencePollSameObservationID(t *testing.T) {
 	}
 }
 
-func TestAdvertRouteEvidenceMissingTableIsUnknown(t *testing.T) {
-	db, w := advertEvidenceFixture(t, "1100aa")
-	if _, err := w.Exec(`DROP TABLE advert_route_evidence`); err != nil {
-		t.Fatal(err)
-	}
-	// Reopen after removing the table to exercise legacy read-only detection.
-	legacy, err := OpenDB(db.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacy.conn.Close()
-	s := NewPacketStore(legacy, &PacketStoreConfig{})
-	s.useResolvedPathIndex = true
-	s.initResolvedPathIndex()
-	if err := s.Load(); err != nil {
-		t.Fatal(err)
-	}
-	assertAdvertEvidenceViews(t, s, "other")
-	var count int
-	if err := w.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='advert_route_evidence'`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatal("read-only server created legacy evidence table")
-	}
-}
-
-func TestAdvertRouteEvidenceTableAppearsAfterStartup(t *testing.T) {
-	db, w := advertEvidenceFixture(t, "1100aa")
-	var schema string
-	if err := w.QueryRow(`SELECT sql FROM sqlite_master WHERE name='advert_route_evidence'`).Scan(&schema); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Exec(`DROP TABLE advert_route_evidence`); err != nil {
-		t.Fatal(err)
-	}
-	s := NewPacketStore(db, &PacketStoreConfig{})
-	if err := s.Load(); err != nil {
-		t.Fatal(err)
-	}
-	if s.byTxID[1].AdvertRouteEvidence != 0 {
-		t.Fatal("legacy load invented evidence")
-	}
-	s.GetRelayAirtimeShareWithWindow(TimeWindow{})
-	if _, err := w.Exec(schema + `; INSERT INTO advert_route_evidence(tx_id,bit) VALUES(1,1),(1,2)`); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.pollAdvertEvidence(500); err != nil {
-		t.Fatal(err)
-	}
-	rows := s.GetRelayAirtimeShareWithWindow(TimeWindow{})["rows"].([]map[string]interface{})
-	if len(rows) != 1 || rows[0]["advert_kind"] != "mixed" {
-		t.Fatalf("late migration did not refresh legacy store: %v", rows)
-	}
-}
-
 func TestAdvertRouteEvidencePollRejectsPartialBatch(t *testing.T) {
 	db, w := advertEvidenceFixture(t, "1100aa", 1)
-	w.SetMaxOpenConns(1)
 	s := NewPacketStore(db, &PacketStoreConfig{})
 	if err := s.Load(); err != nil {
 		t.Fatal(err)
 	}
 	before := s.advertEvidenceCursor
-	if _, err := w.Exec(`PRAGMA ignore_check_constraints=ON; INSERT INTO advert_route_evidence(tx_id,bit) VALUES(1,2),(1,3)`); err != nil {
+	// Lift the CHECK so the corrupt row can be written at all.
+	if _, err := w.Exec(`ALTER TABLE advert_route_evidence DROP CONSTRAINT advert_route_evidence_bit_check;
+		INSERT INTO advert_route_evidence(tx_id,bit) VALUES(1,2),(1,3)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.pollAdvertEvidence(500); err == nil {
@@ -406,7 +341,8 @@ func TestAdvertRouteEvidencePollRejectsPartialBatch(t *testing.T) {
 	if s.advertEvidenceCursor != before || s.byTxID[1].AdvertRouteEvidence != 1 {
 		t.Fatal("partial failed batch changed evidence or cursor")
 	}
-	if _, err := w.Exec(`DELETE FROM advert_route_evidence WHERE bit=3; PRAGMA ignore_check_constraints=OFF`); err != nil {
+	if _, err := w.Exec(`DELETE FROM advert_route_evidence WHERE bit=3;
+		ALTER TABLE advert_route_evidence ADD CONSTRAINT advert_route_evidence_bit_check CHECK (bit IN (1, 2))`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.pollAdvertEvidence(500); err != nil {

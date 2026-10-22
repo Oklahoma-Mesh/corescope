@@ -99,13 +99,12 @@ func insertTx(t *testing.T, s *Store, raw string, payloadType int, channel strin
 	if channel != "" {
 		ch = channel
 	}
-	res, err := s.db.Exec(`INSERT INTO transmissions(raw_hex, hash, first_seen, payload_type, decoded_json, channel_hash, scope_name)
-		VALUES(?,?,?,?,?,?,?)`, raw, fmt.Sprintf("kb-%d", txSeq.Add(1)), "2026-10-01T00:00:00Z",
-		payloadType, decoded, ch, scope)
-	if err != nil {
+	var id int64
+	if err := s.db.QueryRow(`INSERT INTO transmissions(raw_hex, hash, first_seen, payload_type, decoded_json, channel_hash, scope_name)
+		VALUES(?,?,?,?,?,?,?) RETURNING id`, raw, fmt.Sprintf("kb-%d", txSeq.Add(1)), "2026-10-01T00:00:00Z",
+		payloadType, decoded, ch, scope).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	id, _ := res.LastInsertId()
 	return id
 }
 
@@ -611,21 +610,6 @@ func TestKeyBackfillPrunesFeedWithoutPass(t *testing.T) {
 // transmission retention deletes would scan the whole feed.
 func TestTxRewriteFeedTxIDIsIndexed(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT id FROM tx_rewrite_feed WHERE tx_id = ?`, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-	}
-	if !strings.Contains(strings.Join(plan, " | "), "idx_tx_rewrite_feed_tx") {
-		t.Fatalf("lookup by tx_id does not use idx_tx_rewrite_feed_tx: %v", plan)
-	}
+	plan := explainPlan(t, s, `SELECT id FROM tx_rewrite_feed WHERE tx_id = ?`, 1)
+	assertIndexScan(t, plan, "idx_tx_rewrite_feed_tx", "tx_rewrite_feed")
 }

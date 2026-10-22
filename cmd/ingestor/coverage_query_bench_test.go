@@ -1,8 +1,6 @@
 package main
 
 import (
-	"fmt"
-	"math/rand"
 	"strings"
 	"testing"
 )
@@ -23,36 +21,24 @@ func BenchmarkCoverageQuery(b *testing.B) {
 	const n = 1_000_000
 	const prefixPool = 2000 // distinct 3-byte heard_key prefixes
 
-	dir := b.TempDir()
-	s, err := OpenStore(dir + "/bench.db")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer s.Close()
+	s := openTestStoreAt(b, testStoreDSN(b))
 
-	rng := rand.New(rand.NewSource(1))
-	tx, err := s.db.Begin()
-	if err != nil {
+	// Seeded in one statement: a million single-row round trips would take
+	// minutes. setseed keeps the data the same from run to run.
+	if _, err := s.db.Exec(`SELECT setseed(0.1)`); err != nil {
 		b.Fatal(err)
 	}
-	stmt, err := tx.Prepare(`INSERT INTO client_receptions
+	// rx_at carries i so (rx_pubkey,heard_key,rx_at) stays unique.
+	if _, err := s.db.Exec(`INSERT INTO client_receptions
 		(rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src)
-		VALUES (?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
+		SELECT lpad(to_hex(floor(random()*500)::int), 64, '0'),
+		       lpad(to_hex(floor(random()*?)::int), 6, '0'), 3, -6.0,
+		       51.0 + random()*0.4, 3.5 + random()*0.4, -- ~44 km metro span
+		       't' || i, 'x', 'rxlog'
+		FROM generate_series(0, ? - 1) AS i`, prefixPool, n); err != nil {
 		b.Fatal(err)
 	}
-	for i := 0; i < n; i++ {
-		hk := fmt.Sprintf("%06x", rng.Intn(prefixPool))
-		lat := 51.0 + rng.Float64()*0.4 // ~44 km metro span
-		lon := 3.5 + rng.Float64()*0.4
-		rxpk := fmt.Sprintf("%064x", rng.Intn(500))
-		// rx_at carries i so (rx_pubkey,heard_key,rx_at) stays unique.
-		if _, err := stmt.Exec(rxpk, hk, 3, -6.0, lat, lon, fmt.Sprintf("t%d", i), "x", "rxlog"); err != nil {
-			b.Fatal(err)
-		}
-	}
-	stmt.Close()
-	if err := tx.Commit(); err != nil {
+	if _, err := s.db.Exec(`ANALYZE client_receptions`); err != nil {
 		b.Fatal(err)
 	}
 

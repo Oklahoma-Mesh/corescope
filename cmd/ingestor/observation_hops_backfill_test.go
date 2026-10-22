@@ -32,11 +32,20 @@ func hopRows(s *Store) (n int) {
 	return
 }
 
-// hopSchemaObjects lists the index's tables and triggers present in the DB.
+// hopSchemaObjects lists the index's tables, indexes, triggers and functions
+// present in the store's schema.
 func hopSchemaObjects(t *testing.T, s *Store) []string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT type || ' ' || name FROM sqlite_master
-		WHERE name LIKE 'observation_hops%' OR name LIKE 'trg_observation_hops%' ORDER BY name`)
+	rows, err := s.db.Query(`SELECT kind || ' ' || name FROM (
+		SELECT CASE relkind WHEN 'r' THEN 'table' WHEN 'i' THEN 'index' ELSE relkind::text END AS kind, relname AS name
+		FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname LIKE 'observation_hops%'
+		UNION ALL
+		SELECT 'trigger', tg.tgname FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid
+		WHERE c.relnamespace = current_schema()::regnamespace AND NOT tg.tgisinternal AND tg.tgname LIKE 'trg_observation_hops%'
+		UNION ALL
+		SELECT 'function', proname FROM pg_proc
+		WHERE pronamespace = current_schema()::regnamespace AND proname LIKE 'observation_hops%'
+	) o ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,9 +534,14 @@ func TestTrimStoppedMidwayKeepsMarkHonest(t *testing.T) {
 	if hopRows(s) != 4 {
 		t.Fatalf("setup: %d hop rows, want 4", hopRows(s))
 	}
-	if _, err := s.db.Exec(`CREATE TRIGGER test_trim_fails BEFORE DELETE ON observation_hops
-		WHEN OLD.hop = 'ZZ' BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
-		t.Fatal(err)
+	for _, stmt := range []string{
+		`CREATE FUNCTION test_trim_fails() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`,
+		`CREATE TRIGGER test_trim_fails BEFORE DELETE ON observation_hops
+			FOR EACH ROW WHEN (OLD.hop = 'ZZ') EXECUTE FUNCTION test_trim_fails()`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.hopIndexDays = 3
 	if _, err := s.TrimObservationHops(); err == nil {
@@ -540,7 +554,7 @@ func TestTrimStoppedMidwayKeepsMarkHonest(t *testing.T) {
 	if hopRows(s) != 3 { // BB's chunk committed; ZZ, CC, AA remain
 		t.Fatalf("%d hop rows after failed trim, want 3", hopRows(s))
 	}
-	s.db.Exec(`DROP TRIGGER test_trim_fails`)
+	s.db.Exec(`DROP TRIGGER test_trim_fails ON observation_hops`)
 	if _, err := s.TrimObservationHops(); err != nil {
 		t.Fatal(err)
 	}

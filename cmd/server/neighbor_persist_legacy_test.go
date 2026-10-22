@@ -1,12 +1,8 @@
 package main
 
 import (
-	"database/sql"
-	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // TestNeighborPersist_LegacyEdgeInvariant (#1638 adv-#1): edges loaded from
@@ -16,22 +12,7 @@ import (
 // pre-existing observations land in bucket 0 (legacy/unknown, conservative
 // weight in the JS confidence indicator).
 func TestNeighborPersist_LegacyEdgeInvariant(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "neighbor_legacy.db")
-	rw, err := sql.Open("sqlite3", "file:"+dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rw.Close()
-	if _, err := rw.Exec(`CREATE TABLE neighbor_edges (
-		node_a TEXT NOT NULL,
-		node_b TEXT NOT NULL,
-		count INTEGER DEFAULT 1,
-		last_seen TEXT,
-		PRIMARY KEY (node_a, node_b)
-	)`); err != nil {
-		t.Fatal(err)
-	}
+	rw := setupTestDB(t).conn
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := rw.Exec(
 		`INSERT INTO neighbor_edges (node_a, node_b, count, last_seen) VALUES (?, ?, ?, ?)`,
@@ -77,21 +58,10 @@ func TestNeighborPersist_LegacyEdgeInvariant(t *testing.T) {
 // in the snapshot" path (loader's else-branch): subsequent counts must
 // accumulate into bucket 0 too, preserving the invariant.
 func TestNeighborPersist_LegacyEdgeMergeOnReload(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "neighbor_legacy_merge.db")
-	rw, err := sql.Open("sqlite3", "file:"+dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rw.Close()
-	// No PRIMARY KEY so we can insert two rows for the same (a,b) pair to
-	// exercise the loader's else-branch.
-	if _, err := rw.Exec(`CREATE TABLE neighbor_edges (
-		node_a TEXT NOT NULL,
-		node_b TEXT NOT NULL,
-		count INTEGER DEFAULT 1,
-		last_seen TEXT
-	)`); err != nil {
+	rw := setupTestDB(t).conn
+	// Drop the primary key so we can insert two rows for the same (a,b)
+	// pair to exercise the loader's else-branch.
+	if _, err := rw.Exec(`ALTER TABLE neighbor_edges DROP CONSTRAINT neighbor_edges_pkey`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)

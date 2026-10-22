@@ -1,32 +1,21 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
-// createTestDB creates a temporary SQLite database with N transmissions (1 obs each).
-func createTestDB(t *testing.T, numTx int) string {
+// createTestDB creates a test database with N transmissions (1 obs each).
+func createTestDB(t *testing.T, numTx int) *fixtureDB {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	createTestDBAt(t, dbPath, numTx)
-	return dbPath
+	return createTestDBAt(t, numTx)
 }
 
 // loadStore creates a PacketStore from a test DB with given maxMemoryMB.
-func loadStore(t *testing.T, dbPath string, maxMemMB int) *PacketStore {
+func loadStore(t *testing.T, f *fixtureDB, maxMemMB int) *PacketStore {
 	t.Helper()
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := f.open(t)
 	cfg := &PacketStoreConfig{MaxMemoryMB: maxMemMB}
 	store := NewPacketStore(db, cfg)
 	if err := store.Load(); err != nil {
@@ -36,12 +25,10 @@ func loadStore(t *testing.T, dbPath string, maxMemMB int) *PacketStore {
 }
 
 func TestBoundedLoad_LimitedMemory(t *testing.T) {
-	dbPath := createTestDB(t, 5000)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDB(t, 5000)
 
 	// Use 1MB budget — should load far fewer than 5000 packets
-	store := loadStore(t, dbPath, 1)
-	defer store.db.conn.Close()
+	store := loadStore(t, f, 1)
 
 	loaded := len(store.packets)
 	if loaded >= 5000 {
@@ -54,11 +41,9 @@ func TestBoundedLoad_LimitedMemory(t *testing.T) {
 }
 
 func TestBoundedLoad_NewestFirst(t *testing.T) {
-	dbPath := createTestDB(t, 5000)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDB(t, 5000)
 
-	store := loadStore(t, dbPath, 1)
-	defer store.db.conn.Close()
+	store := loadStore(t, f, 1)
 
 	loaded := len(store.packets)
 	if loaded >= 5000 {
@@ -84,11 +69,9 @@ func TestBoundedLoad_NewestFirst(t *testing.T) {
 }
 
 func TestBoundedLoad_OldestLoadedSet(t *testing.T) {
-	dbPath := createTestDB(t, 5000)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDB(t, 5000)
 
-	store := loadStore(t, dbPath, 1)
-	defer store.db.conn.Close()
+	store := loadStore(t, f, 1)
 
 	if store.oldestLoaded == "" {
 		t.Fatal("oldestLoaded should be set after bounded load")
@@ -100,11 +83,9 @@ func TestBoundedLoad_OldestLoadedSet(t *testing.T) {
 }
 
 func TestBoundedLoad_UnlimitedWithZero(t *testing.T) {
-	dbPath := createTestDB(t, 200)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDB(t, 200)
 
-	store := loadStore(t, dbPath, 0)
-	defer store.db.conn.Close()
+	store := loadStore(t, f, 0)
 
 	if len(store.packets) != 200 {
 		t.Errorf("expected all 200 packets with maxMemoryMB=0, got %d", len(store.packets))
@@ -112,11 +93,9 @@ func TestBoundedLoad_UnlimitedWithZero(t *testing.T) {
 }
 
 func TestBoundedLoad_AscendingOrder(t *testing.T) {
-	dbPath := createTestDB(t, 3000)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDB(t, 3000)
 
-	store := loadStore(t, dbPath, 1)
-	defer store.db.conn.Close()
+	store := loadStore(t, f, 1)
 
 	// Verify packets are in ascending first_seen order
 	for i := 1; i < len(store.packets); i++ {
@@ -128,12 +107,9 @@ func TestBoundedLoad_AscendingOrder(t *testing.T) {
 }
 
 // loadStoreWithRetention creates a PacketStore with retentionHours set.
-func loadStoreWithRetention(t *testing.T, dbPath string, retentionHours float64) *PacketStore {
+func loadStoreWithRetention(t *testing.T, f *fixtureDB, retentionHours float64) *PacketStore {
 	t.Helper()
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := f.open(t)
 	cfg := &PacketStoreConfig{RetentionHours: retentionHours}
 	store := NewPacketStore(db, cfg)
 	if err := store.Load(); err != nil {
@@ -143,71 +119,38 @@ func loadStoreWithRetention(t *testing.T, dbPath string, retentionHours float64)
 }
 
 // createTestDBWithAgedPackets inserts numRecent packets with timestamps within
-// the last hour and numOld packets with timestamps 48 hours ago.
-func createTestDBWithAgedPackets(t *testing.T, numRecent, numOld int) string {
+// the last hour and numOld packets with timestamps 48 hours ago, all heard
+// by observer obs1.
+func createTestDBWithAgedPackets(t *testing.T, numRecent, numOld int) *fixtureDB {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	execOrFail := func(s string) {
-		if _, err := conn.Exec(s); err != nil {
-			t.Fatalf("setup: %v\nSQL: %s", err, s)
-		}
-	}
-	execOrFail(`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, raw_hex TEXT, hash TEXT, first_seen TEXT, route_type INTEGER, payload_type INTEGER, payload_version INTEGER, decoded_json TEXT)`)
-	execOrFail(`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_id TEXT, observer_name TEXT, direction TEXT, snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp TEXT, raw_hex TEXT)`)
-	execOrFail(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	execOrFail(`CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, frequency REAL)`)
-	execOrFail(`CREATE TABLE schema_version (version INTEGER)`)
-	execOrFail(`INSERT INTO schema_version (version) VALUES (1)`)
-	execOrFail(`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`)
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 
 	now := time.Now().UTC()
-	id := 1
-	// Single transaction for all inserts — see createTestDBAt for the rationale
-	// (auto-commit per Exec fsyncs per row). numOld+numRecent
-	// is small here today, but wrapping keeps the fixture robust if callers scale
-	// it up, and is consistent with the other builders.
-	if _, err := conn.Exec("BEGIN"); err != nil {
-		t.Fatalf("test DB BEGIN: %v", err)
-	}
-	// Insert old packets (48 hours ago)
-	for i := 0; i < numOld; i++ {
-		oldT := now.Add(-48 * time.Hour).Add(time.Duration(i) * time.Second)
-		ts := oldT.Format(time.RFC3339)
-		conn.Exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)", id, "aa", fmt.Sprintf("old%d", i), ts, `{}`)
-		// observations.timestamp is INTEGER (unix seconds) in production schema
-		// — keep the fixture consistent so the RFC3339 subquery matches.
-		conn.Exec("INSERT INTO observations VALUES (?,?,?,?,?,?,?,?,?,?,?)", id, id, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `[]`, oldT.Unix(), "")
-		id++
-	}
-	// Insert recent packets (within last hour)
-	for i := 0; i < numRecent; i++ {
-		newT := now.Add(-30 * time.Minute).Add(time.Duration(i) * time.Second)
-		ts := newT.Format(time.RFC3339)
-		conn.Exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)", id, "bb", fmt.Sprintf("new%d", i), ts, `{}`)
-		conn.Exec("INSERT INTO observations VALUES (?,?,?,?,?,?,?,?,?,?,?)", id, id, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `[]`, newT.Unix(), "")
-		id++
-	}
-	if _, err := conn.Exec("COMMIT"); err != nil {
-		t.Fatalf("test DB COMMIT: %v", err)
-	}
-	return dbPath
+	f.fill(t, func(w *fixtureWriter) {
+		id := 1
+		add := func(hash string, rawHex string, at time.Time) {
+			w.tx(fixtureTx{ID: id, RawHex: rawHex, Hash: hash, FirstSeen: at.Format(time.RFC3339), PayloadType: 4, PayloadVersion: 1, Decoded: `{}`})
+			w.obs(fixtureObs{TxID: id, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: `[]`, Timestamp: at.Unix()})
+			id++
+		}
+		// Old packets (48 hours ago)
+		for i := 0; i < numOld; i++ {
+			add(fmt.Sprintf("old%d", i), "aa", now.Add(-48*time.Hour).Add(time.Duration(i)*time.Second))
+		}
+		// Recent packets (within last hour)
+		for i := 0; i < numRecent; i++ {
+			add(fmt.Sprintf("new%d", i), "bb", now.Add(-30*time.Minute).Add(time.Duration(i)*time.Second))
+		}
+	})
+	return f
 }
 
 func TestRetentionLoad_OnlyLoadsRecentPackets(t *testing.T) {
-	dbPath := createTestDBWithAgedPackets(t, 50, 100)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDBWithAgedPackets(t, 50, 100)
 
 	// retention = 2 hours — should load only the 50 recent packets, not the 100 old ones
-	store := loadStoreWithRetention(t, dbPath, 2)
-	defer store.db.conn.Close()
+	store := loadStoreWithRetention(t, f, 2)
 
 	if len(store.packets) != 50 {
 		t.Errorf("expected 50 recent packets, got %d (old packets should be excluded by retentionHours)", len(store.packets))
@@ -215,12 +158,10 @@ func TestRetentionLoad_OnlyLoadsRecentPackets(t *testing.T) {
 }
 
 func TestRetentionLoad_ZeroRetentionLoadsAll(t *testing.T) {
-	dbPath := createTestDBWithAgedPackets(t, 50, 100)
-	defer os.RemoveAll(filepath.Dir(dbPath))
+	f := createTestDBWithAgedPackets(t, 50, 100)
 
 	// retention = 0 (unlimited) — should load all 150 packets
-	store := loadStoreWithRetention(t, dbPath, 0)
-	defer store.db.conn.Close()
+	store := loadStoreWithRetention(t, f, 0)
 
 	if len(store.packets) != 150 {
 		t.Errorf("expected all 150 packets with retentionHours=0, got %d", len(store.packets))
@@ -241,210 +182,73 @@ func TestEstimateStoreTxBytesTypical(t *testing.T) {
 	t.Logf("Typical estimate: 1obs=%d, 10obs=%d, 20obs=%d bytes", est1, est, est20)
 }
 
-func BenchmarkLoad_Bounded(b *testing.B) {
-	dir := b.TempDir()
-	dbPath := filepath.Join(dir, "bench.db")
-	createTestDBAt(b, dbPath, 5000)
-
+func benchmarkLoad(b *testing.B, f *fixtureDB, maxMemMB int) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		db, _ := OpenDB(dbPath)
-		cfg := &PacketStoreConfig{MaxMemoryMB: 1}
-		store := NewPacketStore(db, cfg)
+		db := f.open(b)
+		store := NewPacketStore(db, &PacketStoreConfig{MaxMemoryMB: maxMemMB})
 		store.Load()
-		db.conn.Close()
+		db.Close()
 	}
 }
 
-func BenchmarkLoad_Unlimited(b *testing.B) {
-	dir := b.TempDir()
-	dbPath := filepath.Join(dir, "bench.db")
-	createTestDBAt(b, dbPath, 5000)
+func BenchmarkLoad_Bounded(b *testing.B) {
+	benchmarkLoad(b, createTestDBAt(b, 5000), 1)
+}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		db, _ := OpenDB(dbPath)
-		cfg := &PacketStoreConfig{MaxMemoryMB: 0}
-		store := NewPacketStore(db, cfg)
-		store.Load()
-		db.conn.Close()
-	}
+func BenchmarkLoad_Unlimited(b *testing.B) {
+	benchmarkLoad(b, createTestDBAt(b, 5000), 0)
 }
 
 // BenchmarkLoad_30K_Bounded benchmarks bounded Load() with 30K transmissions
 // and realistic observation counts (1–5 per transmission).
 func BenchmarkLoad_30K_Bounded(b *testing.B) {
-	dir := b.TempDir()
-	dbPath := filepath.Join(dir, "bench30k.db")
-	createTestDBWithObs(b, dbPath, 30000)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		db, _ := OpenDB(dbPath)
-		cfg := &PacketStoreConfig{MaxMemoryMB: 50}
-		store := NewPacketStore(db, cfg)
-		store.Load()
-		db.conn.Close()
-	}
+	benchmarkLoad(b, createTestDBWithObs(b, 30000), 50)
 }
 
 // BenchmarkLoad_30K_Unlimited benchmarks unlimited Load() with 30K transmissions
 // and realistic observation counts (1–5 per transmission).
 func BenchmarkLoad_30K_Unlimited(b *testing.B) {
-	dir := b.TempDir()
-	dbPath := filepath.Join(dir, "bench30k.db")
-	createTestDBWithObs(b, dbPath, 30000)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		db, _ := OpenDB(dbPath)
-		cfg := &PacketStoreConfig{MaxMemoryMB: 0}
-		store := NewPacketStore(db, cfg)
-		store.Load()
-		db.conn.Close()
-	}
+	benchmarkLoad(b, createTestDBWithObs(b, 30000), 0)
 }
 
-// createTestDBAt is like createTestDB but writes to a specific path.
-func createTestDBAt(tb testing.TB, dbPath string, numTx int) {
+// createTestDBAt creates a test database with numTx ADVERT transmissions one
+// minute apart from 2026-01-01, each heard once by observer obs1 (no IATA).
+func createTestDBAt(tb testing.TB, numTx int) *fixtureDB {
 	tb.Helper()
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer conn.Close()
-
-	execOrFail := func(sql string) {
-		if _, err := conn.Exec(sql); err != nil {
-			tb.Fatalf("test DB setup exec failed: %v\nSQL: %s", err, sql)
-		}
-	}
-	execOrFail(`CREATE TABLE IF NOT EXISTS transmissions (
-		id INTEGER PRIMARY KEY,
-		raw_hex TEXT, hash TEXT, first_seen TEXT,
-		route_type INTEGER, payload_type INTEGER,
-		payload_version INTEGER, decoded_json TEXT
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS observations (
-		id INTEGER PRIMARY KEY,
-		transmission_id INTEGER, observer_id TEXT, observer_name TEXT,
-		direction TEXT, snr REAL, rssi REAL, score INTEGER,
-		path_json TEXT, timestamp TEXT, raw_hex TEXT
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-		last_seen TEXT, first_seen TEXT, frequency REAL
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)`)
-	execOrFail(`INSERT INTO schema_version (version) VALUES (1)`)
-	execOrFail(`CREATE INDEX IF NOT EXISTS idx_tx_first_seen ON transmissions(first_seen)`)
-
-	txStmt, err := conn.Prepare("INSERT INTO transmissions (id, raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-	if err != nil {
-		tb.Fatalf("test DB prepare transmissions insert: %v", err)
-	}
-	obsStmt, err := conn.Prepare("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-	if err != nil {
-		tb.Fatalf("test DB prepare observations insert: %v", err)
-	}
-	defer txStmt.Close()
-	defer obsStmt.Close()
-
+	f := newFixtureDB(tb)
+	f.observer(tb, 1, "obs1", "Obs1", "")
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	// Wrap the inserts in a single transaction. Without this, SQLite
-	// (pure-Go driver) auto-commits every Exec → one fsync per row → ~2N fsyncs
-	// for N transmissions (tx + obs). At numTx=5000 that is ~10k fsyncs and the
-	// fixture blows past the test timeout (the #1741 hang). A single
-	// BEGIN/COMMIT makes the whole build one commit, finishing in well under a
-	// second regardless of numTx.
-	if _, err := conn.Exec("BEGIN"); err != nil {
-		tb.Fatalf("test DB BEGIN: %v", err)
-	}
-	for i := 1; i <= numTx; i++ {
-		ts := base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
-		hash := fmt.Sprintf("h%04d", i)
-		if _, err := txStmt.Exec(i, "aabb", hash, ts, 0, 4, 1, fmt.Sprintf(`{"pubKey":"pk%04d"}`, i)); err != nil {
-			tb.Fatalf("test DB insert transmission %d: %v", i, err)
+	f.fill(tb, func(w *fixtureWriter) {
+		for i := 1; i <= numTx; i++ {
+			at := base.Add(time.Duration(i) * time.Minute)
+			w.tx(fixtureTx{ID: i, RawHex: "aabb", Hash: fmt.Sprintf("h%04d", i), FirstSeen: at.Format(time.RFC3339),
+				PayloadType: 4, PayloadVersion: 1, Decoded: fmt.Sprintf(`{"pubKey":"pk%04d"}`, i)})
+			w.obs(fixtureObs{TxID: i, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: `["aa","bb"]`, Timestamp: at.Unix()})
 		}
-		if _, err := obsStmt.Exec(i, i, "obs1", "Obs1", "RX", -10.0, -80.0, 5, `["aa","bb"]`, ts); err != nil {
-			tb.Fatalf("test DB insert observation %d: %v", i, err)
-		}
-	}
-	if _, err := conn.Exec("COMMIT"); err != nil {
-		tb.Fatalf("test DB COMMIT: %v", err)
-	}
+	})
+	return f
 }
 
 // createTestDBWithObs creates a test DB with realistic observation counts (1–5 per tx).
-func createTestDBWithObs(tb testing.TB, dbPath string, numTx int) {
+func createTestDBWithObs(tb testing.TB, numTx int) *fixtureDB {
 	tb.Helper()
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		tb.Fatal(err)
+	f := newFixtureDB(tb)
+	for j, name := range []string{"Alpha", "Bravo", "Charlie", "Delta", "Echo"} {
+		f.observer(tb, j+1, fmt.Sprintf("obs%d", j+1), name, "")
 	}
-	defer conn.Close()
-
-	execOrFail := func(sqlStr string) {
-		if _, err := conn.Exec(sqlStr); err != nil {
-			tb.Fatalf("test DB setup exec failed: %v\nSQL: %s", err, sqlStr)
-		}
-	}
-	execOrFail(`CREATE TABLE IF NOT EXISTS transmissions (
-		id INTEGER PRIMARY KEY, raw_hex TEXT, hash TEXT, first_seen TEXT,
-		route_type INTEGER, payload_type INTEGER, payload_version INTEGER, decoded_json TEXT
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS observations (
-		id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_id TEXT, observer_name TEXT,
-		direction TEXT, snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp TEXT, raw_hex TEXT
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-		last_seen TEXT, first_seen TEXT, frequency REAL
-	)`)
-	execOrFail(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)`)
-	execOrFail(`INSERT INTO schema_version (version) VALUES (1)`)
-	execOrFail(`CREATE INDEX IF NOT EXISTS idx_tx_first_seen ON transmissions(first_seen)`)
-
-	txStmt, err := conn.Prepare("INSERT INTO transmissions (id, raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-	if err != nil {
-		tb.Fatalf("test DB prepare transmissions: %v", err)
-	}
-	obsStmt, err := conn.Prepare("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-	if err != nil {
-		tb.Fatalf("test DB prepare observations: %v", err)
-	}
-	defer txStmt.Close()
-	defer obsStmt.Close()
-
-	observers := []string{"obs1", "obs2", "obs3", "obs4", "obs5"}
-	obsNames := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echo"}
-	obsID := 1
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	// Single transaction for all inserts — see createTestDBAt for the rationale
-	// (auto-commit per Exec would fsync per row; at numTx=30000
-	// the benchmarks would otherwise stall for minutes). One BEGIN/COMMIT.
-	if _, err := conn.Exec("BEGIN"); err != nil {
-		tb.Fatalf("test DB BEGIN: %v", err)
-	}
-	for i := 1; i <= numTx; i++ {
-		ts := base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
-		hash := fmt.Sprintf("h%06d", i)
-		if _, err := txStmt.Exec(i, "aabb", hash, ts, 0, 4, 1, fmt.Sprintf(`{"pubKey":"pk%06d"}`, i)); err != nil {
-			tb.Fatalf("test DB insert transmission %d: %v", i, err)
-		}
-		nObs := (i % 5) + 1 // 1–5 observations per transmission
-		for j := 0; j < nObs; j++ {
-			snr := -5.0 + float64(j)*2.5
-			rssi := -90.0 + float64(j)*5.0
-			if _, err := obsStmt.Exec(obsID, i, observers[j], obsNames[j], "RX", snr, rssi, 5-j, `["aa","bb"]`, ts); err != nil {
-				tb.Fatalf("test DB insert observation %d: %v", obsID, err)
+	f.fill(tb, func(w *fixtureWriter) {
+		for i := 1; i <= numTx; i++ {
+			at := base.Add(time.Duration(i) * time.Minute)
+			w.tx(fixtureTx{ID: i, RawHex: "aabb", Hash: fmt.Sprintf("h%06d", i), FirstSeen: at.Format(time.RFC3339),
+				PayloadType: 4, PayloadVersion: 1, Decoded: fmt.Sprintf(`{"pubKey":"pk%06d"}`, i)})
+			nObs := (i % 5) + 1 // 1–5 observations per transmission
+			for j := 0; j < nObs; j++ {
+				w.obs(fixtureObs{TxID: i, Observer: j + 1, Direction: "RX", SNR: -5.0 + float64(j)*2.5, RSSI: -90.0 + float64(j)*5.0,
+					Score: 5 - j, Path: `["aa","bb"]`, Timestamp: at.Unix()})
 			}
-			obsID++
 		}
-	}
-	if _, err := conn.Exec("COMMIT"); err != nil {
-		tb.Fatalf("test DB COMMIT: %v", err)
-	}
+	})
+	return f
 }

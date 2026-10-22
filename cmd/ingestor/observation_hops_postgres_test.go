@@ -2,28 +2,16 @@ package main
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 )
-
-// newPostgresTestStore is newTestStore on a fresh schema of
-// CORESCOPE_TEST_PG_DSN; it skips without the variable.
-func newPostgresTestStore(t *testing.T) *Store {
-	t.Helper()
-	dsn := os.Getenv("CORESCOPE_TEST_PG_DSN")
-	if dsn == "" {
-		t.Skip("CORESCOPE_TEST_PG_DSN not set")
-	}
-	return openPostgresParityStore(t, dsn)
-}
 
 // The hop index on Postgres (D19): backfill, triggers, trim and removal keep
 // the same invariant as on SQLite (checkHopIndex).
 func TestHopIndexPostgres_BackfillTriggersTrim(t *testing.T) {
 	fastHopBackfill(t, 3600) // the trim walks two days
 	now := time.Now().Unix()
-	s := seedLegacy(t, newPostgresTestStore(t), 14,
+	s := seedLegacy(t, newTestStore(t), 14,
 		ob{`["AA","BB"]`, now - 1000},
 		ob{`["BB"]`, now - 800},
 		ob{`not json`, now - 600},
@@ -64,7 +52,7 @@ func TestHopIndexPostgres_BackfillTriggersTrim(t *testing.T) {
 }
 
 func TestHopIndexPostgres_OffRemovesEverything(t *testing.T) {
-	s := seedLegacy(t, newPostgresTestStore(t), 7, ob{`["AA"]`, time.Now().Unix()})
+	s := seedLegacy(t, newTestStore(t), 7, ob{`["AA"]`, time.Now().Unix()})
 	if err := s.ConfigureObservationHops(0); err != nil {
 		t.Fatal(err)
 	}

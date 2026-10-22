@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,26 +13,15 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// setupScopeConfigStateServer is setupTestServer plus the declared-regions
-// column. The stock test schema predates configured_scope, so without this
-// the DB reports hasConfiguredScope == false and every node would classify as
-// "never asked" — the fixture would agree with a broken implementation.
+// setupScopeConfigStateServer is setupTestServer with the declared-regions
+// column checked. Without configured_scope the DB reports hasConfiguredScope
+// == false and every node would classify as "never asked" — the fixture would
+// agree with a broken implementation.
 func setupScopeConfigStateServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	srv, router := setupTestServer(t)
-	for _, stmt := range []string{
-		`ALTER TABLE nodes ADD COLUMN configured_scope TEXT`,
-		`ALTER TABLE nodes ADD COLUMN configured_scope_at TEXT`,
-	} {
-		if _, err := srv.db.conn.Exec(stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
-		t.Fatal(err)
-	}
 	if !srv.db.hasConfiguredScope {
-		t.Fatal("hasConfiguredScope is false after adding the column: the fixture would test nothing")
+		t.Fatal("hasConfiguredScope is false: the fixture would test nothing")
 	}
 	return srv, router
 }
@@ -139,30 +127,6 @@ func TestHandleNodeDetailExposesScopeConfigState(t *testing.T) {
 	}
 }
 
-// TestHandleNodesOmitsScopeConfigStateWithoutASource is the difference between
-// "nobody has answered" and "this database cannot hold an answer". The stock
-// test schema has neither configured_scope nor node_declared_regions, so every
-// repeater would otherwise be labelled "none" — a positive claim about a
-// network, made from a database that structurally cannot carry the fact.
-func TestHandleNodesOmitsScopeConfigStateWithoutASource(t *testing.T) {
-	srv, router := setupTestServer(t)
-	if srv.db.hasConfiguredScope || srv.db.hasDeclaredRegionsTable {
-		t.Fatal("fixture has a declared-regions source: this test would prove nothing")
-	}
-	if _, err := srv.db.conn.Exec(`INSERT INTO nodes
-		(public_key, name, role, lat, lon, last_seen, first_seen, advert_count)
-		VALUES ('PK_NOSOURCE', 'rp', 'repeater', 51.0, 4.0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)`,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	nodes := nodesByPubkey(t, router, "?limit=200")
-
-	if v, present := nodes["PK_NOSOURCE"]["scope_config_state"]; present {
-		t.Errorf("repeater carries scope_config_state = %v on a schema with no declared-regions source, want the field absent", v)
-	}
-}
-
 // TestHandleNodesMatchesDeclaredTargetCaseInsensitively pins the join the
 // Scope Audit already makes case-insensitively (scope_audit.go lowercases the
 // declared target before joining). node_declared_regions is filled by an
@@ -254,18 +218,6 @@ func TestHandleNodesReportsObservedForUndeclaredForwarder(t *testing.T) {
 	db := setupTestDB(t)
 	seedTestData(t, db)
 
-	// The columns the two halves of the field read, on a schema old enough to
-	// have neither.
-	for _, stmt := range []string{
-		`ALTER TABLE nodes ADD COLUMN configured_scope TEXT`,
-		`ALTER TABLE nodes ADD COLUMN configured_scope_at TEXT`,
-		`ALTER TABLE transmissions ADD COLUMN scope_name TEXT`,
-	} {
-		if _, err := db.conn.Exec(stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	// 64-hex pubkey: the path-hop join matches a truncated hop against the
 	// node's own pubkey prefix, so a short fixture key would match nothing.
 	const pk = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -275,16 +227,12 @@ func TestHandleNodesReportsObservedForUndeclaredForwarder(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	res, err := db.conn.Exec(
+	var txID int64
+	if err := db.conn.QueryRow(
 		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, scope_name)
-		 VALUES ('AA', 'observed-scope-hash', ?, 0, 1, 1, '{}', '#be')`,
+		 VALUES ('AA', 'observed-scope-hash', ?, 0, 1, 1, '{}', '#be') RETURNING id`,
 		time.Now().UTC().Format(time.RFC3339),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	txID, err := res.LastInsertId()
-	if err != nil {
+	).Scan(&txID); err != nil {
 		t.Fatal(err)
 	}
 	// The hop is the full pubkey, not a truncated wire hop. TransportedScopes
@@ -302,9 +250,6 @@ func TestHandleNodesReportsObservedForUndeclaredForwarder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.detectSchema(context.Background(), db.conn); err != nil {
-		t.Fatal(err)
-	}
 	cfg := &Config{Port: 3000}
 	srv := NewServer(db, cfg, NewHub())
 	store := NewPacketStore(db, nil)
@@ -339,14 +284,6 @@ func TestHandleNodesReportsObservedForUndeclaredForwarder(t *testing.T) {
 // regression this round was opened for.
 func TestScopeAuditAndNodesAgreeEndToEnd(t *testing.T) {
 	srv, router := setupScopeConfigStateServer(t)
-	// /api/scope-audit reads transmissions.scope_name; the stock test schema
-	// predates it and the handler fails without it.
-	if _, err := srv.db.conn.Exec(`ALTER TABLE transmissions ADD COLUMN scope_name TEXT`); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
-		t.Fatal(err)
-	}
 
 	cases := map[string]string{
 		"PK_AGREE_HASHSTAR":  "#be,#*",

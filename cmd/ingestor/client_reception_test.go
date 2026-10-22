@@ -54,23 +54,8 @@ func TestPruneOldClientReceptions(t *testing.T) {
 // this is a regression guard.
 func TestPruneClientRxObservationsUsesIndex(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN DELETE FROM client_rx_observations WHERE rx_at < ?`, "2026-01-01T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
-	if !strings.Contains(plan, "idx_cro_prune") {
-		t.Fatalf("retention DELETE should use idx_cro_prune, plan was:\n%s", plan)
-	}
+	plan := explainPlan(t, s, `DELETE FROM client_rx_observations WHERE rx_at < ?`, "2026-01-01T00:00:00Z")
+	assertIndexScan(t, plan, "idx_cro_prune", "client_rx_observations")
 }
 
 // TestPruneOldClientRxObservations verifies the diagnostic observations reaper
@@ -139,17 +124,15 @@ func TestPruneOldClientRxObservations(t *testing.T) {
 func TestClientReceptionsTableExists(t *testing.T) {
 	s := newTestStore(t)
 	cols := map[string]bool{}
-	rows, err := s.db.Query(`PRAGMA table_info(client_receptions)`)
+	rows, err := s.db.Query(`SELECT column_name FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'client_receptions'`)
 	if err != nil {
-		t.Fatalf("PRAGMA failed: %v", err)
+		t.Fatalf("reading the columns failed: %v", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt any
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			t.Fatal(err)
 		}
 		cols[name] = true
@@ -171,29 +154,11 @@ func crI(i int) *int         { return &i }
 // is "SCAN client_receptions".
 func TestClientReceptionsCoverageQueryUsesIndex(t *testing.T) {
 	s := newTestStore(t)
-	q := `EXPLAIN QUERY PLAN SELECT lat, lon, snr, rssi, heard_key, rx_at
+	q := `SELECT lat, lon, snr, rssi, heard_key, rx_at
 		FROM client_receptions
 		WHERE heard_key IN (?,?,?) AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`
-	rows, err := s.db.Query(q, "aabbccddeeff00112233", "aabbcc", "aabb", 50.0, 52.0, 3.0, 4.0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
-	if !strings.Contains(plan, "USING INDEX idx_client_recept") {
-		t.Fatalf("coverage query should use a client_recept index, plan was:\n%s", plan)
-	}
-	if strings.Contains(plan, "SCAN client_receptions") {
-		t.Fatalf("coverage query should not full-scan, plan was:\n%s", plan)
-	}
+	plan := explainPlan(t, s, q, "aabbccddeeff00112233", "aabbcc", "aabb", 50.0, 52.0, 3.0, 4.0)
+	assertIndexScan(t, plan, "idx_client_recept", "client_receptions")
 }
 
 // TestClientReceptionsRetentionUsesRxAtIndex verifies the retention reaper's
@@ -201,60 +166,28 @@ func TestClientReceptionsCoverageQueryUsesIndex(t *testing.T) {
 // index rather than full-scanning under the writer lock (polish review).
 func TestClientReceptionsRetentionUsesRxAtIndex(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN DELETE FROM client_receptions WHERE rx_at < ?`, "2026-01-01T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
-	if !strings.Contains(plan, "idx_client_recept_rxat") {
-		t.Fatalf("retention DELETE should use idx_client_recept_rxat, plan was:\n%s", plan)
-	}
+	plan := explainPlan(t, s, `DELETE FROM client_receptions WHERE rx_at < ?`, "2026-01-01T00:00:00Z")
+	assertIndexScan(t, plan, "idx_client_recept_rxat", "client_receptions")
 }
 
 // TestRxLeaderboardQueryIsIndexBacked pins the planner choice for the leaderboard
 // SELECT (the rx_at-windowed, rx_pubkey-grouped query in cmd/server/rx_dashboard.go).
-// SQLite serves it from the UNIQUE(rx_pubkey,heard_key,rx_at) constraint index as a
-// COVERING scan (not idx_client_recept_rxat, and not a table-heap scan). The table
-// is retention-bounded, so a covering scan is acceptable; this test guards against a
-// silent regression to a bare table scan under the writer lock when the schema is
-// next tweaked. Representative form (no JOINs — they don't change whether `cr` is
-// index-backed).
+// The table is retention-bounded, so any index scan is acceptable; this test
+// guards against a silent regression to a bare table scan when the schema is
+// next tweaked. Representative form (no JOINs — they don't change whether `cr`
+// is index-backed).
 func TestRxLeaderboardQueryIsIndexBacked(t *testing.T) {
 	s := newTestStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN
+	plan := explainPlan(t, s, `
 		SELECT cr.rx_pubkey, COUNT(*), COUNT(DISTINCT cr.heard_key)
 		FROM client_receptions cr
 		WHERE cr.rx_at >= ?
 		GROUP BY cr.rx_pubkey
 		ORDER BY COUNT(*) DESC
 		LIMIT ?`, "2026-01-01T00:00:00Z", 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	plan := ""
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan += detail + "\n"
-	}
 	t.Logf("leaderboard plan:\n%s", plan)
-	// The concern is a bare table-heap scan, not which specific index wins. The
-	// plan must stay index-backed (covering or search) — a regression to a bare
-	// "SCAN cr" without an index fails here.
-	if !strings.Contains(plan, "INDEX") {
+	// The concern is a bare table-heap scan, not which specific index wins.
+	if !strings.Contains(plan, "Index") || strings.Contains(plan, "Seq Scan on client_receptions") {
 		t.Fatalf("leaderboard SELECT must stay index-backed (no full table-heap scan), plan was:\n%s", plan)
 	}
 }

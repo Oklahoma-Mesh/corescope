@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/meshcore-analyzer/prunequeue"
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 func setupTestServer(t *testing.T) (*Server, *mux.Router) {
@@ -551,16 +551,16 @@ func TestPerfEndpoint(t *testing.T) {
 		t.Error("expected packetStore in perf response")
 	}
 
-	// Verify sqlite stats
-	sqliteStats, ok := body["sqlite"].(map[string]interface{})
+	// Verify database stats (D25: the database block replaces the sqlite one)
+	dbStats, ok := body["database"].(map[string]interface{})
 	if !ok {
-		t.Fatal("expected sqlite object in perf response")
+		t.Fatal("expected database object in perf response")
 	}
-	if _, ok := sqliteStats["dbSizeMB"]; !ok {
-		t.Error("expected dbSizeMB in sqlite")
+	if _, ok := dbStats["sizeMB"]; !ok {
+		t.Error("expected sizeMB in database")
 	}
-	if _, ok := sqliteStats["rows"]; !ok {
-		t.Error("expected rows in sqlite")
+	if _, ok := dbStats["rows"]; !ok {
+		t.Error("expected rows in database")
 	}
 
 	// Verify standard fields still present
@@ -2059,7 +2059,7 @@ func TestHandlerErrorPaths(t *testing.T) {
 	srv.RegisterRoutes(router)
 
 	t.Run("stats error", func(t *testing.T) {
-		db.conn.Exec("DROP TABLE IF EXISTS transmissions")
+		db.conn.Exec("DROP TABLE IF EXISTS transmissions CASCADE")
 		req := httptest.NewRequest("GET", "/api/stats", nil)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
@@ -2078,7 +2078,7 @@ func TestHandlerErrorChannels(t *testing.T) {
 	router := mux.NewRouter()
 	srv.RegisterRoutes(router)
 
-	db.conn.Exec("DROP TABLE IF EXISTS transmissions")
+	db.conn.Exec("DROP TABLE IF EXISTS transmissions CASCADE")
 
 	req := httptest.NewRequest("GET", "/api/channels", nil)
 	w := httptest.NewRecorder()
@@ -2174,7 +2174,7 @@ func TestHandlerErrorPackets(t *testing.T) {
 	srv.RegisterRoutes(router)
 
 	// Drop transmissions table to trigger error in transmission-centric query
-	db.conn.Exec("DROP TABLE IF EXISTS transmissions")
+	db.conn.Exec("DROP TABLE IF EXISTS transmissions CASCADE")
 
 	req := httptest.NewRequest("GET", "/api/packets?limit=10", nil)
 	w := httptest.NewRecorder()
@@ -2414,7 +2414,7 @@ func TestGetNodeHashSizeInfoFlipFlop(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'TestNode', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'TestNode', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"TestNode","pubKey":"` + pk + `"}`
 	raw1 := "11" + "01" + "aabb"
@@ -2463,7 +2463,7 @@ func TestGetNodeHashSizeInfoDominant(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'Repeater2B', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'Repeater2B', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"Repeater2B","pubKey":"` + pk + `"}`
 	raw1byte := "11" + "01" + "aabb" // FLOOD, pathByte=0x01 → hashSize=1
@@ -2507,7 +2507,7 @@ func TestGetNodeHashSizeInfoLatestWins(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'LatestWins', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'LatestWins', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"LatestWins","pubKey":"` + pk + `"}`
 	raw1byte := "11" + "01" + "aabb" // FLOOD, pathByte=0x01 → hashSize=1
@@ -2557,7 +2557,7 @@ func TestGetNodeHashSizeInfoIgnoreDirectZeroHop(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "dddd111122223333444455556666777788889999aaaabbbbccccddddeeee3333"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'DirIgnore', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'DirIgnore', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"DirIgnore","pubKey":"` + pk + `"}`
 	rawFlood2B := "11" + "40" + "aabb" // FLOOD advert, hashSize=2
@@ -2605,7 +2605,7 @@ func TestGetNodeHashSizeInfoOnlyDirectZeroHopIgnored(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "eeee111122223333444455556666777788889999aaaabbbbccccddddeeee4444"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'OnlyDirect', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'OnlyDirect', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"OnlyDirect","pubKey":"` + pk + `"}`
 	rawDirect0 := "12" + "00" + "aabb"
@@ -2640,7 +2640,7 @@ func TestGetNodeHashSizeInfoDirectNonZeroHopCounted(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "ffff111122223333444455556666777788889999aaaabbbbccccddddeeee5555"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'DirNonZero', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'DirNonZero', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"DirNonZero","pubKey":"` + pk + `"}`
 	// DIRECT advert (route type 2 = 0x02 in bits 0-1), path byte 0x41:
@@ -2680,7 +2680,7 @@ func TestGetNodeHashSizeInfoNoAdverts(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'NoAdverts', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'NoAdverts', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	// Add a non-advert packet (payload_type=2 = TXT_MSG)
 	payloadType := 2
@@ -2720,7 +2720,7 @@ func TestHashAnalyticsZeroHopAdvert(t *testing.T) {
 	baseDist1 := baseDist["1"]
 
 	pk := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'ZeroHop', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'ZeroHop', 'repeater') ON CONFLICT DO NOTHING", pk)
 	store.InvalidateNodeCache()
 
 	decoded := `{"name":"ZeroHop","pubKey":"` + pk + `"}`
@@ -2777,8 +2777,8 @@ func TestAnalyticsHashSizeSameNameDifferentPubkey(t *testing.T) {
 	pk2 := "aaaa111122223333444455556666777788889999aaaabbbbccccddddeeee2222"
 
 	// Insert both nodes as repeaters so they appear in distributionByRepeaters.
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'SameName', 'repeater')", pk1)
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'SameName', 'repeater')", pk2)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'SameName', 'repeater') ON CONFLICT DO NOTHING", pk1)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'SameName', 'repeater') ON CONFLICT DO NOTHING", pk2)
 	store.InvalidateNodeCache()
 
 	decoded1 := `{"name":"SameName","pubKey":"` + pk1 + `"}`
@@ -2856,7 +2856,7 @@ func TestInconsistentNodesExcludesCompanions(t *testing.T) {
 	}
 
 	for ni, n := range nodes {
-		db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, ?, ?)", n.pk, "Node-"+n.role, n.role)
+		db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", n.pk, "Node-"+n.role, n.role)
 		decoded := `{"name":"Node-` + n.role + `","pubKey":"` + n.pk + `"}`
 		// Create flip-flop pattern: 1-byte, 2-byte, 1-byte (transitions=2 → inconsistent)
 		// Use header 0x11 (routeType=FLOOD, payloadType=4) and pathByte 0x41/0x81
@@ -2927,7 +2927,7 @@ func TestHashSizeInfoTimeWindow(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	pk := "dd44444444444444444444444444444444444444444444444444444444444444"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'OldNode', 'repeater')", pk)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'OldNode', 'repeater') ON CONFLICT DO NOTHING", pk)
 
 	decoded := `{"name":"OldNode","pubKey":"` + pk + `"}`
 	payloadType := 4
@@ -2958,7 +2958,7 @@ func TestHashSizeInfoTimeWindow(t *testing.T) {
 
 	// Now add recent adverts with consistent hash size — should appear in info
 	pk2 := "ee55555555555555555555555555555555555555555555555555555555555555"
-	db.conn.Exec("INSERT OR IGNORE INTO nodes (public_key, name, role) VALUES (?, 'NewNode', 'repeater')", pk2)
+	db.conn.Exec("INSERT INTO nodes (public_key, name, role) VALUES (?, 'NewNode', 'repeater') ON CONFLICT DO NOTHING", pk2)
 	decoded2 := `{"name":"NewNode","pubKey":"` + pk2 + `"}`
 	recentTime := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	for i := 0; i < 3; i++ {
@@ -3937,8 +3937,8 @@ func TestNodePathsPrefixCollisionFilter(t *testing.T) {
 	recentEpoch := now.Add(-30 * time.Minute).Unix()
 
 	// Insert a second node with the same 2-char prefix
-	srv.db.conn.Exec(`INSERT OR IGNORE INTO nodes (public_key, name, role, last_seen, first_seen, advert_count)
-		VALUES ('aacafe0000000000', 'CollisionNode', 'repeater', ?, '2026-01-01T00:00:00Z', 5)`, recent)
+	srv.db.conn.Exec(`INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count)
+		VALUES ('aacafe0000000000', 'CollisionNode', 'repeater', ?, '2026-01-01T00:00:00Z', 5) ON CONFLICT DO NOTHING`, recent)
 
 	// Insert a transmission with path hop "aa" that resolves to the OTHER node
 	srv.db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
@@ -4301,12 +4301,11 @@ func TestPacketDetailPrefersStoreOverDB(t *testing.T) {
 
 func TestHandleScopeStats(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	if _, err := srv.db.conn.Exec(`ALTER TABLE transmissions ADD COLUMN scope_name TEXT DEFAULT NULL`); err != nil {
-		t.Fatalf("add scope_name column: %v", err)
-	}
-	srv.db.hasScopeName = true
 
 	// Clear seed transmissions so this test isolates scope-stats math.
+	if _, err := srv.db.conn.Exec(`DELETE FROM observations`); err != nil {
+		t.Fatalf("clear observations: %v", err)
+	}
 	if _, err := srv.db.conn.Exec(`DELETE FROM transmissions`); err != nil {
 		t.Fatalf("clear transmissions: %v", err)
 	}
@@ -4374,10 +4373,6 @@ func TestHandleScopeStats(t *testing.T) {
 
 func TestHandleScopeStatsInvalidWindow(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	if _, err := srv.db.conn.Exec(`ALTER TABLE transmissions ADD COLUMN scope_name TEXT DEFAULT NULL`); err != nil {
-		t.Fatalf("add scope_name column: %v", err)
-	}
-	srv.db.hasScopeName = true
 
 	req := httptest.NewRequest("GET", "/api/scope-stats?window=invalid", nil)
 	w := httptest.NewRecorder()
@@ -4388,34 +4383,15 @@ func TestHandleScopeStatsInvalidWindow(t *testing.T) {
 	}
 }
 
-func TestHandleScopeStatsNoColumn(t *testing.T) {
-	srv, _ := setupTestServer(t)
-	// hasScopeName stays false (not set)
-
-	req := httptest.NewRequest("GET", "/api/scope-stats?window=24h", nil)
-	w := httptest.NewRecorder()
-	srv.handleScopeStats(w, req)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", w.Code)
-	}
-}
-
 // --- geo-filter write-back tests ---
 
-func setupGeoFilterServer(t *testing.T, apiKey string) (*Server, *mux.Router, string) {
+func setupGeoFilterServer(t *testing.T, apiKey string) (*Server, *mux.Router) {
 	t.Helper()
-	dir := t.TempDir()
-	cfgJSON := `{"port":3000,"apiKey":"` + apiKey + `"}`
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfgJSON), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
 	db := setupTestDB(t)
 	seedTestData(t, db)
 	cfg := &Config{Port: 3000, APIKey: apiKey}
 	hub := NewHub()
 	srv := NewServer(db, cfg, hub)
-	srv.configDir = dir
 	store := NewPacketStore(db, nil)
 	if err := store.Load(); err != nil {
 		t.Fatalf("store.Load: %v", err)
@@ -4423,14 +4399,31 @@ func setupGeoFilterServer(t *testing.T, apiKey string) (*Server, *mux.Router, st
 	srv.store = store
 	router := mux.NewRouter()
 	srv.RegisterRoutes(router)
-	return srv, router, dir
+	return srv, router
+}
+
+// savedGeoFilter is the geo_filter setting the server saved for every server
+// and the ingestor (D27), and whether one was saved at all.
+func savedGeoFilter(t *testing.T, srv *Server) (*GeoFilterConfig, bool) {
+	t.Helper()
+	raw, ok, err := handoff.Setting(srv.db.conn, handoff.SettingGeoFilter)
+	if err != nil {
+		t.Fatalf("read geo_filter setting: %v", err)
+	}
+	var gf *GeoFilterConfig
+	if ok {
+		if err := json.Unmarshal(raw, &gf); err != nil {
+			t.Fatalf("decode geo_filter setting: %v", err)
+		}
+	}
+	return gf, ok
 }
 
 func TestPutConfigGeoFilter(t *testing.T) {
 	const apiKey = "a-strong-api-key-for-testing"
 
 	t.Run("saves valid polygon and updates in-memory config", func(t *testing.T) {
-		srv, router, dir := setupGeoFilterServer(t, apiKey)
+		srv, router := setupGeoFilterServer(t, apiKey)
 
 		body := `{"polygon":[[51.0,4.0],[51.0,5.0],[50.5,5.0],[50.5,4.0]],"bufferKm":15}`
 		req := httptest.NewRequest("PUT", "/api/config/geo-filter", strings.NewReader(body))
@@ -4454,15 +4447,14 @@ func TestPutConfigGeoFilter(t *testing.T) {
 			t.Errorf("expected bufferKm=15, got %v", srv.cfg.GeoFilter.BufferKm)
 		}
 
-		// config.json updated on disk
-		data, _ := os.ReadFile(filepath.Join(dir, "config.json"))
-		if !bytes.Contains(data, []byte("geo_filter")) {
-			t.Error("expected geo_filter key in saved config.json")
+		// Saved for the other servers and the ingestor
+		if saved, ok := savedGeoFilter(t, srv); !ok || saved == nil || len(saved.Polygon) != 4 || saved.BufferKm != 15 {
+			t.Errorf("expected the geo_filter setting saved with 4 points and bufferKm=15, got %+v (saved=%v)", saved, ok)
 		}
 	})
 
 	t.Run("clears filter when polygon is empty", func(t *testing.T) {
-		srv, router, dir := setupGeoFilterServer(t, apiKey)
+		srv, router := setupGeoFilterServer(t, apiKey)
 		// Pre-set a filter so we can clear it
 		srv.setGeoFilter(&GeoFilterConfig{Polygon: [][2]float64{{51.0, 4.0}, {51.0, 5.0}, {50.5, 4.0}}, BufferKm: 10})
 
@@ -4478,14 +4470,14 @@ func TestPutConfigGeoFilter(t *testing.T) {
 		if srv.cfg.GeoFilter != nil {
 			t.Error("expected in-memory GeoFilter to be cleared")
 		}
-		data, _ := os.ReadFile(filepath.Join(dir, "config.json"))
-		if bytes.Contains(data, []byte("geo_filter")) {
-			t.Error("expected geo_filter to be removed from config.json")
+		// The cleared filter is saved too, so it overrides config.json everywhere.
+		if saved, ok := savedGeoFilter(t, srv); !ok || saved != nil {
+			t.Errorf("expected a saved empty geo_filter setting, got %+v (saved=%v)", saved, ok)
 		}
 	})
 
 	t.Run("rejects polygon with fewer than 3 points", func(t *testing.T) {
-		_, router, _ := setupGeoFilterServer(t, apiKey)
+		_, router := setupGeoFilterServer(t, apiKey)
 
 		body := `{"polygon":[[51.0,4.0],[51.0,5.0]],"bufferKm":0}`
 		req := httptest.NewRequest("PUT", "/api/config/geo-filter", strings.NewReader(body))
@@ -4500,7 +4492,7 @@ func TestPutConfigGeoFilter(t *testing.T) {
 	})
 
 	t.Run("rejects out-of-range coordinates", func(t *testing.T) {
-		_, router, _ := setupGeoFilterServer(t, apiKey)
+		_, router := setupGeoFilterServer(t, apiKey)
 
 		body := `{"polygon":[[91.0,4.0],[51.0,5.0],[50.5,4.0]],"bufferKm":0}`
 		req := httptest.NewRequest("PUT", "/api/config/geo-filter", strings.NewReader(body))
@@ -4515,7 +4507,7 @@ func TestPutConfigGeoFilter(t *testing.T) {
 	})
 
 	t.Run("rejects polygon exceeding 1000 points", func(t *testing.T) {
-		_, router, _ := setupGeoFilterServer(t, apiKey)
+		_, router := setupGeoFilterServer(t, apiKey)
 
 		pts := make([][2]float64, 1001)
 		for i := range pts {
@@ -4534,7 +4526,7 @@ func TestPutConfigGeoFilter(t *testing.T) {
 	})
 
 	t.Run("rejects missing API key", func(t *testing.T) {
-		_, router, _ := setupGeoFilterServer(t, apiKey)
+		_, router := setupGeoFilterServer(t, apiKey)
 
 		body := `{"polygon":[[51.0,4.0],[51.0,5.0],[50.5,4.0]],"bufferKm":0}`
 		req := httptest.NewRequest("PUT", "/api/config/geo-filter", strings.NewReader(body))
@@ -4696,13 +4688,13 @@ func TestPruneGeoFilterEndpoint(t *testing.T) {
 			t.Errorf("expected OutsideNode still present (server is read-only), got count=%d", dbCount)
 		}
 
-		// And the marker file must exist on disk.
-		pending, err := prunequeue.RequestExists(srv.db.path, id)
+		// And the request must be queued for the ingestor.
+		res, pending, err := handoff.PruneStatus(srv.db.conn, id)
 		if err != nil {
-			t.Fatalf("RequestExists: %v", err)
+			t.Fatalf("PruneStatus: %v", err)
 		}
-		if !pending {
-			t.Errorf("expected request-%s.json to exist in queue dir", id)
+		if !pending || res != nil {
+			t.Errorf("expected request %s pending in prune_requests, got pending=%v result=%+v", id, pending, res)
 		}
 	})
 
@@ -4735,13 +4727,12 @@ func TestPruneGeoFilterEndpoint(t *testing.T) {
 		}
 
 		// Simulate the ingestor completing the request.
-		if err := prunequeue.WriteResult(srv.db.path, prunequeue.Result{
+		if err := handoff.CompletePrune(srv.db.handoff.db, handoff.PruneResult{
 			ID:          id,
-			RequestedAt: time.Now().Add(-1 * time.Second).UTC(),
 			CompletedAt: time.Now().UTC(),
 			Deleted:     1,
 		}); err != nil {
-			t.Fatalf("WriteResult: %v", err)
+			t.Fatalf("CompletePrune: %v", err)
 		}
 
 		// Now status should report done.
@@ -4768,17 +4759,6 @@ func TestPruneGeoFilterEndpoint(t *testing.T) {
 		router.ServeHTTP(w, req)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("expected 404, got %d", w.Code)
-		}
-	})
-
-	t.Run("status endpoint rejects path-traversal-looking id", func(t *testing.T) {
-		_, router := setupPruneGeoFilterServer(t, apiKey, gf)
-		req := httptest.NewRequest("GET", "/api/admin/prune-geo-filter/status?id=../../etc/passwd", nil)
-		req.Header.Set("X-API-Key", apiKey)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400, got %d", w.Code)
 		}
 	})
 

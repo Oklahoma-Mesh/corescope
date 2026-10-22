@@ -37,7 +37,7 @@ func insRx(t *testing.T, db *DB, rx, hk, at string, lat, lon float64) {
 }
 
 func TestQueryCoverageFiltered(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	now := time.Now().UTC()
 	recent := now.Format(time.RFC3339)
 	old := now.AddDate(0, 0, -40).Format(time.RFC3339)
@@ -59,7 +59,7 @@ func TestQueryCoverageFiltered(t *testing.T) {
 }
 
 func TestRxLeaderboard(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	recent := time.Now().UTC().Format(time.RFC3339)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count) VALUES ('compa','MyCompanion','companion','t','t',1)`)
 	// compc is NOT in nodes, but reported its name via client_observers (fallback).
@@ -95,7 +95,7 @@ func TestRxLeaderboard(t *testing.T) {
 // batched call with the same unique/ambiguous/unknown/hidden semantics as the
 // single-key path.
 func TestBatchResolveHeardKeys(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key,name,role) VALUES ('aabbccdd11223344','Alice','repeater')`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key,name,role) VALUES ('aabbcc99887766aa','Bob','repeater')`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key,name,role) VALUES ('ddee110000000000','🚫Hidden','repeater')`)
@@ -119,7 +119,7 @@ func TestBatchResolveHeardKeys(t *testing.T) {
 // leaderboard must drop observer-blacklisted contributors and blank the name of
 // node-blacklisted or hidden-prefix identities (pre-PR / post-blacklist rows).
 func TestRxLeaderboardHidesBlacklistedAndHidden(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	recent := time.Now().UTC().Format(time.RFC3339)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count) VALUES ('aa01','GoodGuy','companion','t','t',1)`)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count) VALUES ('cc03','BadNode','companion','t','t',1)`)
@@ -161,7 +161,7 @@ func TestRxLeaderboardHidesBlacklistedAndHidden(t *testing.T) {
 // must over-fetch and still return `limit` non-blacklisted rows even when the
 // top contributors are blacklisted (not limit-minus-dropped).
 func TestRxLeaderboardLimitSurvivesBlacklistDrop(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	recent := time.Now().UTC().Format(time.RFC3339)
 	// Reception counts strictly descending so ORDER BY COUNT(*) DESC is deterministic:
 	// the two blacklisted observers are the top two, then five good ones.
@@ -202,7 +202,7 @@ func TestRxLeaderboardLimitSurvivesBlacklistDrop(t *testing.T) {
 // receptions but MORE distinct cells outranks a stationary spammer, a cell only
 // one observer covers weighs 1.0, and a cell shared by N observers weighs 1/N.
 func TestRxLeaderboardFrontierScore(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	recent := time.Now().UTC().Format(time.RFC3339)
 	// "park": 5 receptions all at ONE spot → 1 cell (stationary spammer).
 	for i := 0; i < 5; i++ {
@@ -251,7 +251,7 @@ func TestRxLeaderboardFrontierScore(t *testing.T) {
 // frontier score. Without excluding blacklisted pubkeys from the per-cell count,
 // the legit observer's only cell would weigh 1/2 = 0.5 instead of 1.0.
 func TestRxLeaderboardScoreNotDilutedByBlacklisted(t *testing.T) {
-	db := seedCoverageDB(t)
+	db := setupTestDB(t)
 	recent := time.Now().UTC().Format(time.RFC3339)
 	// Legit "good" and blacklisted "bad" both cover the same ~150 m cell.
 	insRx(t, db, "good", "aabb01", recent, 51.05, 3.72)

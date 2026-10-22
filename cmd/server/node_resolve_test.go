@@ -17,7 +17,7 @@ func serveResolve(srv *Server, path string) *httptest.ResponseRecorder {
 }
 
 func TestResolvePrefix(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count)
 		VALUES ('efef7943505052b47f1809488ea4b4d3942d4ed72d2b1953b90a9f5e62a65fb5','NodeUnique','repeater','t','t',1)`)
 	// Two nodes sharing the 4-hex prefix aabb → ambiguous at the new minimum.
@@ -61,7 +61,7 @@ func TestResolvePrefix(t *testing.T) {
 // unique match that is blacklisted or whose name is hidden (#1181) resolves as
 // not-found, never leaking an identity the rest of the API hides.
 func TestResolvePrefixHidesBlacklistedAndHidden(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	const blPK = "bbcc110000000000000000000000000000000000000000000000000000000000"
 	const hidPK = "ddee220000000000000000000000000000000000000000000000000000000000"
 	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role, last_seen, first_seen, advert_count)

@@ -14,31 +14,26 @@ package main
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
-// createTestDBWithLastSeen seeds a DB with the post-fix schema (last_seen
-// column on transmissions). nowSec is the unix-second reference; fixture
-// rows are placed relative to it.
+// createTestDBWithLastSeen seeds a DB whose rows are placed relative to
+// nowSec, the unix-second reference.
 //
 // numTx transmissions, each with first_seen = nowSec - firstSeenAgo, and
-// last_seen = nowSec - lastSeenAgo. Each tx has obsPerTx observations whose
-// timestamps are within the last 20 minutes.
+// last_seen = nowSec - lastSeenAgo. Each tx has obsPerTx observations, one
+// minute apart, the newest at last_seen.
 //
-// Thin wrapper over seedTestDBRows (PR #1811 adv #2 — DRY). The schema
-// DDL and the block-level PREFLIGHT async-migration annotation live
-// there; this helper only supplies the row-time policy used by the
-// #1690 fixture (fixed first_seen, fixed last_seen).
-func createTestDBWithLastSeen(t *testing.T, dbPath string, numTx, obsPerTx int, nowSec int64, firstSeenAgo, lastSeenAgo time.Duration) {
+// Thin wrapper over seedTestDBRows (PR #1811 adv #2 — DRY); this helper
+// only supplies the row-time policy used by the #1690 fixture (fixed
+// first_seen, fixed last_seen).
+func createTestDBWithLastSeen(t *testing.T, numTx, obsPerTx int, nowSec int64, firstSeenAgo, lastSeenAgo time.Duration) *fixtureDB {
 	t.Helper()
 	firstSeenTime := time.Unix(nowSec, 0).UTC().Add(-firstSeenAgo).Format(time.RFC3339)
 	lastSeenUnix := nowSec - int64(lastSeenAgo.Seconds())
-	seedTestDBRows(t, dbPath, numTx, obsPerTx, func(i int) (string, int64) {
+	return seedTestDBRows(t, numTx, obsPerTx, func(i int) (string, int64) {
 		return firstSeenTime, lastSeenUnix
 	})
 }
@@ -49,19 +44,12 @@ func createTestDBWithLastSeen(t *testing.T, dbPath string, numTx, obsPerTx int, 
 // loads zero rows; the post-fix code (filtering on last_seen) must load
 // all 1000.
 func Test1690_ColdLoad_TimeAxis(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
 	nowSec := time.Now().UTC().Unix()
-	createTestDBWithLastSeen(t, dbPath, 1000, 1, nowSec,
+	f := createTestDBWithLastSeen(t, 1000, 1, nowSec,
 		30*24*time.Hour, // first_seen = 30d ago
 		30*time.Minute)  // last_seen = 30min ago
 
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer db.conn.Close()
+	db := f.open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  168,
@@ -86,21 +74,14 @@ func Test1690_ColdLoad_TimeAxis(t *testing.T) {
 // loadBackgroundChunks runs, backgroundLoadDone must be FALSE and
 // backgroundLoadFailed must be TRUE because actual coverage is < 90%.
 func Test1690_BackgroundLoadHonesty(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
 	nowSec := time.Now().UTC().Unix()
 	// 5000 rows; chunkSize=500 + maxMemoryMB=1 (→ maxPackets ≈ 1000) so
 	// the load breaks at the end of the chunk that crosses the cap and
 	// totalLoaded ≪ 5000.
-	createTestDBWithLastSeen(t, dbPath, 5000, 1, nowSec,
+	f := createTestDBWithLastSeen(t, 5000, 1, nowSec,
 		30*time.Minute, 30*time.Minute)
 
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer db.conn.Close()
+	db := f.open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  168,
@@ -132,18 +113,11 @@ func Test1690_BackgroundLoadHonesty(t *testing.T) {
 // Test1690_PerfStats_NewFields asserts the typed perf payload exposes the
 // retention/coverage fields needed for prod observability.
 func Test1690_PerfStats_NewFields(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
 	nowSec := time.Now().UTC().Unix()
-	createTestDBWithLastSeen(t, dbPath, 10, 1, nowSec,
+	f := createTestDBWithLastSeen(t, 10, 1, nowSec,
 		30*time.Minute, 30*time.Minute)
 
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenDB: %v", err)
-	}
-	defer db.conn.Close()
+	db := f.open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  168,

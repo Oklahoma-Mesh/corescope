@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -27,13 +26,7 @@ func TestNeighborEdgesBuilderDeltaScan(t *testing.T) {
 		t.Skip("synthetic 100k-row benchmark; skipped in -short")
 	}
 
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "delta.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	if _, err := store.db.Exec(
 		`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`,
@@ -48,8 +41,8 @@ func TestNeighborEdgesBuilderDeltaScan(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	var obsRowid int64
-	if err := store.db.QueryRow(`SELECT rowid FROM observers WHERE id = ?`, "obs-1").Scan(&obsRowid); err != nil {
+	var obsIdx int64
+	if err := store.db.QueryRow(`SELECT idx FROM observers WHERE id = ?`, "obs-1").Scan(&obsIdx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,32 +51,16 @@ func TestNeighborEdgesBuilderDeltaScan(t *testing.T) {
 	const baselineStartTs int64 = 1735689600 // 2025-01-01 UTC
 	baselineMaxTs := baselineStartTs + int64(baseline) - 1
 
-	tx, err := store.db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	txStmt, err := tx.Prepare(`INSERT INTO transmissions
+	// One transmission and one observation per second, set-based: row-by-row
+	// round trips would make the fixture, not the builder, the slow part.
+	if _, err := store.db.Exec(`INSERT INTO transmissions
 		(raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		VALUES ('', ?, ?, 0, ?, 0, '{}', 'aaaaaaaaaa')`)
-	if err != nil {
+		SELECT '', 'h' || i, (? + i)::text, 0, ?, 0, '{}', 'aaaaaaaaaa' FROM generate_series(0, ? - 1) AS i`,
+		baselineStartTs, payloadADVERT, baseline); err != nil {
 		t.Fatal(err)
 	}
-	obsStmt, err := tx.Prepare(`INSERT INTO observations
-		(transmission_id, observer_idx, path_json, timestamp) VALUES (?, ?, '["bb"]', ?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < baseline; i++ {
-		res, err := txStmt.Exec(fmt.Sprintf("h%d", i), baselineStartTs+int64(i), payloadADVERT)
-		if err != nil {
-			t.Fatal(err)
-		}
-		txID, _ := res.LastInsertId()
-		if _, err := obsStmt.Exec(txID, obsRowid, baselineStartTs+int64(i)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	if _, err := store.db.Exec(`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp)
+		SELECT id, ?, '["bb"]', first_seen::bigint FROM transmissions`, obsIdx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,9 +117,10 @@ func TestNeighborEdgesBuilderDeltaScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx2.Rollback()
 	txStmt2, err := tx2.Prepare(`INSERT INTO transmissions
 		(raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, from_pubkey)
-		VALUES ('', ?, ?, 0, ?, 0, '{}', 'aaaaaaaaaa')`)
+		VALUES ('', ?, ?, 0, ?, 0, '{}', 'aaaaaaaaaa') RETURNING id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,12 +130,11 @@ func TestNeighborEdgesBuilderDeltaScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < delta; i++ {
-		res, err := txStmt2.Exec(fmt.Sprintf("d%d", i), deltaStartTs+int64(i), payloadADVERT)
-		if err != nil {
+		var txID int64
+		if err := txStmt2.QueryRow(fmt.Sprintf("d%d", i), fmt.Sprint(deltaStartTs+int64(i)), payloadADVERT).Scan(&txID); err != nil {
 			t.Fatal(err)
 		}
-		txID, _ := res.LastInsertId()
-		if _, err := obsStmt2.Exec(txID, obsRowid, deltaStartTs+int64(i)); err != nil {
+		if _, err := obsStmt2.Exec(txID, obsIdx, deltaStartTs+int64(i)); err != nil {
 			t.Fatal(err)
 		}
 	}

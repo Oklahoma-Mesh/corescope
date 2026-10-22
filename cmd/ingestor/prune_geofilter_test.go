@@ -1,22 +1,15 @@
 package main
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/meshcore-analyzer/prunequeue"
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 func TestRunPendingPruneRequests(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Seed two nodes; one will be pruned, one will be kept.
 	if _, err := store.db.Exec(`INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen)
@@ -25,31 +18,32 @@ func TestRunPendingPruneRequests(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
+	// The server's request arrives through prune_requests on Postgres (D27).
 	id := prunequeue.NewID()
-	if err := prunequeue.WriteRequest(dbPath, prunequeue.Request{
+	if err := handoff.EnqueuePrune(store.db, handoff.PruneRequest{
 		ID:          id,
 		RequestedAt: time.Now().UTC(),
 		Reason:      "geo-prune-test",
 		Pubkeys:     []string{"aaaa"},
 	}); err != nil {
-		t.Fatalf("WriteRequest: %v", err)
+		t.Fatalf("EnqueuePrune: %v", err)
 	}
 
 	store.RunPendingPruneRequests()
 
-	// Request file gone, result file present.
-	if exists, _ := prunequeue.RequestExists(dbPath, id); exists {
-		t.Error("request file should have been consumed")
-	}
-	res, err := prunequeue.ReadResult(dbPath, id)
+	// Request answered: no longer pending, result present.
+	res, pending, err := handoff.PruneStatus(store.db, id)
 	if err != nil || res == nil {
-		t.Fatalf("ReadResult: res=%v err=%v", res, err)
+		t.Fatalf("PruneStatus: res=%v pending=%v err=%v", res, pending, err)
 	}
 	if res.Deleted != 1 {
 		t.Errorf("expected Deleted=1, got %d", res.Deleted)
 	}
 	if res.Error != "" {
 		t.Errorf("unexpected error: %s", res.Error)
+	}
+	if reqs, err := handoff.PendingPrunes(store.db); err != nil || len(reqs) != 0 {
+		t.Errorf("request should have been consumed: pending=%v err=%v", reqs, err)
 	}
 
 	// Verify DB state: aaaa gone, bbbb kept.
@@ -65,13 +59,7 @@ func TestRunPendingPruneRequests(t *testing.T) {
 }
 
 func TestRunPendingPruneRequests_EmptyQueueIsNoop(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 	// Must not panic / error on empty queue.
 	store.RunPendingPruneRequests()
 }

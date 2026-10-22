@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -463,37 +461,16 @@ func TestNeighborGraphAPI_ResponseShape(t *testing.T) {
 // ─── Tests: buildNodeInfoMap observer enrichment (#753) ────────────────────────
 
 func TestBuildNodeInfoMap_ObserverEnrichment(t *testing.T) {
-	// Create a temp SQLite DB with nodes and observers tables.
-	tmpDir := t.TempDir()
-	dbPath := tmpDir + "/test.db"
-
-	conn, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	// Create tables
+	db := setupTestDB(t)
 	for _, stmt := range []string{
-		"CREATE TABLE nodes (public_key TEXT, name TEXT, role TEXT, lat REAL, lon REAL)",
-		"CREATE TABLE observers (id TEXT, name TEXT, iata TEXT, inactive INTEGER)",
-		"INSERT INTO nodes VALUES ('AAAA1111', 'Repeater-1', 'repeater', 0, 0)",
+		"INSERT INTO nodes (public_key, name, role, lat, lon) VALUES ('AAAA1111', 'Repeater-1', 'repeater', 0, 0)",
 		"INSERT INTO observers (id, name, iata) VALUES ('BBBB2222', 'Observer-Alpha', '')",
 		"INSERT INTO observers (id, name, iata) VALUES ('AAAA1111', 'Obs-also-repeater', '')",
 	} {
-		if _, err := conn.Exec(stmt); err != nil {
+		if _, err := db.conn.Exec(stmt); err != nil {
 			t.Fatalf("exec %q: %v", stmt, err)
 		}
 	}
-	ensurePreparable(t, conn)
-	conn.Close()
-
-	// Open via our DB wrapper
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
 
 	// Build a PacketStore with this DB (minimal — just need getCachedNodesAndPM)
 	store := NewPacketStore(db, nil)
@@ -532,38 +509,17 @@ func TestBuildNodeInfoMap_ObserverEnrichment(t *testing.T) {
 // already-30s-cached getCachedNodesAndPM path, not from a fresh uncached
 // `SELECT … FROM nodes` scan on every call.
 //
-// Method (no DB-driver wrapper needed): mutate the underlying SQLite file's
+// Method (no DB-driver wrapper needed): mutate the database row's
 // first_seen via a separate rw connection between two consecutive calls to
 // buildNodeInfoMap(). If first_seen is read fresh on every call (the
 // regression), the second call sees the new value. If folded into the
 // existing 30s node cache, both calls return the original value — same as
 // every other nodeInfo field that comes from getAllNodes().
 func TestBuildNodeInfoMap_FirstSeenIsCached(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := tmpDir + "/test.db"
-
-	// Seed via rw connection.
-	rw, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
+	db, rw := openTestDBWithWriter(t)
+	if _, err := rw.Exec("INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, advert_count) VALUES ('AAAA1111', 'Repeater-1', 'repeater', 0, 0, '', '2024-01-01T00:00:00Z', 0)"); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
-	defer rw.Close()
-	for _, stmt := range []string{
-		"CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, first_seen TEXT, advert_count INTEGER)",
-		"CREATE TABLE observers (id TEXT, name TEXT, iata TEXT, inactive INTEGER)",
-		"INSERT INTO nodes VALUES ('AAAA1111', 'Repeater-1', 'repeater', 0, 0, '', '2024-01-01T00:00:00Z', 0)",
-	} {
-		if _, err := rw.Exec(stmt); err != nil {
-			t.Fatalf("seed exec %q: %v", stmt, err)
-		}
-	}
-	ensurePreparable(t, rw)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
 
 	store := NewPacketStore(db, nil)
 	store.Load()
@@ -597,54 +553,5 @@ func TestBuildNodeInfoMap_FirstSeenIsCached(t *testing.T) {
 			"call 1 saw %q, call 2 saw %q after out-of-band UPDATE; expected both calls to return "+
 			"the cached value because getCachedNodesAndPM has a 30s TTL",
 			first1, first2)
-	}
-}
-
-// TestGetAllNodes_FirstSeenSchemaFallback exercises the schema-probe rung that
-// fires when nodes.first_seen is missing. The richest SELECT errors out, the
-// loop falls through to the next-richest query, and the resulting nodeInfo
-// values must have empty FirstSeen with no panic. Regression coverage for the
-// existing fallback branch (#1632 review loop 1).
-func TestGetAllNodes_FirstSeenSchemaFallback(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := tmpDir + "/test.db"
-
-	// Seed a nodes table WITHOUT first_seen (advert_count + last_seen present).
-	rw, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rw.Close()
-	for _, stmt := range []string{
-		"CREATE TABLE nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL, last_seen TEXT, advert_count INTEGER)",
-		"CREATE TABLE observers (id TEXT, name TEXT, iata TEXT, inactive INTEGER)",
-		"INSERT INTO nodes VALUES ('BBBB2222', 'Repeater-2', 'repeater', 0, 0, '2024-02-02T00:00:00Z', 3)",
-	} {
-		if _, err := rw.Exec(stmt); err != nil {
-			t.Fatalf("seed exec %q: %v", stmt, err)
-		}
-	}
-	ensurePreparable(t, rw)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
-
-	store := NewPacketStore(db, nil)
-	nodes := store.getAllNodes()
-	if len(nodes) != 1 {
-		t.Fatalf("expected 1 row from fallback rung, got %d", len(nodes))
-	}
-	n := nodes[0]
-	if n.PublicKey != "BBBB2222" {
-		t.Errorf("PublicKey mismatch: got %q", n.PublicKey)
-	}
-	if n.FirstSeen != "" {
-		t.Errorf("FirstSeen should be empty when nodes.first_seen column is missing, got %q", n.FirstSeen)
-	}
-	if n.ObservationCount != 3 {
-		t.Errorf("ObservationCount should still populate from advert_count fallback, got %d", n.ObservationCount)
 	}
 }

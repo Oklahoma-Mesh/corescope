@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // TestProcIORate_ZeroValuePrevSuppressesRate guards against the phantom-delta
@@ -49,15 +51,7 @@ func TestStatsFileWriter_PublishesProcIO(t *testing.T) {
 	if _, err := os.Stat("/proc/self/io"); err != nil {
 		t.Skip("skip: /proc/self/io unavailable on this host")
 	}
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
-
-	store, err := OpenStore(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	t.Cleanup(StartStatsFileWriter(store, 50*time.Millisecond))
 
@@ -67,8 +61,9 @@ func TestStatsFileWriter_PublishesProcIO(t *testing.T) {
 	var snap map[string]interface{}
 	for time.Now().Before(deadline) {
 		time.Sleep(75 * time.Millisecond)
-		b, err := os.ReadFile(statsPath)
-		if err != nil {
+		// On Postgres the snapshot lands in ingestor_stats, not a file (D27).
+		b, ok, err := handoff.IngestorStats(store.db)
+		if err != nil || !ok {
 			continue
 		}
 		if err := json.Unmarshal(b, &snap); err != nil {

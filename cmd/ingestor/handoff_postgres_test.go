@@ -15,7 +15,7 @@ import (
 // tables, and the ingestor's stats go to one (M3); no file is involved.
 
 func TestPruneRequestsFromPostgres(t *testing.T) {
-	s := newPostgresTestStore(t)
+	s := newTestStore(t)
 	if _, err := s.db.Exec(`INSERT INTO nodes (public_key, name) VALUES ('keep', 'K'), ('gone', 'G')`); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestPruneRequestsFromPostgres(t *testing.T) {
 }
 
 func TestMultibyteCapFromPostgres(t *testing.T) {
-	s := newPostgresTestStore(t)
+	s := newTestStore(t)
 	if _, err := s.db.Exec(`INSERT INTO nodes (public_key, name) VALUES ('aa', 'A'), ('bb', 'B')`); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestMultibyteCapFromPostgres(t *testing.T) {
 }
 
 func TestStatsWriterToPostgres(t *testing.T) {
-	s := newPostgresTestStore(t)
+	s := newTestStore(t)
 	t.Setenv("CORESCOPE_INGESTOR_STATS", filepath.Join(t.TempDir(), "stats.json"))
 	s.Stats.TransmissionsInserted.Store(5)
 	stop := StartStatsFileWriter(s, 20*time.Millisecond)
@@ -98,7 +98,7 @@ func TestStatsWriterToPostgres(t *testing.T) {
 }
 
 func TestGeoFilterFromPostgres(t *testing.T) {
-	s := newPostgresTestStore(t)
+	s := newTestStore(t)
 	configured := &GeoFilterConfig{Polygon: [][2]float64{{0, 0}, {0, 1}, {1, 1}}}
 	if changed, err := s.RefreshGeoFilter(); err != nil || changed || s.GeoFilter(configured) != configured {
 		t.Fatalf("nothing saved: changed %v, %v; config.json's filter must apply", changed, err)

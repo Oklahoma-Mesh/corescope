@@ -52,27 +52,20 @@ func seedDistinctFrames(t *testing.T, db *DB, hash string) (string, []int) {
 	}
 	var ids []int
 	for i, f := range frames {
-		res, err := db.conn.Exec(`INSERT INTO observations
+		var id int
+		if err := db.conn.QueryRow(`INSERT INTO observations
 			(transmission_id, observer_idx, snr, rssi, path_json, timestamp, raw_hex)
-			VALUES (?, 1, 5.0, -90, ?, ?, ?)`,
-			txID, f.pathJSON, time.Now().Unix()-int64(i), f.rawHex)
-		if err != nil {
+			VALUES (?, 1, 5.0, -90, ?, ?, ?) RETURNING id`,
+			txID, f.pathJSON, time.Now().Unix()-int64(i), f.rawHex).Scan(&id); err != nil {
 			t.Fatalf("insert observation %d: %v", i, err)
 		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			t.Fatalf("last insert id: %v", err)
-		}
-		ids = append(ids, int(id))
+		ids = append(ids, id)
 	}
 	return hash, ids
 }
 
 func TestObservationRawHexForHash(t *testing.T) {
 	db := setupTestDB(t)
-	// Production sets this in detectSchema (db.go) when the column exists; the
-	// test schema has the column but the helper does not run detection.
-	db.hasObsRawHex = true
 
 	hash, ids := seedDistinctFrames(t, db, "1999aaaabbbbcccc")
 
@@ -95,18 +88,6 @@ func TestObservationRawHexForHash(t *testing.T) {
 	// Unknown hash: no rows, no error, no panic.
 	if got := db.ObservationRawHexForHash("0000000000000000"); len(got) != 0 {
 		t.Errorf("unknown hash returned %d frames, want 0", len(got))
-	}
-}
-
-// TestObservationRawHexForHashRespectsSchemaFlag pins the guard: on a schema
-// without observations.raw_hex the query must not be attempted at all, because
-// it would be a SQL error rather than an empty result.
-func TestObservationRawHexForHashRespectsSchemaFlag(t *testing.T) {
-	db := setupTestDB(t)
-	db.hasObsRawHex = false
-	hash, _ := seedDistinctFrames(t, db, "1999ddddeeeeffff")
-	if got := db.ObservationRawHexForHash(hash); got != nil {
-		t.Errorf("hasObsRawHex=false must return nil, got %v", got)
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 )
 
 func TestMigrateContentHashesAsync(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	store := NewPacketStore(db, nil)
 
 	// Insert a packet with a manually wrong hash (simulating old formula).
@@ -15,7 +15,7 @@ func TestMigrateContentHashesAsync(t *testing.T) {
 	wrongHash := "deadbeef12345678"
 
 	_, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type)
-		VALUES (?, ?, datetime('now'), 0, 2)`, rawHex, wrongHash)
+		VALUES (?, ?, ?, 0, 2)`, rawHex, wrongHash, nowISO())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,14 +51,14 @@ func TestMigrateContentHashesAsync(t *testing.T) {
 }
 
 func TestMigrateContentHashesAsync_NoOp(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	store := NewPacketStore(db, nil)
 
 	rawHex := "0A00D69FD7A5A7475DB07337749AE61FA53A4788E976"
 	correctHash := ComputeContentHash(rawHex)
 
 	_, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type)
-		VALUES (?, ?, datetime('now'), 0, 2)`, rawHex, correctHash)
+		VALUES (?, ?, ?, 0, 2)`, rawHex, correctHash, nowISO())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,13 +88,13 @@ func TestMigrateContentHashesAsync_NoOp(t *testing.T) {
 // Closing the handle stands in for the read-only one: it is deterministic and it
 // exercises the identical failure path (Begin returns an error, batch skipped).
 func TestMigrateContentHashesAsyncDoesNotClaimCompletionWhenWritesFail(t *testing.T) {
-	db := setupTestDBv2(t)
+	db := setupTestDB(t)
 	store := NewPacketStore(db, nil)
 
 	rawHex := "0A00D69FD7A5A7475DB07337749AE61FA53A4788E976"
 	wrongHash := "deadbeef12345678"
 	if _, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type)
-		VALUES (?, ?, datetime('now'), 0, 2)`, rawHex, wrongHash); err != nil {
+		VALUES (?, ?, ?, 0, 2)`, rawHex, wrongHash, nowISO()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Load(); err != nil {

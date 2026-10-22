@@ -2,10 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // TestStatsFileWriter_SampledAtMatchesProcIOSampledAt drives the real
@@ -34,15 +34,7 @@ import (
 // snapshot's stays today — the byte-equal assertion fails immediately
 // and unambiguously, regardless of how slow the host is.
 func TestStatsFileWriter_SampledAtMatchesProcIOSampledAt(t *testing.T) {
-	dir := t.TempDir()
-	statsPath := filepath.Join(dir, "ingestor-stats.json")
-	t.Setenv("CORESCOPE_INGESTOR_STATS", statsPath)
-
-	store, err := OpenStore(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := newTestStore(t)
 
 	// Inject a deterministic procIO reader. `at` is pinned far in the
 	// past so any code path that formats the inner SampledAt from
@@ -71,13 +63,14 @@ func TestStatsFileWriter_SampledAtMatchesProcIOSampledAt(t *testing.T) {
 
 	t.Cleanup(StartStatsFileWriter(store, 50*time.Millisecond))
 
-	// Wait for the file to land with a populated procIO block.
+	// Wait for the snapshot to land in ingestor_stats (D27) with a populated
+	// procIO block.
 	deadline := time.Now().Add(3 * time.Second)
 	var snap map[string]interface{}
 	for time.Now().Before(deadline) {
 		time.Sleep(75 * time.Millisecond)
-		b, err := os.ReadFile(statsPath)
-		if err != nil {
+		b, ok, err := handoff.IngestorStats(store.db)
+		if err != nil || !ok {
 			continue
 		}
 		if err := json.Unmarshal(b, &snap); err != nil {

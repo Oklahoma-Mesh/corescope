@@ -5,24 +5,26 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
-// Run after the ingestor's TestAdvertBackfillScale with the same ADVERT_SCALE_DB.
+// Run after the ingestor's TestAdvertBackfillScale, with ADVERT_SCALE_DSN
+// naming the Postgres database (and search_path) that test filled.
 // Models a server starting just before backfill: its cursor is zero and retained
 // packets initially have no evidence. Uses the default 1-second poll cadence,
 // with one real cached analytics request per tick and a 300K-packet retention.
 func TestAdvertEvidenceCatchupScale(t *testing.T) {
-	path := os.Getenv("ADVERT_SCALE_DB")
-	if path == "" {
-		t.Fatal("ADVERT_SCALE_DB must name the completed ingestor scale fixture")
+	dsn := os.Getenv("ADVERT_SCALE_DSN")
+	if dsn == "" {
+		t.Fatal("ADVERT_SCALE_DSN must name the completed ingestor scale fixture")
 	}
-	db, err := OpenDB(path)
+	db, err := OpenPostgres(dsn, filepath.Join(t.TempDir(), "meshcore.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.conn.Close()
+	defer db.Close()
 	var horizon int64
 	var evidenceCount int
 	if err := db.conn.QueryRow(`SELECT MAX(id),COUNT(*) FROM advert_route_evidence`).Scan(&horizon, &evidenceCount); err != nil {

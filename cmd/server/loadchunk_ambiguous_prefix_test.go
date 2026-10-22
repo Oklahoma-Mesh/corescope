@@ -1,13 +1,9 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // createTestDBAmbiguousPrefix builds a fixture where TWO repeaters share the
@@ -19,68 +15,28 @@ import (
 // hop to ONE of the two repeaters. That is the time-travel bug munger
 // flagged: the historical packet's actual relay is unknown, but the loader
 // picks today's tier-4 winner against ~7-day-old observations.
-func createTestDBAmbiguousPrefix(t *testing.T, relayA, relayB, hop, firstSeen string) string {
+func createTestDBAmbiguousPrefix(t *testing.T, relayA, relayB, hop, firstSeen string) *fixtureDB {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "test.db")
-
-	conn, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	exec := func(s string, args ...interface{}) {
-		if _, err := conn.Exec(s, args...); err != nil {
-			t.Fatalf("setup exec failed: %v\nSQL: %s", err, s)
-		}
-	}
-
-	// PREFLIGHT: async=true reason="test fixture: in-memory t.TempDir SQLite, never touches a real DB."
-	exec(`CREATE TABLE transmissions (
-		id INTEGER PRIMARY KEY,
-		raw_hex TEXT, hash TEXT, first_seen TEXT,
-		route_type INTEGER, payload_type INTEGER, payload_version INTEGER,
-		decoded_json TEXT
-	)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE observations (
-		id INTEGER PRIMARY KEY,
-		transmission_id INTEGER,
-		observer_id TEXT, observer_name TEXT,
-		direction TEXT, snr REAL, rssi REAL, score INTEGER,
-		path_json TEXT, timestamp TEXT,
-		raw_hex TEXT,
-		resolved_path TEXT
-	)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE nodes (
-		public_key TEXT PRIMARY KEY, name TEXT, role TEXT, lat REAL, lon REAL,
-		last_seen TEXT, first_seen TEXT, advert_count INTEGER DEFAULT 0
-	)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE schema_version (version INTEGER)`)
-	exec(`INSERT INTO schema_version (version) VALUES (1)`)
-	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE INDEX idx_tx_first_seen ON transmissions(first_seen)`)
+	f := newFixtureDB(t)
+	f.observer(t, 1, "obs1", "Obs1", "")
 
 	// Two repeaters sharing the same 2-char prefix `hop`.
 	// Different advert_counts so tier-4 tiebreak deterministically picks one
 	// (proving the bug: it over-attributes to the higher-count node).
-	exec(`INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
+	f.exec(t, `INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
 		relayA, "Relay A", "repeater", 50)
-	exec(`INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
+	f.exec(t, `INSERT INTO nodes (public_key, name, role, advert_count) VALUES (?,?,?,?)`,
 		relayB, "Relay B", "repeater", 10)
 
-	// Aged 48h so it lands in the background window (loadChunk path).
-	exec("INSERT INTO transmissions VALUES (?,?,?,?,0,4,1,?)",
-		1, "aa", "hashamb_1", firstSeen, `{}`)
-	exec("INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
-		1, 1, "obs1", "Obs1", "RX", -10.0, -80.0, 5, fmt.Sprintf(`[%q]`, hop), firstSeen, "")
-
-	return dbPath
+	at, err := time.Parse(time.RFC3339, firstSeen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.fill(t, func(w *fixtureWriter) {
+		w.tx(fixtureTx{ID: 1, RawHex: "aa", Hash: "hashamb_1", FirstSeen: firstSeen, PayloadType: 4, PayloadVersion: 1, Decoded: `{}`})
+		w.obs(fixtureObs{TxID: 1, Observer: 1, Direction: "RX", SNR: -10, RSSI: -80, Score: 5, Path: fmt.Sprintf(`[%q]`, hop), Timestamp: at.Unix()})
+	})
+	return f
 }
 
 // TestLoadChunk_AmbiguousPrefix_SkipsAttribution pins the fix for the
@@ -95,13 +51,7 @@ func TestLoadChunk_AmbiguousPrefix_SkipsAttribution(t *testing.T) {
 	hop := "aa" // 2-char prefix shared by both relayA and relayB
 
 	aged := time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339)
-	dbPath := createTestDBAmbiguousPrefix(t, relayA, relayB, hop, aged)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBAmbiguousPrefix(t, relayA, relayB, hop, aged).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{
 		RetentionHours:  72,
@@ -146,13 +96,7 @@ func TestLoad_AmbiguousPrefix_SkipsAttribution(t *testing.T) {
 	hop := "bb"
 
 	ts := time.Now().UTC().Format(time.RFC3339)
-	dbPath := createTestDBAmbiguousPrefix(t, relayA, relayB, hop, ts)
-
-	db, err := OpenDB(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.conn.Close()
+	db := createTestDBAmbiguousPrefix(t, relayA, relayB, hop, ts).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{RetentionHours: 72})
 	store.graph.Store(NewNeighborGraph())

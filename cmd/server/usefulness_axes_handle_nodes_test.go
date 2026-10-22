@@ -17,10 +17,6 @@ import (
 func TestUsefulnessAxes_HandleNodesSurface(t *testing.T) {
 	db := setupCapabilityTestDB(t)
 	defer db.conn.Close()
-	if _, err := db.conn.Exec(`ALTER TABLE nodes ADD COLUMN foreign_advert INTEGER DEFAULT 0`); err != nil {
-		t.Fatal(err)
-	}
-
 	pks := []string{
 		"aaaa000000000000000000000000000000000000000000000000000000000000",
 		"bbbb000000000000000000000000000000000000000000000000000000000000",

@@ -128,15 +128,14 @@ func TestTopHopsRespectsContextAcrossAllCallSites(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		ts := baseTime.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
 		hash := fmt.Sprintf("hash1201_%03d", i)
-		res, err := tx.Exec(
-			`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json) VALUES (?, ?, ?, 1, 1, ?)`,
+		var txID int64
+		if err := tx.QueryRow(
+			`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json) VALUES (?, ?, ?, 1, 1, ?) RETURNING id`,
 			"AA", hash, ts, string(decoded),
-		)
-		if err != nil {
+		).Scan(&txID); err != nil {
 			_ = tx.Rollback()
 			t.Fatal(err)
 		}
-		txID, _ := res.LastInsertId()
 		if _, err := tx.Exec(
 			`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp) VALUES (?, 1, 12.0, -90, ?, ?)`,
 			txID, pathJSON, baseTime.Add(time.Duration(i)*time.Minute).Unix(),

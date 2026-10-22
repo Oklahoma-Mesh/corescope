@@ -82,9 +82,7 @@ func TestPruneDoesNotYieldForDisabledEmptyOrFailedWork(t *testing.T) {
 	t.Run("failed batch", func(t *testing.T) {
 		s := openPruneStore(t, "failed.db")
 		seedRetentionFanout(t, s, 1, 1)
-		if _, err := s.db.Exec(`CREATE TRIGGER fail_prune BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT,'blocked prune'); END`); err != nil {
-			t.Fatal(err)
-		}
+		failObservationDeletes(t, s, "TRUE", "blocked prune")
 		yields := 0
 		n, err := s.pruneOldPackets(5, func() { yields++ })
 		if err == nil || n != 0 || yields != 0 {
@@ -162,9 +160,7 @@ func TestPruneSkewedChildrenAndEmptyParentsPreservesFreshEvidence(t *testing.T) 
 func TestPruneFailureRollsBackOnlyCurrentBatch(t *testing.T) {
 	s := openPruneStore(t, "rollback.db")
 	seedRetentionFanout(t, s, 500, 1000)
-	if _, err := s.db.Exec(`CREATE TRIGGER fail_prune BEFORE DELETE ON observations WHEN OLD.transmission_id=251 BEGIN SELECT RAISE(ABORT,'retention test failure'); END`); err != nil {
-		t.Fatal(err)
-	}
+	failObservationDeletes(t, s, "OLD.transmission_id = 251", "retention test failure")
 	removed, err := s.PruneOldPackets(5)
 	if removed != 250 || err == nil || !strings.Contains(err.Error(), "retention test failure") {
 		t.Fatalf("removed=%d err=%v", removed, err)
@@ -172,10 +168,26 @@ func TestPruneFailureRollsBackOnlyCurrentBatch(t *testing.T) {
 	if countRows(t, s, "transmissions") != 250 || countRows(t, s, "observations") != 500 {
 		t.Fatal("failed batch was only partly rolled back or earlier progress lost")
 	}
-	if _, err := s.db.Exec(`DROP TRIGGER fail_prune`); err != nil {
+	if _, err := s.db.Exec(`DROP TRIGGER fail_prune ON observations`); err != nil {
 		t.Fatal(err)
 	}
 	if removed, err := s.PruneOldPackets(5); err != nil || removed != 250 {
 		t.Fatalf("retry removed=%d err=%v", removed, err)
+	}
+}
+
+// failObservationDeletes makes deleting an observation for which cond holds
+// fail with msg, through the trigger fail_prune.
+func failObservationDeletes(t *testing.T, s *Store, cond, msg string) {
+	t.Helper()
+	if _, err := s.db.Exec(`CREATE FUNCTION fail_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF ` + cond + ` THEN RAISE EXCEPTION '` + msg + `'; END IF;
+			RETURN OLD;
+		END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_prune BEFORE DELETE ON observations FOR EACH ROW EXECUTE FUNCTION fail_prune()`); err != nil {
+		t.Fatal(err)
 	}
 }

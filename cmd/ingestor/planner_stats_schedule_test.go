@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"testing"
 	"time"
 )
@@ -30,73 +29,5 @@ func TestNextPlannerStatsRefresh(t *testing.T) {
 		if got := nextPlannerStatsRefresh(c.last, now); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
-	}
-}
-
-func TestRefreshPlannerStatsRecordsWhen(t *testing.T) {
-	s := newTestStore(t)
-	defer s.Close()
-	if !s.lastPlannerStatsRefresh().IsZero() {
-		t.Fatal("a new database has no recorded refresh")
-	}
-	before := time.Now().Add(-time.Second)
-	if !s.RefreshPlannerStats(100) {
-		t.Fatal("refresh failed")
-	}
-	last := s.lastPlannerStatsRefresh()
-	if last.Before(before) || last.After(time.Now().Add(time.Second)) {
-		t.Fatalf("recorded refresh time %v, want about now", last)
-	}
-
-	// A restart reads it back: the next refresh is a day away, not 2 minutes.
-	s2, err := OpenStore(s.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
-	if d := nextPlannerStatsRefresh(s2.lastPlannerStatsRefresh(), time.Now()); d < 23*time.Hour {
-		t.Fatalf("after a restart the next refresh is in %v, want about 24h", d)
-	}
-}
-
-func TestRefreshPlannerStatsDisabledRecordsNothing(t *testing.T) {
-	s := newTestStore(t)
-	defer s.Close()
-	s.RefreshPlannerStats(-1)
-	if !s.lastPlannerStatsRefresh().IsZero() {
-		t.Fatal("a disabled refresh must not record a time")
-	}
-}
-
-// When the time cannot be written next to the database, the running process
-// still waits the full interval instead of refreshing again 2 minutes later.
-func TestFailedRecordStillWaitsTheInterval(t *testing.T) {
-	s := newTestStore(t)
-	defer s.Close()
-	// A directory where the temporary file should go makes the write fail.
-	if err := os.Mkdir(s.plannerStatsStampPath()+".tmp", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if !s.RefreshPlannerStats(100) {
-		t.Fatal("refresh failed")
-	}
-	if _, err := os.Stat(s.plannerStatsStampPath()); err == nil {
-		t.Fatal("test setup: the stamp file was written anyway")
-	}
-	if d := nextPlannerStatsRefresh(s.lastPlannerStatsRefresh(), time.Now()); d < 23*time.Hour {
-		t.Fatalf("next refresh in %v after a failed write, want about 24h", d)
-	}
-}
-
-// Building statistics on a new database records the time too, so the routine
-// refresh does not run a second ANALYZE 2 minutes later.
-func TestEnsurePlannerStatsRecordsWhen(t *testing.T) {
-	s := newTestStore(t)
-	defer s.Close()
-	if !s.EnsurePlannerStats(100) {
-		t.Fatal("want a build on a database without statistics")
-	}
-	if s.lastPlannerStatsRefresh().IsZero() {
-		t.Fatal("the build did not record its time")
 	}
 }

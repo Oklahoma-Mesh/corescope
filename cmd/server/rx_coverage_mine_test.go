@@ -15,10 +15,11 @@ func TestRxCoverageMine(t *testing.T) {
 	f.srv.cfg.ClientRxCoverage = &ClientRxCoverageConfig{Enabled: true}
 	f.router.HandleFunc("/api/rx-coverage", f.srv.handleRxCoverage).Methods("GET")
 	mine, other := pubHex(companionKey), pubHex(otherKey)
-	now := time.Now().UTC().Format(time.RFC3339)
 	for i, pk := range []string{mine, other, other} {
+		// (rx_pubkey, heard_key, rx_at) is unique: other's two receptions differ in time.
+		at := time.Now().UTC().Add(-time.Duration(i) * time.Second).Format(time.RFC3339)
 		mustExecDB(t, f.srv.db, fmt.Sprintf(`INSERT INTO client_receptions (rx_pubkey,heard_key,heard_keylen,snr,lat,lon,rx_at,ingested_at,src)
-			VALUES ('%s','aabbcc',3,-6,%f,3.72,'%s','t','rxlog')`, pk, 51.05+float64(i)*0.05, now))
+			VALUES ('%s','aabbcc',3,-6,%f,3.72,'%s','t','rxlog')`, pk, 51.05+float64(i)*0.05, at))
 	}
 	const q = "/api/rx-coverage?bbox=50,3,52,4&z=10"
 	get := func(path string, mods ...reqMod) *httptest.ResponseRecorder { return f.do("GET", path, nil, mods...) }

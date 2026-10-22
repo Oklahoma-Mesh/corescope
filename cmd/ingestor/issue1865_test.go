@@ -7,7 +7,6 @@ package main
 
 import (
 	"database/sql"
-	"path/filepath"
 	"testing"
 )
 
@@ -35,12 +34,7 @@ func configuredScope(t *testing.T, store *Store, pubkey string) (sql.NullString,
 
 func openNeighborsStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	t.Cleanup(func() { store.Close() })
-	return store
+	return newTestStore(t)
 }
 
 func TestHandleNeighborsReportWritesSelfAndResponded(t *testing.T) {

@@ -34,10 +34,6 @@ var chScopeWant = map[string]interface{}{
 func setupChannelScopeDB(t *testing.T) *DB {
 	t.Helper()
 	db := setupTestDB(t)
-	if _, err := db.conn.Exec(`ALTER TABLE transmissions ADD COLUMN scope_name TEXT DEFAULT NULL`); err != nil {
-		t.Fatalf("add scope_name column: %v", err)
-	}
-	db.hasScopeName = true
 	if _, err := db.conn.Exec(`INSERT INTO observers (id, name, iata) VALUES ('obs1', 'Observer One', 'BRU')`); err != nil {
 		t.Fatalf("insert observer: %v", err)
 	}
@@ -54,14 +50,14 @@ func setupChannelScopeDB(t *testing.T) *DB {
 	}
 	for i, r := range rows {
 		ts := now.Add(time.Duration(i-3) * time.Minute)
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash, scope_name)
-			VALUES ('AABB', ?, ?, ?, 5, ?, '#scopetest', ?)`,
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash, scope_name)
+			VALUES ('AABB', ?, ?, ?, 5, ?, '#scopetest', ?) RETURNING id`,
 			r.hash, ts.Format(time.RFC3339), r.routeType,
-			`{"type":"CHAN","channel":"#scopetest","text":"`+r.text+`"}`, r.scope)
+			`{"type":"CHAN","channel":"#scopetest","text":"`+r.text+`"}`, r.scope).Scan(&txID)
 		if err != nil {
 			t.Fatalf("insert tx %s: %v", r.hash, err)
 		}
-		txID, _ := res.LastInsertId()
 		if _, err := db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 			VALUES (?, 1, 9.5, -90, '[]', ?)`, txID, ts.Unix()); err != nil {
 			t.Fatalf("insert obs %s: %v", r.hash, err)
@@ -229,13 +225,13 @@ func TestBroadcastMapsCarryScopeName(t *testing.T) {
 	t.Run("IngestNewFromDB", func(t *testing.T) {
 		txMax := store.MaxTransmissionID()
 		now := time.Now().UTC()
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash, scope_name)
-			VALUES ('AABB', 'cccccccccccccc04', ?, 0, 5, '{"type":"CHAN","channel":"#scopetest","text":"Dave: live"}', '#scopetest', '#belgium')`,
-			now.Format(time.RFC3339))
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash, scope_name)
+			VALUES ('AABB', 'cccccccccccccc04', ?, 0, 5, '{"type":"CHAN","channel":"#scopetest","text":"Dave: live"}', '#scopetest', '#belgium') RETURNING id`,
+			now.Format(time.RFC3339)).Scan(&txID)
 		if err != nil {
 			t.Fatalf("insert tx: %v", err)
 		}
-		txID, _ := res.LastInsertId()
 		if _, err := db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 			VALUES (?, 1, 7.0, -95, '[]', ?)`, txID, now.Unix()); err != nil {
 			t.Fatalf("insert obs: %v", err)
