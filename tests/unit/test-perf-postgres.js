@@ -108,7 +108,7 @@ await test('perfAgo formats seconds, minutes, hours and days', async () => {
 
 await test('the page shows the Postgres block and neither SQLite block on Postgres', async () => {
   const sb = loadPerf({
-    '/api/perf': { totalRequests: 1, avgMs: 1, uptime: 60, slowQueries: [], endpoints: {}, cache: null, packetStore: null, sqlite: null, database: pgDB,
+    '/api/perf': { totalRequests: 1, avgMs: 1, uptime: 60, slowQueries: [], endpoints: {}, cache: null, packetStore: null, database: pgDB,
       goRuntime: { goroutines: 1, numGC: 1, pauseTotalMs: 0, lastPauseMs: 0, heapAllocMB: 1, heapSysMB: 1, heapInuseMB: 1, heapIdleMB: 0, numCPU: 1 } },
     '/api/health': { engine: 'go', uptimeHuman: '1m', websocket: { clients: 0 } },
     '/api/perf/sqlite': { error: 'not a SQLite database: see the database block of /api/perf' },

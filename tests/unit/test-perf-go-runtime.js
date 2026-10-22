@@ -306,18 +306,12 @@ test('Version card is absent when both version and commit are "unknown"', async 
 
 // --- renderVersionCard unit tests (direct helper) ---
 
-test('renderVersionCard: version link points to release tag', () => {
+test('renderVersionCard: shows the version tag and short commit as plain text', () => {
   const sb = loadPerf();
-  const card = sb.ctx.renderVersionCard({ version: '3.8.2', commit: 'unknown' });
-  assert.ok(card.includes('releases/tag/v3.8.2'), 'version should link to release tag');
-  assert.ok(card.includes('href='), 'should contain an anchor tag');
-});
-
-test('renderVersionCard: commit link points to commit URL', () => {
-  const sb = loadPerf();
-  const card = sb.ctx.renderVersionCard({ version: 'unknown', commit: 'deadbeef1234' });
-  assert.ok(card.includes('/commit/deadbeef1234'), 'commit should link to commit URL');
-  assert.ok(card.includes('href='), 'should contain an anchor tag');
+  const card = sb.ctx.renderVersionCard({ version: '3.8.2', commit: 'deadbeef1234' });
+  assert.ok(card.includes('v3.8.2'), 'version tag shown');
+  assert.ok(card.includes('deadbee') && !card.includes('deadbeef1'), 'commit shortened to 7');
+  assert.ok(!card.includes('href='), 'no links: the fork's tags and commits are not upstream');
 });
 
 test('renderVersionCard: returns empty string for null health', () => {
