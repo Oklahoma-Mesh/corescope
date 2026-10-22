@@ -1,0 +1,263 @@
+// Package observerstore owns the ingestor's SQL against observers, for both
+// SQLite and Postgres (see docs/postgres-migration.md, D9).
+//
+// An observer is a station that reports the packets it hears. Observations
+// point at their observer by an integer key: SQLite's implicit rowid, which
+// on Postgres is the explicit identity column idx (D9). Key returns it, the
+// copy carries the rowids across unchanged, and dialect.ObserverKey renders
+// the column in joins.
+//
+// The server's observer reads are plain (counts, id lists, IATA filters) and
+// stay at their call sites (D17); only cmd/ingestor writes (#1283).
+package observerstore
+
+import (
+	"database/sql"
+
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/pgcopy"
+)
+
+// Meta is an observer's self-reported metadata. Each field is nil when not
+// reported (and then leaves the stored value alone) or the value to store.
+type Meta struct {
+	Model, Firmware, ClientVersion, Radio interface{}
+	BatteryMv, UptimeSecs, NoiseFloor     interface{}
+	// CanRelay is the reported relay capability (0/1). A report also sets
+	// can_relay_seen, which records that the capability is known.
+	CanRelay interface{}
+}
+
+// Writer runs the observer writes. Only cmd/ingestor builds one (#1283).
+type Writer struct {
+	db                 *sql.DB
+	d                  dialect.Dialect
+	upsert, key, touch *sql.Stmt
+}
+
+// NewWriter prepares the statements the ingest path runs per message.
+func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
+	w := &Writer{db: db, d: d}
+	// See nodestore: SQLite's MIN/MAX are LEAST/GREATEST; no argument here can
+	// be NULL. A bare "? IS NULL" cannot be typed by Postgres ("could not
+	// determine data type of parameter"), so the relay flag is cast there.
+	minmax := func(col string) string {
+		if d == dialect.Postgres {
+			return "GREATEST(LEAST(COALESCE(observers." + col + ", ''), ?), ?)"
+		}
+		return "MAX(MIN(COALESCE(" + col + ", ''), ?), ?)"
+	}
+	relayIsNull := "? IS NULL"
+	if d == dialect.Postgres {
+		relayIsNull = "CAST(? AS INTEGER) IS NULL"
+	}
+	var err error
+	prep := func(q string) *sql.Stmt {
+		if err != nil {
+			return nil
+		}
+		var st *sql.Stmt
+		st, err = db.Prepare(d.Rebind(q))
+		return st
+	}
+	w.upsert = prep(`
+		INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, can_relay, can_relay_seen)
+		VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ` + relayIsNull + ` THEN 0 ELSE 1 END)
+		ON CONFLICT(id) DO UPDATE SET
+			name = COALESCE(?, observers.name),
+			iata = COALESCE(?, observers.iata),
+			last_seen = ` + minmax("last_seen") + `,
+			packet_count = observers.packet_count + 1,
+			model = COALESCE(?, observers.model),
+			firmware = COALESCE(?, observers.firmware),
+			client_version = COALESCE(?, observers.client_version),
+			radio = COALESCE(?, observers.radio),
+			battery_mv = COALESCE(?, observers.battery_mv),
+			uptime_secs = COALESCE(?, observers.uptime_secs),
+			noise_floor = COALESCE(?, observers.noise_floor),
+			can_relay = COALESCE(?, observers.can_relay),
+			can_relay_seen = CASE WHEN ` + relayIsNull + ` THEN observers.can_relay_seen ELSE 1 END`)
+	w.key = prep("SELECT " + d.ObserverKey("observers") + " FROM observers WHERE id = ?")
+	w.touch = prep(`
+		UPDATE observers SET
+			last_seen      = ` + minmax("last_seen") + `,
+			last_packet_at = ` + minmax("last_packet_at") + `
+		WHERE ` + d.ObserverKey("observers") + ` = ?`)
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+// Close releases the prepared statements.
+func (w *Writer) Close() error {
+	for _, st := range []*sql.Stmt{w.upsert, w.key, w.touch} {
+		if st != nil {
+			st.Close()
+		}
+	}
+	return nil
+}
+
+// Upsert inserts an observer or refreshes it from a live message: non-nil
+// name, IATA and metadata replace the stored values, packet_count goes up by
+// one, and last_seen moves to max(min(stored, ingestNow), lastSeen).
+func (w *Writer) Upsert(id, name, iata, lastSeen, ingestNow string, m Meta) error {
+	_, err := w.upsert.Exec(
+		id, name, iata, lastSeen, lastSeen, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
+		name, iata, ingestNow, lastSeen, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
+	)
+	return err
+}
+
+// UpdateRetained applies a retained status message's metadata to an existing
+// observer only: no insert, no last_seen, no packet_count, no reactivation.
+func (w *Writer) UpdateRetained(id, name, iata string, m Meta) error {
+	relayIsNull := "? IS NULL"
+	if w.d == dialect.Postgres {
+		relayIsNull = "CAST(? AS INTEGER) IS NULL"
+	}
+	_, err := w.db.Exec(w.d.Rebind(`
+		UPDATE observers SET
+			name = COALESCE(?, name),
+			iata = COALESCE(?, iata),
+			model = COALESCE(?, model),
+			firmware = COALESCE(?, firmware),
+			client_version = COALESCE(?, client_version),
+			radio = COALESCE(?, radio),
+			battery_mv = COALESCE(?, battery_mv),
+			uptime_secs = COALESCE(?, uptime_secs),
+			noise_floor = COALESCE(?, noise_floor),
+			can_relay = COALESCE(?, can_relay),
+			can_relay_seen = CASE WHEN `+relayIsNull+` THEN can_relay_seen ELSE 1 END
+		WHERE id = ?`),
+		name, iata, m.Model, m.Firmware, m.ClientVersion, m.Radio,
+		m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay, id)
+	return err
+}
+
+// Reactivate clears the inactive flag on an observer heard live again.
+func (w *Writer) Reactivate(id string) error {
+	_, err := w.db.Exec(w.d.Rebind(`UPDATE observers SET inactive = 0 WHERE id = ? AND inactive = 1`), id)
+	return err
+}
+
+// Key returns the integer key observations store for this observer (D9).
+func (w *Writer) Key(id string) (int64, error) {
+	var k int64
+	err := w.key.QueryRow(id).Scan(&k)
+	return k, err
+}
+
+// Touch moves an observer's last_seen and last_packet_at forward to
+// ingestNow, clamping any future value already stored.
+func (w *Writer) Touch(key int64, ingestNow string) error {
+	_, err := w.touch.Exec(ingestNow, ingestNow, ingestNow, ingestNow, key)
+	return err
+}
+
+// MarkStaleInactive flags observers not seen since cutoff as inactive and,
+// if any were flagged, deletes the metrics of every inactive observer.
+// Returns the observers flagged.
+func (w *Writer) MarkStaleInactive(ex dialect.Execer, cutoff string) (int64, error) {
+	res, err := ex.Exec(w.d.Rebind(`UPDATE observers SET inactive = 1 WHERE last_seen < ? AND (inactive IS NULL OR inactive = 0)`), cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		_, _ = ex.Exec(`DELETE FROM observer_metrics WHERE observer_id IN (SELECT id FROM observers WHERE inactive = 1)`)
+	}
+	return n, nil
+}
+
+// Purge deletes inactive observers not seen since cutoff that nothing refers
+// to any more: no observation, metric or dropped packet. Returns the rows
+// deleted.
+func (w *Writer) Purge(ex dialect.Execer, cutoff string) (int64, error) {
+	res, err := ex.Exec(w.d.Rebind(`
+		DELETE FROM observers
+		WHERE inactive = 1
+		  AND last_seen < ?
+		  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.observer_idx = `+w.d.ObserverKey("observers")+`)
+		  AND NOT EXISTS (SELECT 1 FROM observer_metrics m WHERE m.observer_id = observers.id)
+		  AND NOT EXISTS (SELECT 1 FROM dropped_packets d WHERE d.observer_id = observers.id)`), cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RecordNaiveSkew stores an observer's latest clock skew (creating the row if
+// needed) and counts such events over a rolling 24 h: the count restarts at 1
+// when the previous event is older than windowStart.
+func (w *Writer) RecordNaiveSkew(id string, deltaSec int64, now, windowStart string) error {
+	_, err := w.db.Exec(w.d.Rebind(`
+		INSERT INTO observers (id, clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at)
+		VALUES (?, ?, 1, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			clock_skew_seconds = excluded.clock_skew_seconds,
+			clock_last_naive_at = excluded.clock_last_naive_at,
+			clock_skew_count_24h = CASE
+				WHEN observers.clock_last_naive_at IS NULL OR observers.clock_last_naive_at < ?
+					THEN 1
+				ELSE COALESCE(observers.clock_skew_count_24h, 0) + 1
+			END`), id, deltaSec, now, windowStart)
+	return err
+}
+
+// PostgresDDL creates observers on Postgres with the SQLite columns plus idx,
+// the explicit key that takes the place of SQLite's rowid (D9).
+const PostgresDDL = `
+CREATE TABLE IF NOT EXISTS observers (
+	id                   TEXT PRIMARY KEY,
+	name                 TEXT,
+	iata                 TEXT,
+	last_seen            TEXT,
+	first_seen           TEXT,
+	packet_count         INTEGER DEFAULT 0,
+	model                TEXT,
+	firmware             TEXT,
+	client_version       TEXT,
+	radio                TEXT,
+	battery_mv           INTEGER,
+	uptime_secs          INTEGER,
+	noise_floor          DOUBLE PRECISION,
+	inactive             INTEGER DEFAULT 0,
+	last_packet_at       TEXT DEFAULT NULL,
+	clock_skew_seconds   INTEGER DEFAULT NULL,
+	clock_skew_count_24h INTEGER DEFAULT 0,
+	clock_last_naive_at  TEXT DEFAULT NULL,
+	can_relay            INTEGER DEFAULT 1,
+	can_relay_seen       INTEGER DEFAULT 0,
+	idx                  BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observers_last_seen ON observers (last_seen);
+CREATE INDEX IF NOT EXISTS idx_observers_iata_norm ON observers (UPPER(TRIM(iata)));
+`
+
+const copyCols = "id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, " +
+	"battery_mv, uptime_secs, noise_floor, inactive, last_packet_at, clock_skew_seconds, clock_skew_count_24h, " +
+	"clock_last_naive_at, can_relay, can_relay_seen"
+
+// CopyToPostgres copies observers from a SQLite analyzer DB into an empty
+// Postgres table created from PostgresDDL, writing each row's SQLite rowid
+// into idx so every observation keeps pointing at the same observer, then
+// moves the idx sequence on. Returns the rows copied.
+func CopyToPostgres(src, dst *sql.DB) (int64, error) {
+	tx, err := dst.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	n, err := pgcopy.TableAs(src, tx, "observers",
+		"rowid, "+copyCols, "idx, "+copyCols, "isssssissssiifisiisii", "rowid")
+	if err != nil {
+		return n, err
+	}
+	if err := pgcopy.MoveSequence(tx, "observers", "idx"); err != nil {
+		return n, err
+	}
+	return n, tx.Commit()
+}

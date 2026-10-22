@@ -5,6 +5,7 @@
 package dialect
 
 import (
+	"database/sql"
 	"strconv"
 	"strings"
 )
@@ -114,3 +115,17 @@ func (d Dialect) ObserverKey(alias string) string {
 // False is a condition that matches no row, valid on both databases (a bare
 // 0 is not a boolean on Postgres).
 const False = "1 = 0"
+
+// Execer runs one statement. Store packages take one where the ingestor
+// passes its instrumented exec, so writer-lock timing still shows up on
+// /api/perf (#1340); *sql.DB and *sql.Tx are Execers too.
+type Execer interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+// ExecFunc adapts a function to Execer.
+type ExecFunc func(query string, args ...interface{}) (sql.Result, error)
+
+func (f ExecFunc) Exec(query string, args ...interface{}) (sql.Result, error) {
+	return f(query, args...)
+}

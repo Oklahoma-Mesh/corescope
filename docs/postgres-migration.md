@@ -125,6 +125,16 @@ The `nodes` slice added:
   column as long as it parses, so a wrong kind would otherwise pass every
   test and only fail on an odd value mid-migration.
 
+The `observers` slice added (each checked against a real Postgres 17):
+- A placeholder whose only use is `? IS NULL` cannot be typed by Postgres
+  ("could not determine data type of parameter"); the observer upsert casts
+  it (`CAST(? AS INTEGER) IS NULL`). By contrast `LOWER(?)`, `UPPER(?)`,
+  `COALESCE(?, 1)` and `SELECT ? AS x ... UNION ALL ...` type themselves (as
+  text, or from the other argument) and need nothing.
+- `observers.idx` takes SQLite's rowid in the copy (`pgcopy.TableAs` selects
+  `rowid` into `idx`), gaps included, and the identity sequence moves past
+  the highest one. The rehearsal checks that every observer keeps its key.
+
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
   `WHERE +t.payload_type = ?`) stops SQLite using an index. Postgres accepts
