@@ -48,11 +48,21 @@ func (s *Server) startNeighborGraphRecomputer(interval time.Duration, stop <-cha
 	}
 	go func() {
 		s.recomputeNeighborGraphCache()
+		// The first rebuild runs while the startup load may still be filling
+		// the store, so the graph can come out partial; rebuild once more when
+		// the load is done rather than at the next tick (up to interval later).
+		var loaded <-chan struct{}
+		if s.store != nil {
+			loaded = s.store.StartupLoadDone()
+		}
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
+				s.recomputeNeighborGraphCache()
+			case <-loaded:
+				loaded = nil
 				s.recomputeNeighborGraphCache()
 			case <-stop:
 				return
