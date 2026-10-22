@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/advertevidence"
+	"github.com/meshcore-analyzer/store/clientnames"
 	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dropped"
@@ -28,7 +29,7 @@ import (
 const PostgresSchema = txstore.PostgresDDL + nodestore.PostgresDDL + observerstore.PostgresDDL +
 	obsmetrics.PostgresDDL + dropped.PostgresDDL + rewritefeed.PostgresDDL +
 	clientrx.PostgresReceptionsDDL + clientrx.PostgresRfDDL + declregions.PostgresDDL + advertevidence.PostgresDDL +
-	neighborstore.PostgresDDL + ingeststate.PostgresDDL
+	neighborstore.PostgresDDL + ingeststate.PostgresDDL + clientnames.PostgresDDL
 
 // Step copies one table group. Tables lists the SQLite tables it copies, so a
 // caller can count the source rows it should see.
@@ -52,6 +53,7 @@ var Steps = []Step{
 	{"node_declared_regions", []string{"node_declared_regions"}, declregions.CopyToPostgres},
 	{"advert_route_evidence + backfill", []string{"advert_route_evidence", "advert_evidence_backfill"}, advertevidence.CopyToPostgres},
 	{"neighbor_edges", []string{"neighbor_edges"}, neighborstore.CopyToPostgres},
+	{"client_node_names", []string{"client_node_names"}, clientnames.CopyToPostgres},
 	{"ingestor bookkeeping", []string{"scope_match_totals", "key_backfill_state", "key_backfill_done", "_migrations", "_async_migrations"},
 		ingeststate.CopyToPostgres},
 }

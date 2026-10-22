@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,10 +35,17 @@ import (
 // fresh Postgres copy of it the same way.
 func openParityPair(t *testing.T) (lite, pg *DB) {
 	t.Helper()
-	path, dsn := os.Getenv("CORESCOPE_REHEARSAL_DB"), os.Getenv("CORESCOPE_TEST_PG_DSN")
-	if path == "" || dsn == "" {
+	path := os.Getenv("CORESCOPE_REHEARSAL_DB")
+	if path == "" || os.Getenv("CORESCOPE_TEST_PG_DSN") == "" {
 		t.Skip("CORESCOPE_REHEARSAL_DB and CORESCOPE_TEST_PG_DSN not both set")
 	}
+	return openParityPairFrom(t, path)
+}
+
+// openParityPairFrom is openParityPair for a SQLite file of the test's own.
+func openParityPairFrom(t *testing.T, path string) (lite, pg *DB) {
+	t.Helper()
+	dsn := os.Getenv("CORESCOPE_TEST_PG_DSN")
 	admin, err := pgconn.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -456,4 +464,78 @@ func TestInitUserManagementOnPostgres(t *testing.T) {
 	if rec.Code != 501 {
 		t.Fatalf("users backup on Postgres: status %d, want 501", rec.Code)
 	}
+}
+
+// The client-reported node names (client_node_names, upstream #2238) are newer
+// than the production copy, so this adds some to a copy of it: a node known
+// only from its reported name, one with two newest reports at the same time,
+// and one also in nodes. Prefix lookups and the reported-nodes list must then
+// agree across the databases.
+func TestPostgresParityClientNames(t *testing.T) {
+	src := os.Getenv("CORESCOPE_REHEARSAL_DB")
+	if src == "" || os.Getenv("CORESCOPE_TEST_PG_DSN") == "" {
+		t.Skip("CORESCOPE_REHEARSAL_DB and CORESCOPE_TEST_PG_DSN not both set")
+	}
+	path := filepath.Join(t.TempDir(), "meshcore.db")
+	ro, err := sql.Open("sqlite3", "file:"+src+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.Exec(`VACUUM INTO ?`, path); err != nil {
+		t.Fatal(err)
+	}
+	ro.Close()
+	rw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var known string
+	if err := rw.QueryRow(`SELECT public_key FROM nodes ORDER BY public_key LIMIT 1`).Scan(&known); err != nil {
+		t.Fatal(err)
+	}
+	only := "c0cd" + strings.Repeat("1", 60)
+	tied := "c0ce" + strings.Repeat("2", 60)
+	for _, q := range []string{
+		`CREATE TABLE client_node_names (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, rx_pubkey TEXT NOT NULL,
+			observed_at TEXT NOT NULL, ingested_at TEXT NOT NULL, name TEXT NOT NULL, lat REAL, lon REAL, pos_acc_m REAL,
+			repeater_clock INTEGER, UNIQUE(target, rx_pubkey, observed_at))`,
+		`CREATE INDEX idx_cnn_target ON client_node_names(target, observed_at)`,
+		`CREATE INDEX idx_cnn_prune ON client_node_names(observed_at)`,
+		`INSERT INTO client_node_names (target, rx_pubkey, observed_at, ingested_at, name) VALUES
+			('` + only + `', 'r1', '2026-10-20T01:00:00Z', '2026-10-20T01:00:01Z', 'Old Self Name'),
+			('` + only + `', 'r2', '2026-10-20T02:00:00Z', '2026-10-20T02:00:01Z', 'Self Named'),
+			('` + tied + `', 'r1', '2026-10-20T03:00:00Z', '2026-10-20T03:00:01Z', 'Tie First'),
+			('` + tied + `', 'r2', '2026-10-20T03:00:00Z', '2026-10-20T03:00:02Z', 'Tie Second'),
+			('` + known + `', 'r1', '2026-10-20T04:00:00Z', '2026-10-20T04:00:01Z', 'Reported Name')`,
+		`INSERT INTO client_receptions (rx_pubkey, heard_key, heard_keylen, snr, lat, lon, rx_at, ingested_at, src) VALUES
+			('r1', '` + only + `', 32, 5.5, 36.15, -95.99, '2026-10-20T01:00:00Z', '2026-10-20T01:00:01Z', 'advert'),
+			('r2', '` + only[:16] + `', 8, 4.0, 36.16, -95.98, '2026-10-20T02:00:00Z', '2026-10-20T02:00:01Z', 'discover'),
+			('r1', '` + tied + `', 32, 1.0, 36.10, -95.90, '2026-10-20T03:00:00Z', '2026-10-20T03:00:01Z', 'advert')`,
+	} {
+		if _, err := rw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	rw.Close()
+
+	lite, pg := openParityPairFrom(t, path)
+	cfg := &Config{}
+	ls, ps := &Server{db: lite, cfg: cfg}, &Server{db: pg, cfg: cfg}
+	keys := []string{only[:4], only[:6], tied[:6], known[:6], known, only, "c0", "ffff"}
+	a, b := fmt.Sprintf("%+v", ls.lookupPrefixes(keys)), fmt.Sprintf("%+v", ps.lookupPrefixes(keys))
+	if a != b {
+		t.Errorf("lookupPrefixes differ:\nsqlite   %s\npostgres %s", a, b)
+	}
+	if !strings.Contains(a, "Self Named") || !strings.Contains(a, "Tie First") {
+		t.Errorf("lookupPrefixes missed the reported names: %s", a)
+	}
+	ra, errA := ls.computeReportedNodes()
+	rb, errB := ps.computeReportedNodes()
+	ja, _ := json.Marshal(ra)
+	jb, _ := json.Marshal(rb)
+	if errA != nil || errB != nil || string(ja) != string(jb) {
+		t.Errorf("reported nodes differ (%v / %v):\nsqlite   %s\npostgres %s", errA, errB, ja, jb)
+	}
+	t.Logf("lookupPrefixes: %s", a)
+	t.Logf("reported nodes: %s", ja)
 }

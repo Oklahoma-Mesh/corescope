@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/meshcore-analyzer/store/clientnames"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Repeaters known only from client_node_names: a mobile companion asked them
@@ -205,7 +208,7 @@ func countEstimates(nodes []ReportedNode) int {
 // client_receptions, which an older or partial database may lack.
 func (db *DB) tablePresent(name string) bool {
 	var n int
-	err := db.conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n)
+	err := db.conn.QueryRow(db.dialect.TableExists(), name).Scan(&n)
 	return err == nil && n > 0
 }
 
@@ -228,14 +231,19 @@ func (s *Server) computeReportedNodes() (*ReportedNodesResponse, error) {
 	if s.db.inactiveNodesPresent() {
 		advertised += ` OR EXISTS (SELECT 1 FROM inactive_nodes n WHERE n.public_key = c.target)`
 	}
-	// The bare name beside MAX(observed_at) is SQLite's bare-column rule: the
-	// name of the newest observation (same as lookupPrefixes).
+	// clientnames.NewestName: the name of the newest observation (same as
+	// lookupPrefixes). Equal newest times keep target order, as SQLite's
+	// grouping hands them to its sort; Postgres says so.
+	tie := ""
+	if s.db.dialect == dialect.Postgres {
+		tie = ", c.target"
+	}
 	rows, err := s.db.conn.Query(`
-		SELECT target, name, MAX(observed_at), COUNT(DISTINCT rx_pubkey)
+		SELECT c.target, `+clientnames.NewestName(s.db.dialect)+`, MAX(c.observed_at), COUNT(DISTINCT c.rx_pubkey)
 		FROM client_node_names c
 		WHERE NOT (`+advertised+`) AND `+s.db.clientNameHeard()+`
-		GROUP BY target
-		ORDER BY MAX(observed_at) DESC
+		GROUP BY c.target
+		ORDER BY MAX(c.observed_at) DESC`+tie+`
 		LIMIT ?`, reportedNodesMax)
 	if err != nil {
 		return nil, err

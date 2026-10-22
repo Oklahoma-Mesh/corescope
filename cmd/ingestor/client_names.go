@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/meshcore-analyzer/store/clientnames"
 )
 
 // maxNodeNameRunes bounds a reported node name. The firmware keeps the name in
@@ -128,11 +130,7 @@ func (s *Store) InsertClientNodeName(o *ClientNodeName) (bool, error) {
 // buffered offline must not overwrite a fresher reading.
 func (s *Store) CurrentClientNodeName(target string) (*ClientNodeName, error) {
 	target = strings.ToLower(strings.TrimSpace(target))
-	row := s.db.QueryRow(`
-		SELECT target, rx_pubkey, observed_at, ingested_at, name, lat, lon, pos_acc_m, repeater_clock
-		FROM client_node_names
-		WHERE target = ?
-		ORDER BY observed_at DESC LIMIT 1`, target)
+	row := s.db.QueryRow(clientnames.CurrentSQL(s.dialect), target)
 	var o ClientNodeName
 	if err := row.Scan(&o.Target, &o.RxPubkey, &o.ObservedAt, &o.IngestedAt, &o.Name, &o.Lat, &o.Lon, &o.PosAccM, &o.RepeaterClock); err != nil {
 		if err == sql.ErrNoRows {

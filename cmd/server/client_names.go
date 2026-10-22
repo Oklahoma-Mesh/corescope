@@ -3,6 +3,8 @@ package main
 import (
 	"log"
 	"strings"
+
+	"github.com/meshcore-analyzer/store/clientnames"
 )
 
 // Prefix resolution over two name sources: nodes (adverts this instance heard)
@@ -21,7 +23,7 @@ func (db *DB) clientNodeNamesPresent() bool {
 		return true
 	}
 	var n int
-	if err := db.conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'client_node_names'`).Scan(&n); err != nil || n == 0 {
+	if err := db.conn.QueryRow(db.dialect.TableExists(), "client_node_names").Scan(&n); err != nil || n == 0 {
 		return false
 	}
 	db.clientNodeNamesTable.Store(true)
@@ -89,9 +91,9 @@ type prefixHit struct {
 // source, so per-key work stays bounded. A key whose chunk failed is absent
 // from the result (logged), and callers treat it as unresolved.
 //
-// client_node_names: the bare `name` beside MAX(observed_at) is SQLite's
-// documented bare-column rule, so it is the name of the newest observation
-// for that target. Ordering by observed_at, not ingested_at, keeps a drive
+// client_node_names: clientnames.NewestName is the name of the newest
+// observation for that target (on SQLite its documented bare-column rule
+// beside MAX(observed_at)). Ordering by observed_at, not ingested_at, keeps a drive
 // buffered offline from overwriting a fresher answer.
 func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 	res := make(map[string]prefixHit, len(keys))
@@ -115,7 +117,7 @@ func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 			// Parameterized: the prefix flows in as bound args, never
 			// interpolated. The per-prefix LIMIT 2 lives in a subquery because a
 			// bare LIMIT on a UNION ALL term is a SQLite syntax error.
-			parts = append(parts, "SELECT * FROM (SELECT ? AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE public_key LIKE ? LIMIT 2)")
+			parts = append(parts, "SELECT * FROM (SELECT ? AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE "+s.db.dialect.Like("public_key")+" LIMIT 2) AS n")
 			args = append(args, k, k+"%")
 			if withClient {
 				// A range, not LIKE: LIKE on a case-sensitive column cannot use
@@ -123,7 +125,7 @@ func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 				// (the ingestor lowercases it), and "g" sorts after "f", so
 				// [k, k+"g") is exactly the keys starting with k.
 				lk := strings.ToLower(k)
-				parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, target AS pk, name AS nm, 1 AS src, MAX(observed_at) FROM client_node_names c WHERE target >= ? AND target < ? AND "+heard+" GROUP BY target LIMIT 2)")
+				parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, c.target AS pk, "+clientnames.NewestName(s.db.dialect)+" AS nm, 1 AS src, MAX(c.observed_at) FROM client_node_names c WHERE c.target >= ? AND c.target < ? AND "+heard+" GROUP BY c.target"+clientnames.GroupOrder(s.db.dialect)+" LIMIT 2) AS cn")
 				args = append(args, k, lk, lk+"g")
 			}
 		}
