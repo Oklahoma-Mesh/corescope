@@ -73,3 +73,44 @@ func (d Dialect) DescNullsLast(col string) string {
 	}
 	return col + " DESC"
 }
+
+// AscNullsFirst orders a column ascending with NULLs first on both databases,
+// SQLite's own ASC order; Postgres would put them last.
+func (d Dialect) AscNullsFirst(col string) string {
+	if d == Postgres {
+		return col + " ASC NULLS FIRST"
+	}
+	return col + " ASC"
+}
+
+// Like renders a case-insensitive LIKE with one placeholder. SQLite's LIKE
+// ignores ASCII case; Postgres's LIKE does not, ILIKE does.
+func (d Dialect) Like(col string) string {
+	if d == Postgres {
+		return col + " ILIKE ?"
+	}
+	return col + " LIKE ?"
+}
+
+// InJSONArray renders "col is one of the strings in a JSON array parameter":
+// one placeholder however many values, so a long list stays a single bound
+// parameter instead of thousands of placeholders.
+func (d Dialect) InJSONArray(col string) string {
+	if d == Postgres {
+		return col + " IN (SELECT json_array_elements_text(?::json))"
+	}
+	return col + " IN (SELECT value FROM json_each(?))"
+}
+
+// ObserverKey is the observers column that observations.observer_idx refers
+// to (D9): SQLite's implicit rowid, an explicit idx column on Postgres.
+func (d Dialect) ObserverKey(alias string) string {
+	if d == Postgres {
+		return alias + ".idx"
+	}
+	return alias + ".rowid"
+}
+
+// False is a condition that matches no row, valid on both databases (a bare
+// 0 is not a boolean on Postgres).
+const False = "1 = 0"

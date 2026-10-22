@@ -21,6 +21,8 @@ import (
 
 	"github.com/meshcore-analyzer/mbcapqueue"
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/nodestore"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -9882,7 +9884,7 @@ func (s *PacketStore) bulkHealthNodes(limit int, regionFilter bool, areaNodes ma
 	if filtered {
 		queryLimit = 10000
 	}
-	rows, err := s.db.conn.Query("SELECT public_key, name, role, lat, lon FROM nodes ORDER BY last_seen DESC LIMIT ?", queryLimit)
+	rows, err := s.db.conn.Query(nodestore.RecentlySeen(dialect.SQLite), queryLimit)
 	if err != nil {
 		return nil, err
 	}
