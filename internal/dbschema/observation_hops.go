@@ -3,6 +3,8 @@ package dbschema
 import (
 	"database/sql"
 	"fmt"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // observation_hops is an inverted index over observations.path_json: one row
@@ -66,10 +68,13 @@ var observationHopsTriggers = []string{"trg_observation_hops_ai", "trg_observati
 // triggers. The triggers are dropped and created on every call, so a changed
 // definition reaches an existing install; the tables and the coverage mark are
 // kept. Called by the ingestor when retention.hopIndexDays > 0, and by tests
-// that build minimal fixture DBs.
-func EnsureObservationHopsSchema(rw *sql.DB, logf Logger) error {
+// that build minimal fixture DBs. On Postgres see observation_hops_postgres.go.
+func EnsureObservationHopsSchema(rw *sql.DB, d dialect.Dialect, logf Logger) error {
 	if logf == nil {
 		logf = func(string, ...interface{}) {}
+	}
+	if d == dialect.Postgres {
+		return ensureObservationHopsPostgres(rw, logf)
 	}
 	tx, err := rw.Begin()
 	if err != nil {
@@ -156,7 +161,10 @@ func EnsureObservationHopsSchema(rw *sql.DB, logf Logger) error {
 // there. Called by the ingestor when retention.hopIndexDays is 0 or unset, so
 // switching the setting off leaves nothing behind; it is also the documented
 // step before rolling back to a version that does not know this setting.
-func DropObservationHopsSchema(rw *sql.DB) (bool, error) {
+func DropObservationHopsSchema(rw *sql.DB, d dialect.Dialect) (bool, error) {
+	if d == dialect.Postgres {
+		return dropObservationHopsPostgres(rw)
+	}
 	var n int
 	if err := rw.QueryRow(`SELECT COUNT(*) FROM sqlite_master
 		WHERE name IN ('observation_hops', '` + ObservationHopsCoverageTable + `', 'trg_observation_hops_ai', 'trg_observation_hops_ad', 'trg_observation_hops_au')`).Scan(&n); err != nil {
@@ -191,13 +199,17 @@ type Execer interface {
 // IndexObservationHops adds the hop rows of the observations with
 // lo <= timestamp < hi, the same rows the insert trigger writes. Used by the
 // ingestor's backfill, one chunk per writer transaction. Returns rows added.
-func IndexObservationHops(ex Execer, lo, hi int64) (int64, error) {
-	res, err := ex.Exec(`
+func IndexObservationHops(ex Execer, d dialect.Dialect, lo, hi int64) (int64, error) {
+	q := `
 		INSERT OR IGNORE INTO observation_hops (hop, timestamp, observation_id)
 		SELECT DISTINCT UPPER(j.value), o.timestamp, o.id
 		FROM observations o, json_each(o.path_json) j
 		WHERE o.timestamp >= ? AND o.timestamp < ?
-		  AND json_valid(o.path_json) AND j.type = 'text'`, lo, hi)
+		  AND json_valid(o.path_json) AND j.type = 'text'`
+	if d == dialect.Postgres {
+		q = postgresIndexHopsSQL
+	}
+	res, err := ex.Exec(q, lo, hi)
 	if err != nil {
 		return 0, err
 	}
@@ -207,13 +219,17 @@ func IndexObservationHops(ex Execer, lo, hi int64) (int64, error) {
 // UnindexObservationHops deletes the hop rows of the observations with
 // lo <= timestamp < hi, by primary key. Used by the ingestor's trim. Returns
 // rows deleted.
-func UnindexObservationHops(ex Execer, lo, hi int64) (int64, error) {
-	res, err := ex.Exec(`
+func UnindexObservationHops(ex Execer, d dialect.Dialect, lo, hi int64) (int64, error) {
+	q := `
 		DELETE FROM observation_hops WHERE (hop, timestamp, observation_id) IN (
 			SELECT UPPER(j.value), o.timestamp, o.id
 			FROM observations o, json_each(o.path_json) j
 			WHERE o.timestamp >= ? AND o.timestamp < ?
-			  AND json_valid(o.path_json) AND j.type = 'text')`, lo, hi)
+			  AND json_valid(o.path_json) AND j.type = 'text')`
+	if d == dialect.Postgres {
+		q = postgresUnindexHopsSQL
+	}
+	res, err := ex.Exec(q, lo, hi)
 	if err != nil {
 		return 0, err
 	}

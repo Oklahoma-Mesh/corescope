@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // BenchmarkObservationInsert measures what the observation_hops triggers add
@@ -30,7 +32,7 @@ func BenchmarkObservationInsert(b *testing.B) {
 				b.Fatal(err)
 			}
 			if withIndex {
-				if err := EnsureObservationHopsSchema(db, nil); err != nil {
+				if err := EnsureObservationHopsSchema(db, dialect.SQLite, nil); err != nil {
 					b.Fatal(err)
 				}
 				db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 0`)

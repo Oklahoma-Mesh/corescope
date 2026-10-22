@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/dbschema"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Chunk size and pacing for the observation_hops backfill. vars so tests can
@@ -48,18 +47,10 @@ var (
 // ScheduleObservationHopsBackfill then fills whatever part of the window is not
 // yet covered.
 func (s *Store) ConfigureObservationHops(days int) error {
-	if s.dialect == dialect.Postgres {
-		// The hop index has no Postgres version yet (D19): refuse rather than
-		// run without an index the configuration asks for.
-		if days > 0 {
-			return fmt.Errorf("retention.hopIndexDays=%d: the hop index is not available on Postgres yet", days)
-		}
-		return nil
-	}
 	s.hopIndexDays = days
 	if days <= 0 {
 		start := time.Now()
-		removed, err := dbschema.DropObservationHopsSchema(s.db)
+		removed, err := dbschema.DropObservationHopsSchema(s.db, s.dialect)
 		if err != nil {
 			return err
 		}
@@ -68,7 +59,7 @@ func (s *Store) ConfigureObservationHops(days int) error {
 		}
 		return nil
 	}
-	if err := dbschema.EnsureObservationHopsSchema(s.db, log.Printf); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(s.db, s.dialect, log.Printf); err != nil {
 		return err
 	}
 	since, err := s.hopCoverage()
@@ -186,7 +177,7 @@ func (s *Store) backfillObservationHops(ctx context.Context) error {
 		var n int64
 		err := s.WriterTx("observation_hops_backfill", func(tx *sql.Tx) error {
 			var err error
-			if n, err = dbschema.IndexObservationHops(tx, lower, since); err != nil {
+			if n, err = dbschema.IndexObservationHops(tx, s.dialect, lower, since); err != nil {
 				return err
 			}
 			_, err = tx.Exec(`UPDATE `+dbschema.ObservationHopsCoverageTable+` SET since = ? WHERE id = 1`, lower)
@@ -273,7 +264,7 @@ func (s *Store) TrimObservationHops() (int64, error) {
 				return err
 			}
 			var err error
-			n, err = dbschema.UnindexObservationHops(tx, mark, b)
+			n, err = dbschema.UnindexObservationHops(tx, s.dialect, mark, b)
 			return err
 		})
 		if err != nil {

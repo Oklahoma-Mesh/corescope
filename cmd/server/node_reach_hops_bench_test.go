@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/meshcore-analyzer/dbschema"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // BenchmarkScanReachRows compares the path_json LIKE scan with the
@@ -67,7 +68,7 @@ func BenchmarkScanReachRows(b *testing.B) {
 			i, i, p, now-int64(rng.Intn(span)))
 	}
 	tx.Commit()
-	if err := dbschema.EnsureObservationHopsSchema(conn, nil); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(conn, dialect.SQLite, nil); err != nil {
 		b.Fatal(err)
 	}
 	// Index everything and claim full coverage, as a finished backfill does.

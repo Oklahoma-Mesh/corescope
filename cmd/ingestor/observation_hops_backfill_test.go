@@ -135,7 +135,12 @@ func insertObs(t *testing.T, s *Store, obs ...ob) {
 // predate it: no hop rows, and a coverage mark claiming only the present.
 func legacyStore(t *testing.T, days int, obs ...ob) *Store {
 	t.Helper()
-	s := newTestStore(t)
+	return seedLegacy(t, newTestStore(t), days, obs...)
+}
+
+// seedLegacy is legacyStore on the given empty store.
+func seedLegacy(t *testing.T, s *Store, days int, obs ...ob) *Store {
+	t.Helper()
 	if _, err := s.db.Exec(`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1,'00','h1','2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +377,7 @@ func TestTrimObservationHops_SlidesWindowAndDeletesByKey(t *testing.T) {
 	)
 	// An older, deeper window was indexed (as with a larger setting before).
 	s.db.Exec(`UPDATE observation_hops_coverage SET since = ?`, now-19*day)
-	if _, err := dbschema.IndexObservationHops(s.db, 0, now); err != nil {
+	if _, err := dbschema.IndexObservationHops(s.db, s.dialect, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if n := hopRows(s); n != 6 {

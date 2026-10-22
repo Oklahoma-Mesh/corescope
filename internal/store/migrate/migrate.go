@@ -72,7 +72,7 @@ func Run(src, dst *sql.DB, logf func(format string, args ...interface{})) error 
 		return err
 	}
 	if n, err := sourceCount(src, "observation_hops"); err == nil && n > 0 {
-		logf("observation_hops: %d rows not copied; the hop index has no Postgres version yet (D19)", n)
+		logf("observation_hops: %d rows not copied; with retention.hopIndexDays set the ingestor rebuilds the index", n)
 	}
 	if _, err := dst.Exec(PostgresSchema); err != nil {
 		return fmt.Errorf("creating the schema: %w", err)
