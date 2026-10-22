@@ -14,8 +14,6 @@ package rewritefeed
 import (
 	"context"
 	"database/sql"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Rewrite is one feed row joined to the transmission's current values.
@@ -30,15 +28,9 @@ type Rewrite struct {
 // Reader runs the server's read-only queries. It holds no state of its own.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
-
-// Present reports whether the table exists. It always does: the ingestor
-// creates the whole schema at once (migrate.PostgresSchema, D16). Kept until
-// its callers drop the probe.
-func (r *Reader) Present() bool { return true }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // MaxID returns the highest feed id, or 0 for an empty feed: the server's
 // starting cursor, captured before it loads transmissions.
@@ -49,13 +41,12 @@ func (r *Reader) MaxID() (int64, error) {
 }
 
 // Tail returns up to limit feed rows after cursor, oldest first, with the
-// transmission's current decoded_json and scope_name. withScope is ignored
-// (scope_name always exists); kept until its callers drop it.
-func (r *Reader) Tail(cursor int64, limit int, withScope bool) ([]Rewrite, error) {
-	rows, err := r.db.Query(r.d.Rebind(`
+// transmission's current decoded_json and scope_name.
+func (r *Reader) Tail(cursor int64, limit int) ([]Rewrite, error) {
+	rows, err := r.db.Query(`
 		SELECT f.id, f.tx_id, t.decoded_json, t.scope_name
 		FROM tx_rewrite_feed f LEFT JOIN transmissions t ON t.id = f.tx_id
-		WHERE f.id > ? ORDER BY f.id LIMIT ?`), cursor, limit)
+		WHERE f.id > ? ORDER BY f.id LIMIT ?`, cursor, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -76,21 +67,19 @@ type Execer interface {
 	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
 }
 
-// Writer runs the ingestor's writes. Only cmd/ingestor builds one (#1283).
-type Writer struct{ d dialect.Dialect }
-
-func NewWriter(d dialect.Dialect) *Writer { return &Writer{d: d} }
+// Append and Prune are the ingestor's writes. Only cmd/ingestor calls them
+// (#1283).
 
 // Append records that txID was rewritten. Pass the transaction that made the
 // rewrite, so the feed row commits with it or not at all.
-func (w *Writer) Append(ctx context.Context, ex Execer, txID int64) error {
-	_, err := ex.ExecContext(ctx, w.d.Rebind(`INSERT INTO tx_rewrite_feed (tx_id) VALUES (?)`), txID)
+func Append(ctx context.Context, ex Execer, txID int64) error {
+	_, err := ex.ExecContext(ctx, `INSERT INTO tx_rewrite_feed (tx_id) VALUES (?)`, txID)
 	return err
 }
 
 // Prune deletes feed rows created before the given Unix time.
-func (w *Writer) Prune(ctx context.Context, ex Execer, beforeUnix int64) error {
-	_, err := ex.ExecContext(ctx, w.d.Rebind(`DELETE FROM tx_rewrite_feed WHERE created_at < ?`), beforeUnix)
+func Prune(ctx context.Context, ex Execer, beforeUnix int64) error {
+	_, err := ex.ExecContext(ctx, `DELETE FROM tx_rewrite_feed WHERE created_at < ?`, beforeUnix)
 	return err
 }
 

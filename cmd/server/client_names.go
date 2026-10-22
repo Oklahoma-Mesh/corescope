@@ -73,14 +73,14 @@ func (s *Server) lookupPrefixes(keys []string) map[string]prefixHit {
 			// Parameterized: the prefix flows in as bound args, never
 			// interpolated. The per-prefix LIMIT 2 lives in a subquery because a
 			// bare LIMIT applies to the whole UNION ALL.
-			parts = append(parts, "SELECT * FROM (SELECT ? AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE "+s.db.dialect.Like("public_key")+" LIMIT 2) AS n")
+			parts = append(parts, "SELECT * FROM (SELECT ? AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE public_key ILIKE ? LIMIT 2) AS n")
 			args = append(args, k, k+"%")
 			// A range, not LIKE: LIKE on a case-sensitive column cannot use
 			// idx_cnn_target and scans it per key. target is lowercase hex
 			// (the ingestor lowercases it), and "g" sorts after "f", so
 			// [k, k+"g") is exactly the keys starting with k.
 			lk := strings.ToLower(k)
-			parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, c.target AS pk, "+clientnames.NewestName(s.db.dialect)+" AS nm, 1 AS src, MAX(c.observed_at) FROM client_node_names c WHERE c.target >= ? AND c.target < ? AND "+heard+" GROUP BY c.target"+clientnames.GroupOrder(s.db.dialect)+" LIMIT 2) AS cn")
+			parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT ? AS pfx, c.target AS pk, "+clientnames.NewestName+" AS nm, 1 AS src, MAX(c.observed_at) FROM client_node_names c WHERE c.target >= ? AND c.target < ? AND "+heard+" GROUP BY c.target"+clientnames.GroupOrder+" LIMIT 2) AS cn")
 			args = append(args, k, lk, lk+"g")
 		}
 		rows, err := s.db.conn.Query(strings.Join(parts, " UNION ALL "), args...)

@@ -14,7 +14,7 @@ func TestStartKeyBackfillReplacesRun(t *testing.T) {
 			VALUES ('channel', 'old', 500, 900, 42, 1000), ('region', 'r', 1, 2, 3, 1000)`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.db.Exec(b.d.Rebind(ingeststate.StartKeyBackfillSQL), "channel", "new", 1234); err != nil {
+		if _, err := b.db.Exec(ingeststate.StartKeyBackfillSQL, "channel", "new", 1234); err != nil {
 			t.Fatal(err)
 		}
 		var fp string
@@ -37,7 +37,7 @@ func TestStartKeyBackfillReplacesRun(t *testing.T) {
 func TestKeyBackfillDoneOnce(t *testing.T) {
 	eachBackend(t, ingeststate.PostgresDDL, func(t *testing.T, b backend) {
 		for _, k := range [][2]string{{"channel", "a"}, {"channel", "a"}, {"region", "a"}} {
-			if _, err := b.db.Exec(b.d.Rebind(ingeststate.KeyBackfillDoneSQL), k[0], k[1]); err != nil {
+			if _, err := b.db.Exec(ingeststate.KeyBackfillDoneSQL, k[0], k[1]); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -68,7 +68,7 @@ func TestServerStartupRequiresMigratedSchema(t *testing.T) {
 		}
 	}
 
-	// dbschema.AssertReadyDialect requires every missing
+	// dbschema.AssertReady requires every missing
 	// surface to be reported. We hit it directly through the same
 	// path main.go uses.
 	if err := assertReadyForTest(d); err == nil {
@@ -85,4 +85,4 @@ func assertReadyForTest(d *DB) error {
 // dbschemaAssertReadyShim wraps the package import so tests don't
 // directly depend on the import being present (production wires it
 // via main.go).
-func dbschemaAssertReadyShim(d *DB) error { return dbschema.AssertReadyDialect(d.conn, d.dialect) }
+func dbschemaAssertReadyShim(d *DB) error { return dbschema.AssertReady(d.conn) }

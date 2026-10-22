@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/meshcore-analyzer/pgconn"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // benchReachDB builds a DB with nObs observations. matchEvery
@@ -142,7 +141,7 @@ func TestScanReachRows_ErrorReturn(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	conn.Close() // force QueryContext to fail
-	srv := &Server{db: &DB{conn: conn, dialect: dialect.Postgres}}
+	srv := &Server{db: &DB{conn: conn}}
 	rows, err := srv.scanReachRows(context.Background(), map[string]bool{"01FA": true}, 0)
 	if err == nil {
 		t.Fatalf("expected error from closed DB, got nil (rows=%d)", len(rows))

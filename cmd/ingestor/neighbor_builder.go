@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/packetpath"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/neighborstore"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
@@ -170,7 +169,7 @@ func (s *Store) StartNeighborEdgesBuilder(interval time.Duration, trust *packetp
 // multiple candidates are skipped (matches the conservative
 // resolution rule in cmd/server/extractEdgesFromObs).
 func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int, error) {
-	prefixIdx, err := buildPrefixIndex(s.db, s.dialect)
+	prefixIdx, err := buildPrefixIndex(s.db)
 	if err != nil {
 		return 0, fmt.Errorf("build prefix index: %w", err)
 	}
@@ -199,7 +198,7 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 		o.timestamp
 	FROM observations o
 	JOIN transmissions t ON t.id = o.transmission_id
-	LEFT JOIN observers obs ON `+s.dialect.ObserverKey("obs")+` = o.observer_idx
+	LEFT JOIN observers obs ON obs.idx = o.observer_idx
 	WHERE o.timestamp > ?
 	AND o.direction IS DISTINCT FROM 'tx' -- the observer's own transmission, not a reception (#667)
 	ORDER BY o.timestamp, o.id
@@ -263,7 +262,7 @@ func (s *Store) buildAndPersistNeighborEdges(trust *packetpath.TrustConfig) (int
 	// show up on /api/perf under component=neighbor_builder.
 	var inserted int
 	err = s.WriterTx("neighbor_builder", func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(neighborstore.UpsertEdgeSQL(s.dialect))
+		stmt, err := tx.Prepare(neighborstore.UpsertEdgeSQL)
 		if err != nil {
 			return fmt.Errorf("prepare: %w", err)
 		}
@@ -316,8 +315,8 @@ type prefixIndex map[string][]string
 // buildPrefixIndex reads nodes.public_key and builds the prefix → pubkey
 // map. We index every 1-byte (2 hex char) prefix length the firmware
 // uses (1, 2, 3, 4, 6, 8). Memory cost is O(nodes × len(prefixLens)).
-func buildPrefixIndex(db *sql.DB, d dialect.Dialect) (prefixIndex, error) {
-	keys, err := nodestore.NewReader(db, d).PublicKeys()
+func buildPrefixIndex(db *sql.DB) (prefixIndex, error) {
+	keys, err := nodestore.NewReader(db).PublicKeys()
 	if err != nil {
 		return nil, err
 	}

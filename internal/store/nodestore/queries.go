@@ -3,8 +3,6 @@ package nodestore
 import (
 	"encoding/json"
 	"strings"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // The server reads nodes through these builders: each returns the SQL (and
@@ -21,9 +19,6 @@ type ListFilter struct {
 	// RegionCodes keeps nodes that sent an advert heard by an observer in
 	// one of these IATA codes (upper-case, trimmed).
 	RegionCodes []string
-	// V3 is ignored: observations always point at observers by observer_idx.
-	// Kept until its callers stop setting it.
-	V3 bool
 	// RegionPubkeys, when non-nil, keeps only these keys; empty matches none.
 	RegionPubkeys []string
 	SortBy        string // "name", "lastSeen", "packetCount"; anything else is lastSeen
@@ -33,7 +28,7 @@ type ListFilter struct {
 // List returns the count query and the page query for f, selecting cols.
 // Ties in the sort key break on public_key, so a page does not depend on
 // row order.
-func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countArgs []interface{}, pageSQL string, pageArgs []interface{}, err error) {
+func List(cols string, f ListFilter) (countSQL string, countArgs []interface{}, pageSQL string, pageArgs []interface{}, err error) {
 	var where []string
 	var args []interface{}
 	if f.Role != "" {
@@ -41,7 +36,7 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 		args = append(args, f.Role)
 	}
 	if f.Search != "" {
-		where = append(where, d.Like("name"))
+		where = append(where, "name ILIKE ?")
 		args = append(args, "%"+f.Search+"%")
 	}
 	if f.FirstSeenBefore != "" {
@@ -53,14 +48,13 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 		args = append(args, f.LastSeenAfter)
 	}
 	if len(f.RegionCodes) > 0 {
-		join := d.ObserverKey("obs") + " = o.observer_idx"
 		// #1143: from_pubkey is indexed and filled at ingest for adverts, so
 		// this never parses decoded_json.
 		where = append(where, `public_key IN (
 			SELECT DISTINCT t.from_pubkey
 			FROM transmissions t
 			JOIN observations o ON o.transmission_id = t.id
-			JOIN observers obs ON `+join+`
+			JOIN observers obs ON obs.idx = o.observer_idx
 			WHERE t.payload_type = 4
 			AND UPPER(TRIM(obs.iata)) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(f.RegionCodes)), ",")+`)
 		)`)
@@ -70,7 +64,7 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 	}
 	if f.RegionPubkeys != nil {
 		if len(f.RegionPubkeys) == 0 {
-			where = append(where, dialect.False)
+			where = append(where, "1 = 0")
 		} else {
 			// One JSON parameter rather than a placeholder per key: a region
 			// can hold thousands of nodes.
@@ -78,7 +72,7 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 			if err != nil {
 				return "", nil, "", nil, err
 			}
-			where = append(where, d.InJSONArray("public_key"))
+			where = append(where, "public_key IN (SELECT json_array_elements_text(?::json))")
 			args = append(args, string(keys))
 		}
 	}
@@ -89,19 +83,19 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 
 	// NULLs first for ascending, last for descending, as the list has always
 	// sorted them (Postgres's defaults are the other way round).
-	order := d.DescNullsLast("last_seen")
+	order := "last_seen DESC NULLS LAST"
 	switch f.SortBy {
 	case "name":
-		order = d.AscNullsFirst("name")
+		order = "name ASC NULLS FIRST"
 	case "packetCount":
-		order = d.DescNullsLast("advert_count")
+		order = "advert_count DESC NULLS LAST"
 	}
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-	countSQL = d.Rebind("SELECT COUNT(*) FROM nodes" + w)
-	pageSQL = d.Rebind("SELECT " + cols + " FROM nodes" + w + " ORDER BY " + order + ", public_key LIMIT ? OFFSET ?")
+	countSQL = "SELECT COUNT(*) FROM nodes" + w
+	pageSQL = "SELECT " + cols + " FROM nodes" + w + " ORDER BY " + order + ", public_key LIMIT ? OFFSET ?"
 	pageArgs = append(append([]interface{}{}, args...), limit, f.Offset)
 	return countSQL, args, pageSQL, pageArgs, nil
 }
@@ -109,38 +103,34 @@ func List(d dialect.Dialect, cols string, f ListFilter) (countSQL string, countA
 // Search finds nodes whose name contains query (any case) or whose key
 // starts with it, most recently seen first. Arguments: "%query%",
 // "query%", limit.
-func Search(d dialect.Dialect, cols string) string {
-	return d.Rebind("SELECT " + cols + " FROM nodes WHERE " + d.Like("name") + " OR " + d.Like("public_key") +
-		" ORDER BY " + d.DescNullsLast("last_seen") + ", public_key LIMIT ?")
+func Search(cols string) string {
+	return "SELECT " + cols + " FROM nodes WHERE name ILIKE ? OR public_key ILIKE ?" +
+		" ORDER BY last_seen DESC NULLS LAST, public_key LIMIT ?"
 }
 
 // ByPrefix finds up to two nodes whose key starts with a prefix (any case):
 // two is enough to tell unique from ambiguous. Argument: "prefix%".
-func ByPrefix(d dialect.Dialect, cols string) string {
-	return d.Rebind("SELECT " + cols + " FROM nodes WHERE " + d.Like("public_key") + " ORDER BY public_key LIMIT 2")
+func ByPrefix(cols string) string {
+	return "SELECT " + cols + " FROM nodes WHERE public_key ILIKE ? ORDER BY public_key LIMIT 2"
 }
 
 // PrefixBatch resolves several key prefixes in one query, up to two nodes
 // each: the per-prefix LIMIT sits in an aliased subquery of each UNION ALL
 // term. Each prefix binds twice: the prefix itself (returned as pfx) and
 // "prefix%".
-func PrefixBatch(d dialect.Dialect, n int) string {
-	part := "SELECT * FROM (SELECT ? AS pfx, public_key, COALESCE(name,'') AS nm FROM nodes WHERE " +
-		d.Like("public_key") + " ORDER BY public_key LIMIT 2) AS p"
+func PrefixBatch(n int) string {
+	const part = "SELECT * FROM (SELECT ? AS pfx, public_key, COALESCE(name,'') AS nm FROM nodes WHERE " +
+		"public_key ILIKE ? ORDER BY public_key LIMIT 2) AS p"
 	parts := make([]string, n)
 	for i := range parts {
 		parts[i] = part
 	}
-	return d.Rebind(strings.Join(parts, " UNION ALL "))
+	return strings.Join(parts, " UNION ALL ")
 }
 
 // ByName lists every node's key, name and position by name, unnamed nodes
 // first (geo-filter prune preview).
-func ByName(d dialect.Dialect) string {
-	return "SELECT public_key, name, lat, lon FROM nodes ORDER BY " + d.AscNullsFirst("name") + ", public_key"
-}
+const ByName = "SELECT public_key, name, lat, lon FROM nodes ORDER BY name ASC NULLS FIRST, public_key"
 
 // RecentlySeen lists nodes most recently seen first. Argument: limit.
-func RecentlySeen(d dialect.Dialect) string {
-	return d.Rebind("SELECT public_key, name, role, lat, lon FROM nodes ORDER BY " + d.DescNullsLast("last_seen") + ", public_key LIMIT ?")
-}
+const RecentlySeen = "SELECT public_key, name, role, lat, lon FROM nodes ORDER BY last_seen DESC NULLS LAST, public_key LIMIT ?"

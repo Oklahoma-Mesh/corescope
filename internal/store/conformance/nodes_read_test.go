@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
@@ -90,7 +89,7 @@ func TestNodesListFiltersAndOrder(t *testing.T) {
 			{"page", nodestore.ListFilter{Limit: 2, Offset: 1}, []string{"dd04", "aa01"}, 5},
 		}
 		for _, c := range cases {
-			countSQL, countArgs, pageSQL, pageArgs, err := nodestore.List(b.d, "public_key", c.f)
+			countSQL, countArgs, pageSQL, pageArgs, err := nodestore.List("public_key", c.f)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -108,25 +107,25 @@ func TestNodesListFiltersAndOrder(t *testing.T) {
 
 func TestNodesSearchPrefixAndLists(t *testing.T) {
 	eachNodesReadBackend(t, func(t *testing.T, b backend) {
-		got := keysOf(t, b.db, nodestore.Search(b.d, "public_key"), "%Broken%", "Broken%", 10)
+		got := keysOf(t, b.db, nodestore.Search("public_key"), "%Broken%", "Broken%", 10)
 		if !reflect.DeepEqual(got, []string{"dd04"}) {
 			t.Errorf("Search by name: %v", got)
 		}
 		// Key prefix, upper-case input against lower-case keys.
-		if got := keysOf(t, b.db, nodestore.Search(b.d, "public_key"), "%AA0%", "AA0%", 10); !reflect.DeepEqual(got, []string{"aa01"}) {
+		if got := keysOf(t, b.db, nodestore.Search("public_key"), "%AA0%", "AA0%", 10); !reflect.DeepEqual(got, []string{"aa01"}) {
 			t.Errorf("Search by key prefix: %v", got)
 		}
-		if got := keysOf(t, b.db, nodestore.ByPrefix(b.d, "public_key"), "BB%"); !reflect.DeepEqual(got, []string{"bb02"}) {
+		if got := keysOf(t, b.db, nodestore.ByPrefix("public_key"), "BB%"); !reflect.DeepEqual(got, []string{"bb02"}) {
 			t.Errorf("ByPrefix: %v", got)
 		}
 		if _, err := b.db.Exec(`INSERT INTO nodes (public_key) VALUES ('bb99'), ('bba1')`); err != nil {
 			t.Fatal(err)
 		}
-		if got := keysOf(t, b.db, nodestore.ByPrefix(b.d, "public_key"), "bb%"); len(got) != 2 {
+		if got := keysOf(t, b.db, nodestore.ByPrefix("public_key"), "bb%"); len(got) != 2 {
 			t.Errorf("ByPrefix ambiguous: want 2 rows, got %v", got)
 		}
 
-		rows, err := b.db.Query(nodestore.PrefixBatch(b.d, 2), "AA", "AA%", "bb", "bb%")
+		rows, err := b.db.Query(nodestore.PrefixBatch(2), "AA", "AA%", "bb", "bb%")
 		if err != nil {
 			t.Fatalf("PrefixBatch: %v", err)
 		}
@@ -143,20 +142,11 @@ func TestNodesSearchPrefixAndLists(t *testing.T) {
 			t.Errorf("PrefixBatch per-prefix hits: %v", hits)
 		}
 
-		if got := keysOf(t, b.db, nodestore.ByName(b.d)); got[0] != "bb99" && got[0] != "bba1" && got[0] != "cc03" {
+		if got := keysOf(t, b.db, nodestore.ByName); got[0] != "bb99" && got[0] != "bba1" && got[0] != "cc03" {
 			t.Errorf("ByName: unnamed nodes must come first: %v", got)
 		}
-		if got := keysOf(t, b.db, nodestore.RecentlySeen(b.d), 3); !reflect.DeepEqual(got, []string{"bb02", "dd04", "aa01"}) {
+		if got := keysOf(t, b.db, nodestore.RecentlySeen, 3); !reflect.DeepEqual(got, []string{"bb02", "dd04", "aa01"}) {
 			t.Errorf("RecentlySeen: %v", got)
-		}
-	})
-}
-
-func TestDialectFalseMatchesNothing(t *testing.T) {
-	eachBackend(t, `CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);`, func(t *testing.T, b backend) {
-		var n int
-		if err := b.db.QueryRow(`SELECT COUNT(*) FROM t WHERE ` + dialect.False).Scan(&n); err != nil || n != 0 {
-			t.Fatalf("False: %d, %v", n, err)
 		}
 	})
 }

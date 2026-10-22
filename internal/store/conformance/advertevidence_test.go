@@ -15,7 +15,7 @@ INSERT INTO transmissions (id) VALUES (1), (2), (3);
 // id, so a burnt one would leave a gap.
 func TestAdvertEvidenceInsertIsIdempotent(t *testing.T) {
 	eachBackend(t, advertEvidenceTxPostgresDDL+advertevidence.PostgresDDL, func(t *testing.T, b backend) {
-		stmt, err := b.db.Prepare(b.d.Rebind(advertevidence.InsertSQL))
+		stmt, err := b.db.Prepare(advertevidence.InsertSQL)
 		if err != nil {
 			t.Fatal(err)
 		}

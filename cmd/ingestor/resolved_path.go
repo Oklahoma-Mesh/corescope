@@ -104,7 +104,7 @@ func (h *prefixIdxHolder) store(idx prefixIndex) {
 // the neighbor-edges builder tick (60s) so new nodes become resolvable
 // without per-insert DB scans.
 func (s *Store) RefreshPrefixIndex() error {
-	idx, err := buildPrefixIndex(s.db, s.dialect)
+	idx, err := buildPrefixIndex(s.db)
 	if err != nil {
 		return err
 	}

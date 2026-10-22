@@ -17,11 +17,10 @@ import (
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-	. "github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 type backend struct {
-	d  Dialect
 	db *sql.DB
 }
 
@@ -48,7 +47,8 @@ func openPostgres(t *testing.T, ddl string) backend {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { admin.Exec("DROP SCHEMA " + schema + " CASCADE") })
-	db, err := sql.Open("pgx", dsn+"&search_path="+schema)
+	// pgconn, as in the server and ingestor, so statements use ? placeholders.
+	db, err := pgconn.Open(dsn + "&search_path=" + schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func openPostgres(t *testing.T, ddl string) backend {
 	if _, err := db.Exec(ddl); err != nil {
 		t.Fatal(err)
 	}
-	return backend{Postgres, db}
+	return backend{db}
 }
 
 func ip(v int) *int         { return &v }

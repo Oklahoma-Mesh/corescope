@@ -13,8 +13,6 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Reception is one coverage row: a node the companion heard directly, where.
@@ -57,10 +55,9 @@ type LeaderRow struct {
 // Reader runs the server's read-only queries. It holds no state of its own.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // placeholders returns "?,?,…" with n placeholders (n >= 1).
 func placeholders(n int) string {
@@ -110,7 +107,7 @@ func (r *Reader) Coverage(f Filter) ([]CoverageRow, error) {
 		where = append(where, "rx_at >= ?")
 		args = append(args, f.Since)
 	}
-	rows, err := r.db.Query(r.d.Rebind("SELECT lat, lon, snr, rssi, heard_key, rx_at FROM client_receptions WHERE "+strings.Join(where, " AND ")), args...)
+	rows, err := r.db.Query("SELECT lat, lon, snr, rssi, heard_key, rx_at FROM client_receptions WHERE "+strings.Join(where, " AND "), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,9 +142,9 @@ func (r *Reader) Stats(heardKeys []string) (count, clients int, err error) {
 	for i, k := range heardKeys {
 		args[i] = k
 	}
-	err = r.db.QueryRow(r.d.Rebind(`
+	err = r.db.QueryRow(`
 		SELECT COUNT(*), COUNT(DISTINCT rx_pubkey) FROM client_receptions
-		WHERE heard_key IN (`+placeholders(len(heardKeys))+`)`), args...).Scan(&count, &clients)
+		WHERE heard_key IN (`+placeholders(len(heardKeys))+`)`, args...).Scan(&count, &clients)
 	return count, clients, err
 }
 
@@ -155,7 +152,7 @@ func (r *Reader) Stats(heardKeys []string) (count, clients int, err error) {
 // most limit of them, to fn. fn returning an error stops the scan and the
 // error is returned; checking ctx is fn's job (the scan can be 500k rows).
 func (r *Reader) ForEachLeaderRow(ctx context.Context, since string, limit int, fn func(LeaderRow) error) error {
-	rows, err := r.db.QueryContext(ctx, r.d.Rebind(`
+	rows, err := r.db.QueryContext(ctx, `
 		SELECT cr.rx_pubkey, COALESCE(NULLIF(n.name,''), NULLIF(co.name,''), ''),
 		       cr.lat, cr.lon, cr.heard_key
 		FROM client_receptions cr
@@ -163,7 +160,7 @@ func (r *Reader) ForEachLeaderRow(ctx context.Context, since string, limit int, 
 		LEFT JOIN client_observers co ON co.pubkey = cr.rx_pubkey
 		WHERE cr.rx_at >= ?
 		ORDER BY cr.rx_at DESC
-		LIMIT ?`), since, limit)
+		LIMIT ?`, since, limit)
 	if err != nil {
 		return err
 	}
@@ -183,16 +180,15 @@ func (r *Reader) ForEachLeaderRow(ctx context.Context, since string, limit int, 
 // Writer runs the ingestor's writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewWriter(db *sql.DB, d dialect.Dialect) *Writer { return &Writer{db: db, d: d} }
+func NewWriter(db *sql.DB) *Writer { return &Writer{db: db} }
 
 // UpsertObserver records or refreshes a companion's self-reported name.
 func (w *Writer) UpsertObserver(pubkey, name, lastSeen string) error {
-	_, err := w.db.Exec(w.d.Rebind(`
+	_, err := w.db.Exec(`
 		INSERT INTO client_observers (pubkey, name, last_seen) VALUES (?,?,?)
-		ON CONFLICT(pubkey) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen`),
+		ON CONFLICT(pubkey) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen`,
 		pubkey, name, lastSeen)
 	return err
 }
@@ -200,11 +196,11 @@ func (w *Writer) UpsertObserver(pubkey, name, lastSeen string) error {
 // InsertReception stores one coverage row. Idempotent on
 // (rx_pubkey, heard_key, rx_at); inserted is false when the row existed.
 func (w *Writer) InsertReception(rc *Reception) (inserted bool, err error) {
-	res, err := w.db.Exec(w.d.Rebind(`
+	res, err := w.db.Exec(`
 		INSERT INTO client_receptions
 			(rx_pubkey, heard_key, heard_keylen, rssi, snr, lat, lon, pos_acc_m, rx_at, ingested_at, src)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, heard_key, rx_at) DO NOTHING`),
+		ON CONFLICT(rx_pubkey, heard_key, rx_at) DO NOTHING`,
 		rc.RxPubkey, rc.HeardKey, rc.HeardKeyLen, rc.RSSI, rc.SNR, rc.Lat, rc.Lon, rc.PosAccM, rc.RxAt, rc.IngestedAt, rc.Src)
 	if err != nil {
 		return false, err
@@ -217,12 +213,12 @@ func (w *Writer) InsertReception(rc *Reception) (inserted bool, err error) {
 // names not refreshed since, inside the caller's transaction. Returns the
 // number of receptions deleted.
 func (w *Writer) PruneReceptions(tx *sql.Tx, cutoff string) (int64, error) {
-	res, err := tx.Exec(w.d.Rebind(`DELETE FROM client_receptions WHERE rx_at < ?`), cutoff)
+	res, err := tx.Exec(`DELETE FROM client_receptions WHERE rx_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune client_receptions: %w", err)
 	}
 	n, _ := res.RowsAffected()
-	if _, err := tx.Exec(w.d.Rebind(`DELETE FROM client_observers WHERE last_seen < ?`), cutoff); err != nil {
+	if _, err := tx.Exec(`DELETE FROM client_observers WHERE last_seen < ?`, cutoff); err != nil {
 		return n, fmt.Errorf("prune client_observers: %w", err)
 	}
 	return n, nil

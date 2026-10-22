@@ -12,7 +12,7 @@ import (
 
 func eachNodesBackend(t *testing.T, fn func(t *testing.T, b backend, w *nodestore.Writer)) {
 	eachBackend(t, nodestore.PostgresDDL, func(t *testing.T, b backend) {
-		w, err := nodestore.NewWriter(b.db, b.d)
+		w, err := nodestore.NewWriter(b.db)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +163,7 @@ func TestNodesScopesMirrorToInactive(t *testing.T) {
 		if r := nodeRow(t, b, "inactive_nodes", "moved"); r["configured_scope"] != "#a,#b" || r["default_scope"] != "#tulsa" {
 			t.Fatalf("inactive mirror: %v", r)
 		}
-		got, err := nodestore.NewReader(b.db, b.d).ConfiguredScopes()
+		got, err := nodestore.NewReader(b.db).ConfiguredScopes()
 		if err != nil || !reflect.DeepEqual(got, []nodestore.ScopeReport{{Scope: "#new", ReportedAt: "2026-10-22T11:00:00Z"}}) {
 			t.Fatalf("ConfiguredScopes: %+v, %v", got, err)
 		}
@@ -237,7 +237,7 @@ func TestNodesDeleteMultibyteAndKeys(t *testing.T) {
 		if n, err := w.DeleteKeys([]string{"a2", "a3", "missing"}); err != nil || n != 2 {
 			t.Fatalf("DeleteKeys: %d, %v", n, err)
 		}
-		keys, err := nodestore.NewReader(b.db, b.d).PublicKeys()
+		keys, err := nodestore.NewReader(b.db).PublicKeys()
 		sort.Strings(keys)
 		if err != nil || !reflect.DeepEqual(keys, []string{"a1"}) {
 			t.Fatalf("PublicKeys: %v, %v", keys, err)

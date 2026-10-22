@@ -1,10 +1,6 @@
 package obsmetrics
 
-import (
-	"database/sql"
-
-	"github.com/meshcore-analyzer/store/dialect"
-)
+import "database/sql"
 
 // Execer runs one statement. The ingestor passes its instrumented exec so
 // writer-lock timing still shows up on /api/perf (#1340).
@@ -22,7 +18,6 @@ func (f ExecFunc) Exec(query string, args ...interface{}) (sql.Result, error) {
 // Writer runs the observer_metrics writes. Only cmd/ingestor builds one: the
 // server opens the analyzer DB read-only and must never write it (#1283).
 type Writer struct {
-	d      dialect.Dialect
 	upsert *sql.Stmt
 }
 
@@ -38,7 +33,7 @@ type Values struct {
 }
 
 // NewWriter prepares the upsert, which runs on every metrics message.
-func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
+func NewWriter(db *sql.DB) (*Writer, error) {
 	// The new row replaces the whole stored one, NULLs included: every
 	// column is taken from it rather than merged.
 	q := `INSERT INTO observer_metrics (observer_id, timestamp, ` + sampleCols + `)
@@ -51,11 +46,11 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 			battery_mv = EXCLUDED.battery_mv,
 			packets_sent = EXCLUDED.packets_sent,
 			packets_recv = EXCLUDED.packets_recv`
-	st, err := db.Prepare(d.Rebind(q))
+	st, err := db.Prepare(q)
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{d: d, upsert: st}, nil
+	return &Writer{upsert: st}, nil
 }
 
 // Upsert stores a sample, replacing any earlier one for the same observer and
@@ -69,7 +64,7 @@ func (w *Writer) Upsert(observerID, timestamp string, v Values) error {
 
 // Prune deletes samples older than cutoff and returns how many went.
 func (w *Writer) Prune(ex Execer, cutoff string) (int64, error) {
-	res, err := ex.Exec(w.d.Rebind(`DELETE FROM observer_metrics WHERE timestamp < ?`), cutoff)
+	res, err := ex.Exec(`DELETE FROM observer_metrics WHERE timestamp < ?`, cutoff)
 	if err != nil {
 		return 0, err
 	}

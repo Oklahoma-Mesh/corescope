@@ -16,7 +16,6 @@ import (
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/advertevidence"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
 	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/store/nodestore"
@@ -93,7 +92,6 @@ type Store struct {
 	nodesWriter              *nodestore.Writer
 	observersWriter          *observerstore.Writer
 	txWriter                 *txstore.Writer
-	dialect                  dialect.Dialect // always dialect.Postgres; the store packages still take it
 
 	sampleIntervalSec int
 	backfillWg        sync.WaitGroup
@@ -152,7 +150,7 @@ func OpenStore(dsn string, sampleIntervalSec int) (*Store, error) {
 		return nil, fmt.Errorf("applying schema: %w", err)
 	}
 
-	s := &Store{db: db, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
+	s := &Store{db: db, sampleIntervalSec: sampleIntervalSec}
 	if err := s.prepareStatements(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing statements: %w", err)
@@ -175,22 +173,22 @@ func (s *Store) prepareStatements() error {
 	// This is NOT a migration — it's the steady-state writer path:
 	// txstore's BumpLastSeen keeps the column current per row.
 	// PREFLIGHT: async=true reason="prepared-statement row-level UPDATE BY PRIMARY KEY (transmissions.id) — single-row touch per observation, indexed by PK, constant-time at any scale. Not a migration."
-	s.txWriter, err = txstore.NewWriter(s.db, s.dialect)
+	s.txWriter, err = txstore.NewWriter(s.db)
 	if err != nil {
 		return err
 	}
 
-	s.nodesWriter, err = nodestore.NewWriter(s.db, s.dialect)
+	s.nodesWriter, err = nodestore.NewWriter(s.db)
 	if err != nil {
 		return fmt.Errorf("preparing node statements: %w", err)
 	}
 
-	s.observersWriter, err = observerstore.NewWriter(s.db, s.dialect)
+	s.observersWriter, err = observerstore.NewWriter(s.db)
 	if err != nil {
 		return err
 	}
 
-	s.metricsWriter, err = obsmetrics.NewWriter(s.db, s.dialect)
+	s.metricsWriter, err = obsmetrics.NewWriter(s.db)
 	if err != nil {
 		return err
 	}
@@ -867,7 +865,7 @@ func (s *Store) RemoveStaleObservers(observerDays int) (int64, error) {
 	cutoff := time.Now().UTC().AddDate(0, 0, -observerDays).Format(time.RFC3339)
 	// Tagged for /api/perf writer-lock visibility (#1340).
 	// Also deletes the metrics of every inactive observer when any were marked.
-	removed, err := s.observersWriter.MarkStaleInactive(dialect.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
+	removed, err := s.observersWriter.MarkStaleInactive(observerstore.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
 		return s.instrumentedExec("prune_observers", q, args...)
 	}), cutoff)
 	if err != nil {
@@ -898,7 +896,7 @@ func (s *Store) PurgeStaleObservers(purgeDays int) (int64, error) {
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -purgeDays).Format(time.RFC3339)
 	// Tagged for /api/perf writer-lock visibility (#1340).
-	purged, err := s.observersWriter.Purge(dialect.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
+	purged, err := s.observersWriter.Purge(observerstore.ExecFunc(func(q string, args ...interface{}) (sql.Result, error) {
 		return s.instrumentedExec("purge_observers", q, args...)
 	}), cutoff)
 	if err != nil {
@@ -923,7 +921,7 @@ type DroppedPacket struct {
 
 // InsertDroppedPacket records a rejected packet in the dropped_packets table.
 func (s *Store) InsertDroppedPacket(dp *DroppedPacket) error {
-	err := dropped.NewWriter(s.db, s.dialect).Insert(dropped.Packet{
+	err := dropped.NewWriter(s.db).Insert(dropped.Packet{
 		Hash: dp.Hash, RawHex: dp.RawHex, Reason: dp.Reason,
 		ObserverID: dp.ObserverID, ObserverName: dp.ObserverName,
 		NodePubKey: dp.NodePubKey, NodeName: dp.NodeName,
@@ -942,7 +940,7 @@ func (s *Store) PruneDroppedPackets(retentionDays int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
-	n, err := dropped.NewWriter(s.db, s.dialect).Prune(cutoff)
+	n, err := dropped.NewWriter(s.db).Prune(cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune dropped packets: %w", err)
 	}

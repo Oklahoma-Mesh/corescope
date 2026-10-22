@@ -162,7 +162,7 @@ func (b *keyBackfiller) pass(ctx context.Context) {
 
 // pruneFeed drops feed rows older than txRewriteFeedRetention.
 func (b *keyBackfiller) pruneFeed(ctx context.Context) {
-	if err := rewritefeed.NewWriter(b.store.dialect).Prune(ctx, b.store.db,
+	if err := rewritefeed.Prune(ctx, b.store.db,
 		time.Now().Add(-txRewriteFeedRetention).Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[key-backfill] pruning tx_rewrite_feed: %v", err)
 	}
@@ -596,7 +596,7 @@ func (b *keyBackfiller) commit(ctx context.Context, kind, runFP string, next int
 			continue // resolved meanwhile by someone else; theirs stands
 		}
 		n++
-		if err := rewritefeed.NewWriter(b.store.dialect).Append(ctx, tx, int64(r.id)); err != nil {
+		if err := rewritefeed.Append(ctx, tx, int64(r.id)); err != nil {
 			return 0, fmt.Errorf("feed tx %d: %w", r.id, err)
 		}
 		// A node whose default_scope is still unknown gets the region its own

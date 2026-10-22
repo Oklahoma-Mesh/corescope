@@ -128,7 +128,7 @@ func (s *Store) PruneOldClientReceptions(days int) (int64, error) {
 	err := s.WriterTx("prune_client_receptions", func(tx *sql.Tx) error {
 		// Also drops companion name rows not refreshed within the window.
 		var err error
-		n, err = clientrx.NewWriter(s.db, s.dialect).PruneReceptions(tx, cutoff)
+		n, err = clientrx.NewWriter(s.db).PruneReceptions(tx, cutoff)
 		return err
 	})
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *Store) PruneOldClientRxObservations(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	n, err := clientrx.NewWriter(s.db, s.dialect).PruneRxObservations(cutoff)
+	n, err := clientrx.NewWriter(s.db).PruneRxObservations(cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -174,7 +174,7 @@ func (s *Store) PruneOldClientRfSamples(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	n, err := clientrx.NewWriter(s.db, s.dialect).PruneRfSamples(cutoff)
+	n, err := clientrx.NewWriter(s.db).PruneRfSamples(cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -211,7 +211,7 @@ func (s *Store) PruneOldClientDeclaredRegions(days int) (int64, error) {
 // specific side of it.
 func (s *Store) pruneOldClientDeclaredRegionsAt(cutoffInstant time.Time) (int64, error) {
 	cutoff := cutoffInstant.Format(rxTimeMillisLayout)
-	return declregions.NewWriter(s.db, s.dialect).Prune(cutoff)
+	return declregions.NewWriter(s.db).Prune(cutoff)
 }
 
 // SoftDeleteBlacklistedObservers marks observers in the blacklist as

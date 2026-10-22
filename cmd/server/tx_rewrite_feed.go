@@ -21,7 +21,7 @@ import (
 // rewriteFeed returns the tx_rewrite_feed query layer over this read-only
 // connection. It holds no state, so building one per call costs nothing.
 func (db *DB) rewriteFeed() *rewritefeed.Reader {
-	return rewritefeed.NewReader(db.conn, db.dialect)
+	return rewritefeed.NewReader(db.conn)
 }
 
 // pollTxRewrites applies up to limit feed rows to the in-memory store. A
@@ -37,7 +37,7 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	batch, err := s.db.rewriteFeed().Tail(s.txRewriteCursor, limit, true)
+	batch, err := s.db.rewriteFeed().Tail(s.txRewriteCursor, limit)
 	if err != nil || len(batch) == 0 {
 		return err
 	}

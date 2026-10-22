@@ -302,7 +302,7 @@ func TestReachScanStartsFromObservationsTimeIndex(t *testing.T) {
 		}
 	}
 	args := []interface{}{int64(20990), `%"01FA"%`, `%"01FA00"%`, 10}
-	plan := explainPlan(t, db.conn, reachScanSQL(db.dialect, 2), args...)
+	plan := explainPlan(t, db.conn, reachScanSQL(2), args...)
 	if !strings.Contains(plan, "idx_observations_timestamp") ||
 		strings.Contains(plan, "Seq Scan on observations") || strings.Contains(plan, "Seq Scan on transmissions") {
 		t.Fatalf("reach scan must start from observations by timestamp; plan:\n%s", plan)

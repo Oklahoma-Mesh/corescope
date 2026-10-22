@@ -267,7 +267,7 @@ func sqlPlaceholders(n int) string {
 // clientRx returns the mobile-client query layer over this read-only
 // connection. It holds no state, so building one per call costs nothing.
 func (db *DB) clientRx() *clientrx.Reader {
-	return clientrx.NewReader(db.conn, db.dialect)
+	return clientrx.NewReader(db.conn)
 }
 
 // queryCoverageRows returns raw coverage rows where the directly-heard node

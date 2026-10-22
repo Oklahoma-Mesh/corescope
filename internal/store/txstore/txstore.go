@@ -12,8 +12,6 @@ package txstore
 
 import (
 	"database/sql"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Tx is a new transmission. Empty ChannelHash, FromPubkey, Code1 and Code2
@@ -47,7 +45,7 @@ type Writer struct {
 }
 
 // NewWriter prepares the statements run for every packet.
-func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
+func NewWriter(db *sql.DB) (*Writer, error) {
 	w := &Writer{}
 	var err error
 	prep := func(q string) *sql.Stmt {
@@ -55,7 +53,7 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 			return nil
 		}
 		var st *sql.Stmt
-		st, err = db.Prepare(d.Rebind(q))
+		st, err = db.Prepare(q)
 		return st
 	}
 	w.byHash = prep("SELECT id, first_seen FROM transmissions WHERE hash = ?")

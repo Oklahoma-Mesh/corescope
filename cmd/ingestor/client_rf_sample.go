@@ -126,7 +126,7 @@ type ClientRfDelta struct {
 // spike. Absolutes stay in the table; only this view does arithmetic.
 func (s *Store) ClientRfDeltas(rxPubkey, from, to string) ([]ClientRfDelta, error) {
 	rxPubkey = strings.ToLower(strings.TrimSpace(rxPubkey))
-	rows, err := clientrx.NewReader(s.db, s.dialect).RfWindow(rxPubkey, from, to, func(err error) {
+	rows, err := clientrx.NewReader(s.db).RfWindow(rxPubkey, from, to, func(err error) {
 		log.Printf("client_rf_samples delta scan: %v", err)
 	})
 	if err != nil {

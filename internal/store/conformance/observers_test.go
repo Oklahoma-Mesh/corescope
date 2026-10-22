@@ -14,7 +14,7 @@ CREATE TABLE dropped_packets (id BIGINT PRIMARY KEY, observer_id TEXT);
 
 func eachObserversBackend(t *testing.T, fn func(t *testing.T, b backend, w *observerstore.Writer)) {
 	eachBackend(t, observerstore.PostgresDDL+observersRefsPostgresDDL, func(t *testing.T, b backend) {
-		w, err := observerstore.NewWriter(b.db, b.d)
+		w, err := observerstore.NewWriter(b.db)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,9 +26,9 @@ func eachObserversBackend(t *testing.T, fn func(t *testing.T, b backend, w *obse
 // observerRow reads one observer's columns as strings.
 func observerRow(t *testing.T, b backend, id string) map[string]string {
 	t.Helper()
-	rows, err := b.db.Query(b.d.Rebind(`SELECT name, iata, last_seen, first_seen, packet_count, model, battery_mv, noise_floor,
+	rows, err := b.db.Query(`SELECT name, iata, last_seen, first_seen, packet_count, model, battery_mv, noise_floor,
 		inactive, last_packet_at, clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at, can_relay, can_relay_seen
-		FROM observers WHERE id = ?`), id)
+		FROM observers WHERE id = ?`, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestObserversStaleInactiveAndPurge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.db.Exec(b.d.Rebind(`INSERT INTO observations (id, observer_idx) VALUES (1, ?)`), refKey); err != nil {
+		if _, err := b.db.Exec(`INSERT INTO observations (id, observer_idx) VALUES (1, ?)`, refKey); err != nil {
 			t.Fatal(err)
 		}
 

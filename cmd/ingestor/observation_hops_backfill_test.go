@@ -386,7 +386,7 @@ func TestTrimObservationHops_SlidesWindowAndDeletesByKey(t *testing.T) {
 	)
 	// An older, deeper window was indexed (as with a larger setting before).
 	s.db.Exec(`UPDATE observation_hops_coverage SET since = ?`, now-19*day)
-	if _, err := dbschema.IndexObservationHops(s.db, s.dialect, 0, now); err != nil {
+	if _, err := dbschema.IndexObservationHops(s.db, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if n := hopRows(s); n != 6 {

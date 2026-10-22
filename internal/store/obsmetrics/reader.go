@@ -13,18 +13,15 @@ package obsmetrics
 import (
 	"database/sql"
 	"strings"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Reader runs the read-only observer_metrics queries. It holds no state of its
 // own, so building one per call is free.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // Sample is one observer_metrics row. Counters are cumulative as reported by
 // the observer; callers compute deltas.
@@ -61,7 +58,12 @@ func (r *Reader) Series(observerID, since, until, resolution string) ([]Sample, 
 	var q string
 	switch resolution {
 	case "1h", "1d":
-		b := r.d.TimeBucket(`"timestamp"`, resolution == "1d")
+		// The hour, or the UTC day for "1d", that the sample falls in, as RFC 3339.
+		f := `YYYY-MM-DD"T"HH24":00:00Z"`
+		if resolution == "1d" {
+			f = `YYYY-MM-DD"T00:00:00Z"`
+		}
+		b := `to_char("timestamp"::timestamptz AT TIME ZONE 'UTC', '` + f + `')`
 		q = `SELECT ts, ` + sampleCols + ` FROM (
 				SELECT ` + b + ` AS ts, ` + sampleCols + `,
 					ROW_NUMBER() OVER (PARTITION BY observer_id, ` + b + ` ORDER BY timestamp DESC) AS rn
@@ -71,7 +73,7 @@ func (r *Reader) Series(observerID, since, until, resolution string) ([]Sample, 
 		q = `SELECT timestamp, ` + sampleCols + ` FROM observer_metrics WHERE ` + where + ` ORDER BY timestamp ASC`
 	}
 
-	rows, err := r.db.Query(r.d.Rebind(q), args...)
+	rows, err := r.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -126,8 +128,8 @@ func (r *Reader) Summary(since string) ([]SummaryRow, error) {
 		LEFT JOIN ranked r ON r.observer_id = m.observer_id AND r.rn = 1
 		WHERE m.timestamp >= ?
 		GROUP BY m.observer_id, o.name, o.iata, r.noise_floor, r.battery_mv
-		ORDER BY ` + r.d.DescNullsLast("max_nf") + `, m.observer_id`
-	rows, err := r.db.Query(r.d.Rebind(q), since, since)
+		ORDER BY max_nf DESC NULLS LAST, m.observer_id`
+	rows, err := r.db.Query(q, since, since)
 	if err != nil {
 		return nil, err
 	}
@@ -147,8 +149,8 @@ func (r *Reader) Summary(since string) ([]SummaryRow, error) {
 // since, oldest first, keyed by observer ID: the summary sparklines, in one
 // query for the whole fleet.
 func (r *Reader) NoiseFloorSeries(since string) (map[string][]*float64, error) {
-	rows, err := r.db.Query(r.d.Rebind(`SELECT observer_id, noise_floor FROM observer_metrics
-		WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`), since)
+	rows, err := r.db.Query(`SELECT observer_id, noise_floor FROM observer_metrics
+		WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -176,8 +178,8 @@ type AirtimeSample struct {
 // AirtimeSamples returns every observer's airtime counters at or after since,
 // ordered by observer then time.
 func (r *Reader) AirtimeSamples(since string) ([]AirtimeSample, error) {
-	rows, err := r.db.Query(r.d.Rebind(`SELECT observer_id, timestamp, tx_air_secs, rx_air_secs
-		FROM observer_metrics WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`), since)
+	rows, err := r.db.Query(`SELECT observer_id, timestamp, tx_air_secs, rx_air_secs
+		FROM observer_metrics WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -203,15 +205,13 @@ type BatterySample struct {
 // can check its query plan. Arguments: the pubkey lowercased, uppercased, and
 // the window start. Matching both casings instead of LOWER(observer_id) = ?
 // keeps the (observer_id, timestamp) primary key usable as an index (#2146).
-func BatteryHistoryQuery(d dialect.Dialect) string {
-	return d.Rebind(`
-		SELECT timestamp, battery_mv
-		FROM observer_metrics
-		WHERE observer_id IN (?, ?)
-		  AND battery_mv IS NOT NULL
-		  AND timestamp >= ?
-		ORDER BY timestamp ASC`)
-}
+const BatteryHistoryQuery = `
+	SELECT timestamp, battery_mv
+	FROM observer_metrics
+	WHERE observer_id IN (?, ?)
+	  AND battery_mv IS NOT NULL
+	  AND timestamp >= ?
+	ORDER BY timestamp ASC`
 
 // BatteryHistory returns a node's non-NULL battery samples at or after since,
 // oldest first, tolerating historical variation in pubkey casing.
@@ -219,7 +219,7 @@ func (r *Reader) BatteryHistory(pubkey, since string) ([]BatterySample, error) {
 	if pubkey == "" {
 		return nil, nil
 	}
-	rows, err := r.db.Query(BatteryHistoryQuery(r.d), strings.ToLower(pubkey), strings.ToUpper(pubkey), since)
+	rows, err := r.db.Query(BatteryHistoryQuery, strings.ToLower(pubkey), strings.ToUpper(pubkey), since)
 	if err != nil {
 		return nil, err
 	}

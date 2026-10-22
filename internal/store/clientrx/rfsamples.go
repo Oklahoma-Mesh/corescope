@@ -82,10 +82,10 @@ func (r *Reader) NoiseRows(since string, b BBox) ([]NoiseRow, error) {
 		where = append(where, "sampled_at >= ?")
 		args = append(args, since)
 	}
-	rows, err := r.db.Query(r.d.Rebind(`
+	rows, err := r.db.Query(`
 		SELECT lat, lon, noise_floor, stationary
 		FROM client_rf_samples
-		WHERE `+strings.Join(where, " AND ")), args...)
+		WHERE `+strings.Join(where, " AND "), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +116,7 @@ func (r *Reader) TrackPoints(rx, since string, b BBox) ([]TrackPoint, error) {
 		where = append(where, "sampled_at >= ?")
 		args = append(args, since)
 	}
-	rows, err := r.db.Query(r.d.Rebind("SELECT lat, lon FROM client_rf_samples WHERE "+strings.Join(where, " AND ")), args...)
+	rows, err := r.db.Query("SELECT lat, lon FROM client_rf_samples WHERE "+strings.Join(where, " AND "), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func (r *Reader) TrackPoints(rx, since string, b BBox) ([]TrackPoint, error) {
 // the previous sample's values. A row that fails to scan is passed to onBad
 // and skipped.
 func (r *Reader) RfWindow(rxPubkey, from, to string, onBad func(error)) ([]RfWindowRow, error) {
-	rows, err := r.db.Query(r.d.Rebind(`
+	rows, err := r.db.Query(`
 		SELECT sampled_at, lat, lon, stationary, uptime_secs,
 		       rx_air_secs, tx_air_secs, recv, recv_errors,
 		       LAG(sampled_at)  OVER w AS prev_at,
@@ -148,7 +148,7 @@ func (r *Reader) RfWindow(rxPubkey, from, to string, onBad func(error)) ([]RfWin
 		FROM client_rf_samples
 		WHERE rx_pubkey = ? AND sampled_at >= ? AND sampled_at < ?
 		WINDOW w AS (ORDER BY sampled_at)
-		ORDER BY sampled_at`), rxPubkey, from, to)
+		ORDER BY sampled_at`, rxPubkey, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -175,14 +175,14 @@ func (w *Writer) InsertRfSample(o *RfSample) (inserted bool, err error) {
 	if o.Stationary {
 		stationary = 1
 	}
-	res, err := w.db.Exec(w.d.Rebind(`
+	res, err := w.db.Exec(`
 		INSERT INTO client_rf_samples
 			(rx_pubkey, sampled_at, ingested_at, lat, lon, pos_acc_m, stationary,
 			 uptime_secs, battery_mv, queue_len, errors, noise_floor, last_rssi,
 			 last_snr, tx_air_secs, rx_air_secs, recv, sent, flood_rx, direct_rx,
 			 flood_tx, direct_tx, recv_errors)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, sampled_at) DO NOTHING`),
+		ON CONFLICT(rx_pubkey, sampled_at) DO NOTHING`,
 		o.RxPubkey, o.SampledAt, o.IngestedAt, o.Lat, o.Lon, o.PosAccM, stationary,
 		o.UptimeSecs, o.BatteryMV, o.QueueLen, o.Errors, o.NoiseFloor, o.LastRSSI,
 		o.LastSNR, o.TxAirSecs, o.RxAirSecs, o.Recv, o.Sent, o.FloodRx, o.DirectRx,
@@ -198,13 +198,13 @@ func (w *Writer) InsertRfSample(o *RfSample) (inserted bool, err error) {
 // (rx_pubkey, pkt_hash, rx_at); inserted is false when the row existed.
 // Several rows per pkt_hash are expected: one per forwarder's copy.
 func (w *Writer) InsertRxObservation(o *RxObservation) (inserted bool, err error) {
-	res, err := w.db.Exec(w.d.Rebind(`
+	res, err := w.db.Exec(`
 		INSERT INTO client_rx_observations
 			(rx_pubkey, rx_at, ingested_at, pkt_hash, route_type, payload_type,
 			 code1, code2, scope_name, hash_size, hop_count, path_json, forwarder,
 			 snr, rssi, lat, lon, pos_acc_m)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(rx_pubkey, pkt_hash, rx_at) DO NOTHING`),
+		ON CONFLICT(rx_pubkey, pkt_hash, rx_at) DO NOTHING`,
 		o.RxPubkey, o.RxAt, o.IngestedAt, o.PktHash, o.RouteType, o.PayloadType,
 		o.Code1, o.Code2, o.ScopeName, o.HashSize, o.HopCount, o.PathJSON, o.Forwarder,
 		o.SNR, o.RSSI, o.Lat, o.Lon, o.PosAccM)
@@ -218,7 +218,7 @@ func (w *Writer) InsertRxObservation(o *RxObservation) (inserted bool, err error
 // PruneRfSamples deletes samples with sampled_at before cutoff (millisecond
 // layout, as stored). Returns the rows deleted.
 func (w *Writer) PruneRfSamples(cutoff string) (int64, error) {
-	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM client_rf_samples WHERE sampled_at < ?`), cutoff)
+	res, err := w.db.Exec(`DELETE FROM client_rf_samples WHERE sampled_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune client_rf_samples: %w", err)
 	}
@@ -228,7 +228,7 @@ func (w *Writer) PruneRfSamples(cutoff string) (int64, error) {
 // PruneRxObservations deletes observations with rx_at before cutoff
 // (millisecond layout, as stored). Returns the rows deleted.
 func (w *Writer) PruneRxObservations(cutoff string) (int64, error) {
-	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM client_rx_observations WHERE rx_at < ?`), cutoff)
+	res, err := w.db.Exec(`DELETE FROM client_rx_observations WHERE rx_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune client_rx_observations: %w", err)
 	}

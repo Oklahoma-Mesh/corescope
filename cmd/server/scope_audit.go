@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/declregions"
-	"github.com/meshcore-analyzer/store/dialect"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -158,7 +157,7 @@ func (db *DB) AllCurrentDeclaredRegions() ([]DeclaredRegionsRow, error) {
 	}
 	rows.Close()
 
-	latest, err := declregions.NewReader(db.conn, db.dialect).LatestPerTarget()
+	latest, err := declregions.NewReader(db.conn).LatestPerTarget()
 	if err != nil {
 		return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
 	}
@@ -324,17 +323,17 @@ func scopeAuditPrefixIndex(targets []string) map[int]map[string][]string {
 // It applies the SAME three conditions scopeConformanceQuery does —
 // minForwarderHopHexLen, scopeConformanceForwarderRouteTypesSQL, and a
 // guard against a single malformed path_json row erroring the whole query
-// (inside dialect.JSONArrayValues) — but does not join against any target list:
+// (the IS JSON ARRAY test below) — but does not join against any target list:
 // attribution to a specific declared target happens in Go
 // (ScopeAuditForwarding), against the small in-memory prefix index built by
 // scopeAuditPrefixIndex, so the SQL cost stays O(rows in window) regardless
 // of len(targets).
-func scopeAuditForwarderScanQuery(d dialect.Dialect) string {
+func scopeAuditForwarderScanQuery() string {
 	return `
 	SELECT t.id, je.value
 	FROM transmissions t
 	JOIN observations o ON o.transmission_id = t.id
-	JOIN ` + d.JSONArrayValues("o.path_json", "je") + ` ON 1 = 1
+	JOIN LATERAL json_array_elements_text(CASE WHEN o.path_json IS JSON ARRAY THEN o.path_json::json END) AS je(value) ON 1 = 1
 	WHERE t.first_seen >= ?
 	  AND ` + scopeConformanceForwarderRouteTypesSQL + `
 	  AND o.path_json IS NOT NULL
@@ -357,7 +356,7 @@ func (db *DB) observerRegionClause(q interface {
 	for i, c := range codes {
 		args[i] = c
 	}
-	rows, err := q.Query("SELECT "+db.dialect.ObserverKey("observers")+" FROM observers WHERE UPPER(TRIM(iata)) IN ("+placeholders+")", args...)
+	rows, err := q.Query("SELECT observers.idx FROM observers WHERE UPPER(TRIM(iata)) IN ("+placeholders+")", args...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -574,8 +573,9 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	// transmission metadata are two passes over the same window, and a
 	// transmission arriving between them would otherwise appear in the hop scan
 	// with no metadata to attribute it by — rare, but the fix is a shared
-	// snapshot rather than a rule about what to do with the leftovers.
-	tx, err := s.db.conn.BeginTx(context.Background(), s.db.dialect.SnapshotTx())
+	// snapshot rather than a rule about what to do with the leftovers. READ
+	// COMMITTED takes a new snapshot per statement, so this needs REPEATABLE READ.
+	tx, err := s.db.conn.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("scope audit forwarder scan begin: %w", err)
 	}
@@ -590,7 +590,7 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	if err != nil {
 		return nil, fmt.Errorf("scope audit region observers: %w", err)
 	}
-	rows, err := tx.Query(scopeAuditForwarderScanQuery(s.db.dialect)+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
+	rows, err := tx.Query(scopeAuditForwarderScanQuery()+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("scope audit forwarder scan: %w", err)
 	}

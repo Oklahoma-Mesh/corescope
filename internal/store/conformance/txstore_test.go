@@ -10,7 +10,7 @@ import (
 
 func eachTxBackend(t *testing.T, fn func(t *testing.T, b backend, w *txstore.Writer)) {
 	eachBackend(t, txstore.PostgresDDL, func(t *testing.T, b backend) {
-		w, err := txstore.NewWriter(b.db, b.d)
+		w, err := txstore.NewWriter(b.db)
 		if err != nil {
 			t.Fatal(err)
 		}

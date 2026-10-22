@@ -15,7 +15,7 @@ func eachDroppedBackend(t *testing.T, fn func(t *testing.T, b backend)) {
 // the column default, so ordering and pruning can be tested exactly.
 func putDropped(t *testing.T, b backend, reason, obs, node, at string) {
 	t.Helper()
-	_, err := b.db.Exec(b.d.Rebind(`INSERT INTO dropped_packets (reason, observer_id, node_pubkey, dropped_at) VALUES (?, ?, ?, ?)`),
+	_, err := b.db.Exec(`INSERT INTO dropped_packets (reason, observer_id, node_pubkey, dropped_at) VALUES (?, ?, ?, ?)`,
 		reason, obs, node, at)
 	if err != nil {
 		t.Fatal(err)
@@ -32,12 +32,12 @@ func reasons(rows []dropped.Row) []string {
 
 func TestDroppedInsertRoundTripAndDefaultTimestamp(t *testing.T) {
 	eachDroppedBackend(t, func(t *testing.T, b backend) {
-		w := dropped.NewWriter(b.db, b.d)
+		w := dropped.NewWriter(b.db)
 		if err := w.Insert(dropped.Packet{Hash: "h1", RawHex: "beef", Reason: "bad signature",
 			ObserverID: "OBS", ObserverName: "Obs", NodePubKey: "abcd", NodeName: "Node"}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := dropped.NewReader(b.db, b.d).List(10, "", "")
+		got, err := dropped.NewReader(b.db).List(10, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,7 +71,7 @@ func TestDroppedListOrderFiltersAndLimit(t *testing.T) {
 		putDropped(t, b, "b", "O1", "n2", "2026-10-20 11:00:00")
 		putDropped(t, b, "c", "O2", "n1", "2026-10-20 11:00:00") // same second as b, inserted later
 		putDropped(t, b, "d", "O2", "n2", "2026-10-20 09:00:00")
-		r := dropped.NewReader(b.db, b.d)
+		r := dropped.NewReader(b.db)
 
 		cases := []struct {
 			name, obs, node string
@@ -107,11 +107,11 @@ func TestDroppedPruneComparesAsText(t *testing.T) {
 		putDropped(t, b, "older day", "", "", "2026-10-12 23:59:59")
 		putDropped(t, b, "cutoff day, after the cutoff time", "", "", "2026-10-13 18:00:00")
 		putDropped(t, b, "next day", "", "", "2026-10-14 00:00:00")
-		n, err := dropped.NewWriter(b.db, b.d).Prune("2026-10-13T12:00:00Z")
+		n, err := dropped.NewWriter(b.db).Prune("2026-10-13T12:00:00Z")
 		if err != nil {
 			t.Fatal(err)
 		}
-		left, _ := dropped.NewReader(b.db, b.d).List(10, "", "")
+		left, _ := dropped.NewReader(b.db).List(10, "", "")
 		if n != 2 || !equalStrings(reasons(left), []string{"next day"}) {
 			t.Fatalf("pruned %d, left %v", n, reasons(left))
 		}

@@ -1,10 +1,6 @@
 package dbschema
 
-import (
-	"testing"
-
-	"github.com/meshcore-analyzer/store/dialect"
-)
+import "testing"
 
 // BenchmarkObservationInsert measures what the observation_hops triggers add
 // to the ingest write path. Each iteration is one observation in its own
@@ -23,7 +19,7 @@ func BenchmarkObservationInsert(b *testing.B) {
 			db.SetMaxOpenConns(1)
 			observationsTable(b, db)
 			if withIndex {
-				if err := EnsureObservationHopsSchema(db, dialect.Postgres, nil); err != nil {
+				if err := EnsureObservationHopsSchema(db, nil); err != nil {
 					b.Fatal(err)
 				}
 				db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 0`)

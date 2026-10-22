@@ -3,15 +3,13 @@ package dbschema
 import (
 	"strings"
 	"testing"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // A database the ingestor has not created yet must fail the server's check,
 // naming what is missing, so the operator knows to start the ingestor first.
-func TestAssertReadyDialect_ReportsMissingSchema(t *testing.T) {
+func TestAssertReady_ReportsMissingSchema(t *testing.T) {
 	db := pgTestSchema(t)
-	err := AssertReadyDialect(db, dialect.Postgres)
+	err := AssertReady(db)
 	if err == nil {
 		t.Fatal("an empty database passed the schema check")
 	}

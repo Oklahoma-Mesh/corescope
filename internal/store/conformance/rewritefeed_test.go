@@ -18,16 +18,15 @@ func eachFeedBackend(t *testing.T, fn func(t *testing.T, b backend)) {
 
 func putTx(t *testing.T, b backend, id int, decoded, scope string) {
 	t.Helper()
-	if _, err := b.db.Exec(b.d.Rebind(`INSERT INTO transmissions (id, decoded_json, scope_name) VALUES (?, ?, ?)`), id, decoded, scope); err != nil {
+	if _, err := b.db.Exec(`INSERT INTO transmissions (id, decoded_json, scope_name) VALUES (?, ?, ?)`, id, decoded, scope); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func appendFeed(t *testing.T, b backend, txIDs ...int64) {
 	t.Helper()
-	w := rewritefeed.NewWriter(b.d)
 	for _, id := range txIDs {
-		if err := w.Append(context.Background(), b.db, id); err != nil {
+		if err := rewritefeed.Append(context.Background(), b.db, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -37,23 +36,21 @@ func TestFeedAppendFollowsTheTransaction(t *testing.T) {
 	eachFeedBackend(t, func(t *testing.T, b backend) {
 		putTx(t, b, 1, `{"a":1}`, "")
 		ctx := context.Background()
-		w := rewritefeed.NewWriter(b.d)
-
 		tx, err := b.db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.Append(ctx, tx, 1); err != nil {
+		if err := rewritefeed.Append(ctx, tx, 1); err != nil {
 			t.Fatal(err)
 		}
 		tx.Rollback()
-		r := rewritefeed.NewReader(b.db, b.d)
+		r := rewritefeed.NewReader(b.db)
 		if id, err := r.MaxID(); err != nil || id != 0 {
 			t.Fatalf("after rollback MaxID = %d, %v; want 0", id, err)
 		}
 
 		tx, _ = b.db.BeginTx(ctx, nil)
-		if err := w.Append(ctx, tx, 1); err != nil {
+		if err := rewritefeed.Append(ctx, tx, 1); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -70,9 +67,9 @@ func TestFeedTail(t *testing.T) {
 		putTx(t, b, 10, `{"v":10}`, "#tulsa")
 		putTx(t, b, 11, `{"v":11}`, "")
 		appendFeed(t, b, 11, 10, 11)
-		r := rewritefeed.NewReader(b.db, b.d)
+		r := rewritefeed.NewReader(b.db)
 
-		all, err := r.Tail(0, 100, true)
+		all, err := r.Tail(0, 100)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +80,7 @@ func TestFeedTail(t *testing.T) {
 			t.Fatalf("joined values: %+v", all[1])
 		}
 
-		page, err := r.Tail(all[0].ID, 1, true)
+		page, err := r.Tail(all[0].ID, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +98,7 @@ func TestFeedCascadesOnTransmissionDelete(t *testing.T) {
 		if _, err := b.db.Exec(`DELETE FROM transmissions WHERE id = 1`); err != nil {
 			t.Fatal(err)
 		}
-		left, err := rewritefeed.NewReader(b.db, b.d).Tail(0, 100, true)
+		left, err := rewritefeed.NewReader(b.db).Tail(0, 100)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,11 +112,11 @@ func TestFeedPrune(t *testing.T) {
 	eachFeedBackend(t, func(t *testing.T, b backend) {
 		putTx(t, b, 1, "", "")
 		for _, at := range []int64{1000, 2000, 3000} {
-			if _, err := b.db.Exec(b.d.Rebind(`INSERT INTO tx_rewrite_feed (tx_id, created_at) VALUES (?, ?)`), 1, at); err != nil {
+			if _, err := b.db.Exec(`INSERT INTO tx_rewrite_feed (tx_id, created_at) VALUES (?, ?)`, 1, at); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := rewritefeed.NewWriter(b.d).Prune(context.Background(), b.db, 2500); err != nil {
+		if err := rewritefeed.Prune(context.Background(), b.db, 2500); err != nil {
 			t.Fatal(err)
 		}
 		var left []int64

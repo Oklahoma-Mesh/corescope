@@ -184,7 +184,7 @@ func main() {
 
 	// Verify DB has expected tables
 	var tableExists int
-	err = database.conn.QueryRow(database.dialect.TableExists(), "transmissions").Scan(&tableExists)
+	err = database.conn.QueryRow(dbschema.TableExistsSQL, "transmissions").Scan(&tableExists)
 	if err == sql.ErrNoRows {
 		log.Fatalf("[db] table 'transmissions' not found — is this a CoreScope database?")
 	}
@@ -201,7 +201,7 @@ func main() {
 	// (#1287). The server NEVER migrates — it only reads. If a required
 	// column/index/table is missing, the operator must restart the
 	// ingestor (which owns the schema) before this server can start.
-	if err := dbschema.AssertReadyDialect(database.conn, database.dialect); err != nil {
+	if err := dbschema.AssertReady(database.conn); err != nil {
 		log.Fatalf("[db] schema not ready (ingestor must run migrations first): %v", err)
 	}
 

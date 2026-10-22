@@ -10,7 +10,7 @@ import (
 
 func TestNeighborEdgeUpsert(t *testing.T) {
 	eachBackend(t, neighborstore.PostgresDDL, func(t *testing.T, b backend) {
-		stmt, err := b.db.Prepare(b.d.Rebind(neighborstore.UpsertEdgeSQL(b.d)))
+		stmt, err := b.db.Prepare(neighborstore.UpsertEdgeSQL)
 		if err != nil {
 			t.Fatal(err)
 		}

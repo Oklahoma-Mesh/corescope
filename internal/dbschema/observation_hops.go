@@ -3,8 +3,6 @@ package dbschema
 import (
 	"database/sql"
 	"fmt"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // observation_hops is an inverted index over observations.path_json: one row
@@ -55,7 +53,7 @@ import (
 // and lowers since as each chunk commits. Readers MUST fall back to the
 // substring scan for windows that start before since.
 //
-// The server never asserts this schema (see AssertReadyDialect): it is an
+// The server never asserts this schema (see AssertReady): it is an
 // optional accelerator, and a server whose DB has no index simply uses the
 // slow path.
 
@@ -138,8 +136,7 @@ func hopsTriggers() []string {
 // call, so a changed definition reaches an existing install; the tables and
 // the coverage mark are kept. Called by the ingestor when
 // retention.hopIndexDays > 0, and by tests that build minimal fixture DBs.
-// d is always dialect.Postgres.
-func EnsureObservationHopsSchema(rw *sql.DB, d dialect.Dialect, logf Logger) error {
+func EnsureObservationHopsSchema(rw *sql.DB, logf Logger) error {
 	if logf == nil {
 		logf = func(string, ...interface{}) {}
 	}
@@ -176,8 +173,8 @@ func EnsureObservationHopsSchema(rw *sql.DB, d dialect.Dialect, logf Logger) err
 // whether anything was there. Called by the ingestor when
 // retention.hopIndexDays is 0 or unset, so switching the setting off leaves
 // nothing behind; it is also the documented step before rolling back to a
-// version that does not know this setting. d is always dialect.Postgres.
-func DropObservationHopsSchema(rw *sql.DB, d dialect.Dialect) (bool, error) {
+// version that does not know this setting.
+func DropObservationHopsSchema(rw *sql.DB) (bool, error) {
 	var present bool
 	if err := rw.QueryRow(`SELECT to_regclass('observation_hops') IS NOT NULL
 		OR to_regclass('` + ObservationHopsCoverageTable + `') IS NOT NULL
@@ -217,8 +214,7 @@ type Execer interface {
 // IndexObservationHops adds the hop rows of the observations with
 // lo <= timestamp < hi, the same rows the insert trigger writes. Used by the
 // ingestor's backfill, one chunk per writer transaction. Returns rows added.
-// d is always dialect.Postgres.
-func IndexObservationHops(ex Execer, d dialect.Dialect, lo, hi int64) (int64, error) {
+func IndexObservationHops(ex Execer, lo, hi int64) (int64, error) {
 	res, err := ex.Exec(`
 		INSERT INTO observation_hops (hop, timestamp, observation_id)
 		SELECT t, o.timestamp, o.id
@@ -233,8 +229,8 @@ func IndexObservationHops(ex Execer, d dialect.Dialect, lo, hi int64) (int64, er
 
 // UnindexObservationHops deletes the hop rows of the observations with
 // lo <= timestamp < hi, by primary key. Used by the ingestor's trim. Returns
-// rows deleted. d is always dialect.Postgres.
-func UnindexObservationHops(ex Execer, d dialect.Dialect, lo, hi int64) (int64, error) {
+// rows deleted.
+func UnindexObservationHops(ex Execer, lo, hi int64) (int64, error) {
 	res, err := ex.Exec(`
 		DELETE FROM observation_hops WHERE (hop, timestamp, observation_id) IN (
 			SELECT t, o.timestamp, o.id

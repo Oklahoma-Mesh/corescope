@@ -11,20 +11,19 @@ import (
 	"testing"
 
 	"github.com/meshcore-analyzer/pgconn"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // eachHopDB runs fn on a database holding a minimal observations table and
 // the hop index, its coverage mark at 0 (most tests use small timestamps).
-func eachHopDB(t *testing.T, fn func(t *testing.T, db *sql.DB, d dialect.Dialect)) {
-	fn(t, hopTestDB(t), dialect.Postgres)
+func eachHopDB(t *testing.T, fn func(t *testing.T, db *sql.DB)) {
+	fn(t, hopTestDB(t))
 }
 
 func hopTestDB(tb testing.TB) *sql.DB {
 	tb.Helper()
 	db := pgTestSchema(tb)
 	observationsTable(tb, db)
-	if err := EnsureObservationHopsSchema(db, dialect.Postgres, nil); err != nil {
+	if err := EnsureObservationHopsSchema(db, nil); err != nil {
 		tb.Fatal(err)
 	}
 	db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 0`)
@@ -90,7 +89,7 @@ func hopsFor(t *testing.T, db *sql.DB, id int) []string {
 }
 
 func TestObservationHops_TriggersTrackInsertUpdateDelete(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES ('["AA","01FA","AA"]', 100)`) // id 1, dup hop
 		if got, want := hopsFor(t, db, 1), []string{"01FA", "AA"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("after insert: %v want %v", got, want)
@@ -110,7 +109,7 @@ func TestObservationHops_TriggersTrackInsertUpdateDelete(t *testing.T) {
 
 // A trigger error would fail the observation INSERT itself, taking ingest down.
 func TestObservationHops_BadPathJSONNeverBlocksInsert(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		for _, p := range []interface{}{nil, "", "[]", "not json", `{"a":1}`, `[1,2]`} {
 			if _, err := db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES (?, 100)`, p); err != nil {
 				t.Fatalf("insert path_json=%v failed: %v", p, err)
@@ -126,9 +125,9 @@ func TestObservationHops_BadPathJSONNeverBlocksInsert(t *testing.T) {
 }
 
 func TestObservationHops_IdempotentAndCoverageSeededOnce(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 5`)
-		if err := EnsureObservationHopsSchema(db, d, nil); err != nil {
+		if err := EnsureObservationHopsSchema(db, nil); err != nil {
 			t.Fatal(err)
 		}
 		var since int64
@@ -171,7 +170,7 @@ func TestObservationHops_QueryUsesPrimaryKey(t *testing.T) {
 // Rows below the coverage mark are deliberately not indexed or maintained, so
 // the index stays bounded to its window.
 func TestObservationHops_IgnoresRowsBelowCoverageMark(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 1000`)
 		db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES ('["AA"]', 500)`)  // id 1, below
 		db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES ('["BB"]', 1500)`) // id 2, in window
@@ -197,7 +196,7 @@ func TestObservationHops_IgnoresRowsBelowCoverageMark(t *testing.T) {
 	})
 }
 
-func hopObjects(t *testing.T, db *sql.DB, d dialect.Dialect) []string {
+func hopObjects(t *testing.T, db *sql.DB) []string {
 	t.Helper()
 	rows, err := db.Query(`SELECT name FROM (
 		SELECT relname::text AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r'
@@ -218,22 +217,22 @@ func hopObjects(t *testing.T, db *sql.DB, d dialect.Dialect) []string {
 }
 
 func TestDropObservationHopsSchemaRemovesEverything(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		want := 7 // 2 tables, 3 triggers and 2 functions
-		if got := hopObjects(t, db, d); len(got) != want {
+		if got := hopObjects(t, db); len(got) != want {
 			t.Fatalf("setup: %v, want %d objects", got, want)
 		}
-		removed, err := DropObservationHopsSchema(db, d)
+		removed, err := DropObservationHopsSchema(db)
 		if err != nil || !removed {
 			t.Fatalf("drop: removed=%v err=%v", removed, err)
 		}
-		if got := hopObjects(t, db, d); len(got) != 0 {
+		if got := hopObjects(t, db); len(got) != 0 {
 			t.Fatalf("left behind: %v", got)
 		}
 		if _, err := db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES ('["AA"]', 5)`); err != nil {
 			t.Fatalf("insert after drop: %v", err)
 		}
-		removed, err = DropObservationHopsSchema(db, d)
+		removed, err = DropObservationHopsSchema(db)
 		if err != nil || removed {
 			t.Fatalf("second drop: removed=%v err=%v, want false, nil", removed, err)
 		}
@@ -249,12 +248,12 @@ func TestEnsureObservationHopsSchemaRefreshesTriggers(t *testing.T) {
 			INSERT INTO observation_hops SELECT e #>> '{}', NEW.timestamp, NEW.id FROM json_array_elements(NEW.path_json::json) AS e;
 			RETURN NULL;
 		END $$`
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
 		db.Exec(`UPDATE ` + ObservationHopsCoverageTable + ` SET since = 7`)
 		if _, err := db.Exec(old); err != nil {
 			t.Fatal(err)
 		}
-		if err := EnsureObservationHopsSchema(db, d, nil); err != nil {
+		if err := EnsureObservationHopsSchema(db, nil); err != nil {
 			t.Fatal(err)
 		}
 		db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES ('["ab"]', 10)`)
@@ -272,8 +271,8 @@ func TestEnsureObservationHopsSchemaRefreshesTriggers(t *testing.T) {
 // The backfill and trim chunk functions add and remove exactly the rows the
 // triggers would, upper-cased, and only inside [lo, hi).
 func TestIndexAndUnindexObservationHops(t *testing.T) {
-	eachHopDB(t, func(t *testing.T, db *sql.DB, d dialect.Dialect) {
-		removed, _ := DropObservationHopsSchema(db, d) // insert with no triggers, as before an upgrade
+	eachHopDB(t, func(t *testing.T, db *sql.DB) {
+		removed, _ := DropObservationHopsSchema(db) // insert with no triggers, as before an upgrade
 		if !removed {
 			t.Fatal("setup: drop")
 		}
@@ -283,10 +282,10 @@ func TestIndexAndUnindexObservationHops(t *testing.T) {
 		}{{`["aa","BB","aa"]`, 10}, {`["CC",5,["DD"]]`, 20}, {`bad`, 20}, {`["EE"]`, 30}} {
 			db.Exec(`INSERT INTO observations (path_json, timestamp) VALUES (?, ?)`, r.p, r.ts)
 		}
-		if err := EnsureObservationHopsSchema(db, d, nil); err != nil {
+		if err := EnsureObservationHopsSchema(db, nil); err != nil {
 			t.Fatal(err)
 		}
-		n, err := IndexObservationHops(db, d, 10, 30)
+		n, err := IndexObservationHops(db, 10, 30)
 		if err != nil || n != 3 {
 			t.Fatalf("index [10,30): %d rows, err %v; want 3 (AA, BB, CC)", n, err)
 		}
@@ -296,7 +295,7 @@ func TestIndexAndUnindexObservationHops(t *testing.T) {
 		if got := hopsFor(t, db, 4); len(got) != 0 {
 			t.Fatalf("obs 4 at hi bound indexed: %v", got)
 		}
-		n, err = UnindexObservationHops(db, d, 10, 20)
+		n, err = UnindexObservationHops(db, 10, 20)
 		if err != nil || n != 2 {
 			t.Fatalf("unindex [10,20): %d rows, err %v; want 2", n, err)
 		}

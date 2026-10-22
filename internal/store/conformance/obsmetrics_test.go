@@ -19,7 +19,7 @@ func eachObsBackend(t *testing.T, fn func(t *testing.T, b backend)) {
 
 func mustWriter(t *testing.T, b backend) *Writer {
 	t.Helper()
-	w, err := NewWriter(b.db, b.d)
+	w, err := NewWriter(b.db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestUpsertReplacesWholeRow(t *testing.T) {
 		// Same key again with battery missing: INSERT OR REPLACE semantics
 		// store the new row as-is, so battery becomes NULL, not 4000.
 		put(t, w, "AA", "2026-10-20T10:00:00Z", Values{NoiseFloor: fp(-105)})
-		got, err := NewReader(b.db, b.d).Series("AA", "", "", "")
+		got, err := NewReader(b.db).Series("AA", "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,7 +59,7 @@ func TestSeriesRawWindowAndOrder(t *testing.T) {
 			put(t, w, "AA", ts, Values{TxAirSecs: ip(1)})
 		}
 		put(t, w, "BB", "2026-10-20T10:05:00Z", Values{TxAirSecs: ip(9)})
-		got, err := NewReader(b.db, b.d).Series("AA", "2026-10-20T10:05:00Z", "2026-10-20T10:10:00Z", "5m")
+		got, err := NewReader(b.db).Series("AA", "2026-10-20T10:05:00Z", "2026-10-20T10:10:00Z", "5m")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +83,7 @@ func TestSeriesBucketsKeepLastSample(t *testing.T) {
 		put(t, w, "AA", "2026-10-20T10:50:00Z", Values{TxAirSecs: ip(2)})
 		put(t, w, "AA", "2026-10-20T11:05:00Z", Values{TxAirSecs: ip(7)})
 		put(t, w, "AA", "2026-10-21T00:10:00Z", Values{TxAirSecs: ip(30)})
-		r := NewReader(b.db, b.d)
+		r := NewReader(b.db)
 
 		hourly, err := r.Series("AA", "", "", "1h")
 		if err != nil {
@@ -114,7 +114,7 @@ func TestSeriesBucketsKeepLastSample(t *testing.T) {
 
 func TestSummary(t *testing.T) {
 	eachObsBackend(t, func(t *testing.T, b backend) {
-		if _, err := b.db.Exec(b.d.Rebind(`INSERT INTO observers (id, name, iata) VALUES (?, ?, ?), (?, ?, NULL)`),
+		if _, err := b.db.Exec(`INSERT INTO observers (id, name, iata) VALUES (?, ?, ?), (?, ?, NULL)`,
 			"AA", "Alpha", "TUL", "BB", "Bravo"); err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +125,7 @@ func TestSummary(t *testing.T) {
 		put(t, w, "BB", "2026-10-20T10:00:00Z", Values{NoiseFloor: fp(-95)})
 		put(t, w, "CC", "2026-10-20T10:00:00Z", Values{BatteryMv: ip(3700)}) // no noise floor, no observers row
 
-		got, err := NewReader(b.db, b.d).Summary("2026-10-20T10:00:00Z")
+		got, err := NewReader(b.db).Summary("2026-10-20T10:00:00Z")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +156,7 @@ func TestNoiseFloorSeriesAndAirtime(t *testing.T) {
 		put(t, w, "BB", "2026-10-20T10:05:00Z", Values{NoiseFloor: fp(-99), TxAirSecs: ip(5), RxAirSecs: ip(6)})
 		put(t, w, "AA", "2026-10-20T10:05:00Z", Values{NoiseFloor: fp(-101)})
 		put(t, w, "AA", "2026-10-20T10:00:00Z", Values{TxAirSecs: ip(1)})
-		r := NewReader(b.db, b.d)
+		r := NewReader(b.db)
 
 		nf, err := r.NoiseFloorSeries("2026-10-20T10:00:00Z")
 		if err != nil {
@@ -191,7 +191,7 @@ func TestBatteryHistory(t *testing.T) {
 		put(t, w, "ABCD", "2026-10-20T09:00:00Z", Values{BatteryMv: ip(4100)})  // before the window
 		put(t, w, "FFFF", "2026-10-20T10:00:00Z", Values{BatteryMv: ip(1)})
 
-		got, err := NewReader(b.db, b.d).BatteryHistory("AbCd", "2026-10-20T10:00:00Z")
+		got, err := NewReader(b.db).BatteryHistory("AbCd", "2026-10-20T10:00:00Z")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -199,7 +199,7 @@ func TestBatteryHistory(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
-		if got, err := NewReader(b.db, b.d).BatteryHistory("", ""); err != nil || got != nil {
+		if got, err := NewReader(b.db).BatteryHistory("", ""); err != nil || got != nil {
 			t.Fatalf("empty pubkey: got %v, %v", got, err)
 		}
 	})
@@ -223,7 +223,7 @@ func TestPrune(t *testing.T) {
 		if n != 2 || tagged != 1 {
 			t.Fatalf("pruned %d rows through %d execs, want 2 through 1", n, tagged)
 		}
-		left, _ := NewReader(b.db, b.d).Series("AA", "", "", "")
+		left, _ := NewReader(b.db).Series("AA", "", "", "")
 		if len(left) != 1 || left[0].Timestamp != "2026-10-03T00:00:00Z" {
 			t.Fatalf("left %+v", left)
 		}

@@ -66,11 +66,11 @@ func indexedMatchesLike(t *testing.T, toks map[string]bool) {
 		t.Fatal(err)
 	}
 
-	if err := dbschema.EnsureObservationHopsSchema(db.conn, db.dialect, nil); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(db.conn, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The backfill's chunk function over all rows, then claim full coverage.
-	if _, err := dbschema.IndexObservationHops(db.conn, db.dialect, 0, math.MaxInt64); err != nil {
+	if _, err := dbschema.IndexObservationHops(db.conn, 0, math.MaxInt64); err != nil {
 		t.Fatal(err)
 	}
 	if srv.reachHopIndexCovers(context.Background(), 500) {
@@ -108,7 +108,7 @@ func TestScanReachRows_IndexRemovedMidRequestFallsBackToLike(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dbschema.EnsureObservationHopsSchema(db.conn, db.dialect, nil); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(db.conn, nil); err != nil {
 		t.Fatal(err)
 	}
 	mustExecDB(t, db, `UPDATE observation_hops_coverage SET since = 0`)
@@ -140,7 +140,7 @@ func TestScanReachRows_IndexRemovedMidRequestFallsBackToLike(t *testing.T) {
 func TestScanReachRows_PartialCoverageFallsBackToLike(t *testing.T) {
 	db := newHopIndexedTestDB(t)
 	srv := &Server{db: db}
-	if err := dbschema.EnsureObservationHopsSchema(db.conn, db.dialect, nil); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(db.conn, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Index is empty (backfill not run) and since = now: a correct reader must

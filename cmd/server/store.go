@@ -941,11 +941,11 @@ func (s *PacketStore) Load() error {
 	loadSQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
 			t.payload_type, t.payload_version, t.decoded_json,
 			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex,
+			o.snr, o.rssi, o.score, o.path_json, ` + epochISO("o.timestamp") + `, o.raw_hex,
 				o.resolved_path, t.scope_name
 		FROM transmissions t
 		LEFT JOIN observations o ON o.transmission_id = t.id
-		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx` + filterClause + `
+		LEFT JOIN observers obs ON obs.idx = o.observer_idx` + filterClause + `
 		ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
 	// Relay-hop fallback inputs. When resolved_path is empty (always, on
@@ -1205,11 +1205,11 @@ func (s *PacketStore) loadChunk(from, to time.Time) error {
 	chunkSQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
 			t.payload_type, t.payload_version, t.decoded_json,
 			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex,
+			o.snr, o.rssi, o.score, o.path_json, ` + epochISO("o.timestamp") + `, o.raw_hex,
 				o.resolved_path, t.scope_name
 		FROM transmissions t
 		LEFT JOIN observations o ON o.transmission_id = t.id
-		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		LEFT JOIN observers obs ON obs.idx = o.observer_idx
 			WHERE t.last_seen >= ? AND t.last_seen < ?
 		ORDER BY t.first_seen ASC, t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
@@ -2879,10 +2879,10 @@ func (s *PacketStore) IngestNewFromDB(sinceID, limit int) ([]map[string]interfac
 	querySQL := `SELECT t.id, t.raw_hex, t.hash, t.first_seen, t.route_type,
 			t.payload_type, t.payload_version, t.decoded_json,
 			o.id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex, t.scope_name
+			o.snr, o.rssi, o.score, o.path_json, ` + epochISO("o.timestamp") + `, o.raw_hex, t.scope_name
 		FROM transmissions t
 		LEFT JOIN observations o ON o.transmission_id = t.id
-		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		LEFT JOIN observers obs ON obs.idx = o.observer_idx
 		WHERE t.id > ?
 		ORDER BY t.id ASC, o.timestamp DESC, ` + s.db.observationTieOrder("o")
 
@@ -3258,9 +3258,9 @@ func (s *PacketStore) IngestNewObservations(sinceObsID, limit int) []map[string]
 	}
 
 	querySQL := `SELECT o.id, o.transmission_id, obs.id, obs.name, COALESCE(obs.iata, ''), o.direction,
-			o.snr, o.rssi, o.score, o.path_json, ` + s.db.dialect.EpochISO("o.timestamp") + `, o.raw_hex
+			o.snr, o.rssi, o.score, o.path_json, ` + epochISO("o.timestamp") + `, o.raw_hex
 		FROM observations o
-		LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+		LEFT JOIN observers obs ON obs.idx = o.observer_idx
 		WHERE o.id > ?
 		ORDER BY o.id ASC
 		LIMIT ?`
@@ -9716,7 +9716,7 @@ func (s *PacketStore) bulkHealthNodes(limit int, regionFilter bool, areaNodes ma
 	if filtered {
 		queryLimit = 10000
 	}
-	rows, err := s.db.conn.Query(nodestore.RecentlySeen(s.db.dialect), queryLimit)
+	rows, err := s.db.conn.Query(nodestore.RecentlySeen, queryLimit)
 	if err != nil {
 		return nil, err
 	}

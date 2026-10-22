@@ -39,14 +39,14 @@ func heardKeys(rows []clientrx.CoverageRow) []string {
 
 func TestRxInsertIsIdempotent(t *testing.T) {
 	eachRxBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		r := rec("aa", "abcd", 36.1, -95.9, "2026-10-20T10:00:00Z")
 		r.SNR, r.RSSI = fp(7.5), ip(-90)
 		insertRecs(t, w, r)
 		if ins, err := w.InsertReception(r); err != nil || ins {
 			t.Fatalf("second insert: inserted=%v err=%v; want false, nil", ins, err)
 		}
-		got, err := clientrx.NewReader(b.db, b.d).Coverage(clientrx.Filter{BBox: clientrx.BBox{MinLat: 36, MinLon: -96, MaxLat: 37, MaxLon: -95}})
+		got, err := clientrx.NewReader(b.db).Coverage(clientrx.Filter{BBox: clientrx.BBox{MinLat: 36, MinLon: -96, MaxLat: 37, MaxLon: -95}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,13 +59,13 @@ func TestRxInsertIsIdempotent(t *testing.T) {
 
 func TestRxCoverageFilters(t *testing.T) {
 	eachRxBackend(t, func(t *testing.T, b backend) {
-		insertRecs(t, clientrx.NewWriter(b.db, b.d),
+		insertRecs(t, clientrx.NewWriter(b.db),
 			rec("aa", "ABCD", 36.1, -95.9, "2026-10-20T10:00:00Z"), // stored uppercase, read back lowercase
 			rec("aa", "ef01", 36.2, -95.8, "2026-10-20T11:00:00Z"),
 			rec("bb", "abcd", 36.3, -95.7, "2026-10-20T12:00:00Z"),
 			rec("bb", "abcd", 40.0, -90.0, "2026-10-20T13:00:00Z"), // outside the bbox
 		)
-		r := clientrx.NewReader(b.db, b.d)
+		r := clientrx.NewReader(b.db)
 		box := clientrx.BBox{MinLat: 36, MinLon: -96, MaxLat: 37, MaxLon: -95}
 		cases := []struct {
 			name string
@@ -101,7 +101,7 @@ func TestRxCoverageFilters(t *testing.T) {
 
 func TestRxLeaderboardScan(t *testing.T) {
 	eachRxBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		insertRecs(t, w,
 			rec("aa", "k1", 1, 1, "2026-10-20T10:00:00Z"),
 			rec("bb", "k2", 2, 2, "2026-10-20T11:00:00Z"),
@@ -110,7 +110,7 @@ func TestRxLeaderboardScan(t *testing.T) {
 		)
 		// aa: advertised name wins; bb: empty node name falls back to the
 		// self-reported one; cc: no name anywhere.
-		if _, err := b.db.Exec(b.d.Rebind(`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`), "aa", "Node A", "bb", ""); err != nil {
+		if _, err := b.db.Exec(`INSERT INTO nodes (public_key, name) VALUES (?, ?), (?, ?)`, "aa", "Node A", "bb", ""); err != nil {
 			t.Fatal(err)
 		}
 		for _, o := range [][2]string{{"aa", "self A"}, {"bb", "self B"}} {
@@ -118,7 +118,7 @@ func TestRxLeaderboardScan(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		r := clientrx.NewReader(b.db, b.d)
+		r := clientrx.NewReader(b.db)
 		var got []clientrx.LeaderRow
 		err := r.ForEachLeaderRow(context.Background(), "2026-10-20T10:00:00Z", 10, func(lr clientrx.LeaderRow) error {
 			got = append(got, lr)
@@ -153,7 +153,7 @@ func TestRxLeaderboardScan(t *testing.T) {
 
 func TestRxUpsertObserverAndPrune(t *testing.T) {
 	eachRxBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		if err := w.UpsertObserver("aa", "old", "2026-10-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}

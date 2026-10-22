@@ -4,20 +4,16 @@
 // watermark, the server's loads) stay with their callers (D17).
 package neighborstore
 
-import "github.com/meshcore-analyzer/store/dialect"
-
 // UpsertEdgeSQL records one sighting of an edge: a new edge starts at count
 // 1, a known one counts up and keeps the later last_seen. Arguments: node_a,
 // node_b, last_seen. The stored row's columns are qualified (Postgres finds
 // them ambiguous bare). GREATEST skips a NULL stored last_seen, which no edge
 // written here has.
-func UpsertEdgeSQL(d dialect.Dialect) string {
-	return `INSERT INTO neighbor_edges (node_a, node_b, count, last_seen)
-		VALUES (?, ?, 1, ?)
-		ON CONFLICT(node_a, node_b) DO UPDATE SET
-		  count = neighbor_edges.count + 1,
-		  last_seen = GREATEST(neighbor_edges.last_seen, excluded.last_seen)`
-}
+const UpsertEdgeSQL = `INSERT INTO neighbor_edges (node_a, node_b, count, last_seen)
+	VALUES (?, ?, 1, ?)
+	ON CONFLICT(node_a, node_b) DO UPDATE SET
+	  count = neighbor_edges.count + 1,
+	  last_seen = GREATEST(neighbor_edges.last_seen, excluded.last_seen)`
 
 // PostgresDDL creates neighbor_edges.
 const PostgresDDL = `

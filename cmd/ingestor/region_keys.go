@@ -106,7 +106,7 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		}
 	}
 
-	reports, err := nodestore.NewReader(s.db, s.dialect).ConfiguredScopes()
+	reports, err := nodestore.NewReader(s.db).ConfiguredScopes()
 	if err != nil {
 		return nil, fmt.Errorf("declared regions from configured_scope: %w", err)
 	}
@@ -114,7 +114,7 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		count(r.Scope, r.ReportedAt)
 	}
 
-	latest, err := declregions.NewReader(s.db, s.dialect).LatestPerTarget()
+	latest, err := declregions.NewReader(s.db).LatestPerTarget()
 	if err != nil {
 		return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
 	}

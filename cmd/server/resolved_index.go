@@ -159,7 +159,7 @@ func (s *PacketStore) confirmResolvedPathContains(txID int, pubkey string) bool 
 	needle := `"` + strings.ToLower(pubkey) + `"`
 	var count int
 	err := s.db.conn.QueryRow(
-		`SELECT COUNT(*) FROM observations WHERE transmission_id = ? AND `+s.db.dialect.Contains("LOWER(resolved_path)"),
+		`SELECT COUNT(*) FROM observations WHERE transmission_id = ? AND strpos(LOWER(resolved_path), ?) > 0`,
 		txID, needle,
 	).Scan(&count)
 	if err != nil {

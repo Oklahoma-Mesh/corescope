@@ -3,7 +3,7 @@
 //
 // An observer is a station that reports the packets it hears. Observations
 // point at their observer by an integer key, the identity column idx (D9).
-// Key returns it, and dialect.ObserverKey renders the column in joins.
+// Key returns it; joins match observations.observer_idx to observers.idx.
 //
 // The server's observer reads are plain (counts, id lists, IATA filters) and
 // stay at their call sites (D17); only cmd/ingestor writes (#1283).
@@ -11,8 +11,6 @@ package observerstore
 
 import (
 	"database/sql"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Meta is an observer's self-reported metadata. Each field is nil when not
@@ -30,16 +28,29 @@ type Meta struct {
 // parameter"), so it is cast.
 const relayIsNull = "CAST(? AS INTEGER) IS NULL"
 
+// Execer runs one statement. The ingestor passes its instrumented exec so
+// writer-lock timing still shows up on /api/perf (#1340); *sql.DB and *sql.Tx
+// are Execers too.
+type Execer interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+// ExecFunc adapts a function to Execer.
+type ExecFunc func(query string, args ...interface{}) (sql.Result, error)
+
+func (f ExecFunc) Exec(query string, args ...interface{}) (sql.Result, error) {
+	return f(query, args...)
+}
+
 // Writer runs the observer writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db                 *sql.DB
-	d                  dialect.Dialect
 	upsert, key, touch *sql.Stmt
 }
 
 // NewWriter prepares the statements the ingest path runs per message.
-func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
-	w := &Writer{db: db, d: d}
+func NewWriter(db *sql.DB) (*Writer, error) {
+	w := &Writer{db: db}
 	// See nodestore: no LEAST/GREATEST argument here can be NULL.
 	minmax := func(col string) string {
 		return "GREATEST(LEAST(COALESCE(observers." + col + ", ''), ?), ?)"
@@ -50,7 +61,7 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 			return nil
 		}
 		var st *sql.Stmt
-		st, err = db.Prepare(d.Rebind(q))
+		st, err = db.Prepare(q)
 		return st
 	}
 	w.upsert = prep(`
@@ -70,12 +81,12 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 			noise_floor = COALESCE(?, observers.noise_floor),
 			can_relay = COALESCE(?, observers.can_relay),
 			can_relay_seen = CASE WHEN ` + relayIsNull + ` THEN observers.can_relay_seen ELSE 1 END`)
-	w.key = prep("SELECT " + d.ObserverKey("observers") + " FROM observers WHERE id = ?")
+	w.key = prep("SELECT observers.idx FROM observers WHERE id = ?")
 	w.touch = prep(`
 		UPDATE observers SET
 			last_seen      = ` + minmax("last_seen") + `,
 			last_packet_at = ` + minmax("last_packet_at") + `
-		WHERE ` + d.ObserverKey("observers") + ` = ?`)
+		WHERE observers.idx = ?`)
 	if err != nil {
 		w.Close()
 		return nil, err
@@ -107,7 +118,7 @@ func (w *Writer) Upsert(id, name, iata, lastSeen, ingestNow string, m Meta) erro
 // UpdateRetained applies a retained status message's metadata to an existing
 // observer only: no insert, no last_seen, no packet_count, no reactivation.
 func (w *Writer) UpdateRetained(id, name, iata string, m Meta) error {
-	_, err := w.db.Exec(w.d.Rebind(`
+	_, err := w.db.Exec(`
 		UPDATE observers SET
 			name = COALESCE(?, name),
 			iata = COALESCE(?, iata),
@@ -120,7 +131,7 @@ func (w *Writer) UpdateRetained(id, name, iata string, m Meta) error {
 			noise_floor = COALESCE(?, noise_floor),
 			can_relay = COALESCE(?, can_relay),
 			can_relay_seen = CASE WHEN `+relayIsNull+` THEN can_relay_seen ELSE 1 END
-		WHERE id = ?`),
+		WHERE id = ?`,
 		name, iata, m.Model, m.Firmware, m.ClientVersion, m.Radio,
 		m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay, id)
 	return err
@@ -128,7 +139,7 @@ func (w *Writer) UpdateRetained(id, name, iata string, m Meta) error {
 
 // Reactivate clears the inactive flag on an observer heard live again.
 func (w *Writer) Reactivate(id string) error {
-	_, err := w.db.Exec(w.d.Rebind(`UPDATE observers SET inactive = 0 WHERE id = ? AND inactive = 1`), id)
+	_, err := w.db.Exec(`UPDATE observers SET inactive = 0 WHERE id = ? AND inactive = 1`, id)
 	return err
 }
 
@@ -149,8 +160,8 @@ func (w *Writer) Touch(key int64, ingestNow string) error {
 // MarkStaleInactive flags observers not seen since cutoff as inactive and,
 // if any were flagged, deletes the metrics of every inactive observer.
 // Returns the observers flagged.
-func (w *Writer) MarkStaleInactive(ex dialect.Execer, cutoff string) (int64, error) {
-	res, err := ex.Exec(w.d.Rebind(`UPDATE observers SET inactive = 1 WHERE last_seen < ? AND (inactive IS NULL OR inactive = 0)`), cutoff)
+func (w *Writer) MarkStaleInactive(ex Execer, cutoff string) (int64, error) {
+	res, err := ex.Exec(`UPDATE observers SET inactive = 1 WHERE last_seen < ? AND (inactive IS NULL OR inactive = 0)`, cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -164,14 +175,14 @@ func (w *Writer) MarkStaleInactive(ex dialect.Execer, cutoff string) (int64, err
 // Purge deletes inactive observers not seen since cutoff that nothing refers
 // to any more: no observation, metric or dropped packet. Returns the rows
 // deleted.
-func (w *Writer) Purge(ex dialect.Execer, cutoff string) (int64, error) {
-	res, err := ex.Exec(w.d.Rebind(`
+func (w *Writer) Purge(ex Execer, cutoff string) (int64, error) {
+	res, err := ex.Exec(`
 		DELETE FROM observers
 		WHERE inactive = 1
 		  AND last_seen < ?
-		  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.observer_idx = `+w.d.ObserverKey("observers")+`)
+		  AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.observer_idx = observers.idx)
 		  AND NOT EXISTS (SELECT 1 FROM observer_metrics m WHERE m.observer_id = observers.id)
-		  AND NOT EXISTS (SELECT 1 FROM dropped_packets d WHERE d.observer_id = observers.id)`), cutoff)
+		  AND NOT EXISTS (SELECT 1 FROM dropped_packets d WHERE d.observer_id = observers.id)`, cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -182,7 +193,7 @@ func (w *Writer) Purge(ex dialect.Execer, cutoff string) (int64, error) {
 // needed) and counts such events over a rolling 24 h: the count restarts at 1
 // when the previous event is older than windowStart.
 func (w *Writer) RecordNaiveSkew(id string, deltaSec int64, now, windowStart string) error {
-	_, err := w.db.Exec(w.d.Rebind(`
+	_, err := w.db.Exec(`
 		INSERT INTO observers (id, clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at)
 		VALUES (?, ?, 1, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -192,7 +203,7 @@ func (w *Writer) RecordNaiveSkew(id string, deltaSec int64, now, windowStart str
 				WHEN observers.clock_last_naive_at IS NULL OR observers.clock_last_naive_at < ?
 					THEN 1
 				ELSE COALESCE(observers.clock_skew_count_24h, 0) + 1
-			END`), id, deltaSec, now, windowStart)
+			END`, id, deltaSec, now, windowStart)
 	return err
 }
 

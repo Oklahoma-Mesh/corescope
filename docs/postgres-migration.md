@@ -366,8 +366,9 @@ drops SQLite entirely, so what is tested on dev is what prod will run:
 - M5 SQLite is deleted: dialect branches, SQLite DDL, `PRAGMA`/WAL/`VACUUM`
   upkeep, `cmd/migrate`, the file handoffs and `dbPath`; no cgo. Only
   `cmd/topostgres` keeps a SQLite reader (pure Go), for the prod cutover.
-  *Done.* The `dialect` package and the dialect parameters of the store
-  packages remain as always-Postgres no-ops; removing them is mechanical.
+  *Done.* The `dialect` package and its parameters were then removed (M6):
+  the SQL is written for Postgres, and `?` placeholders are rewritten by the
+  `pgconn` driver.
 - M6 docs, and the repository cleaned of the upstream project's Docker,
   compose, GitHub and planning files; the image becomes a lean Kubernetes
   image and dev runs the server and the ingestor as separate Deployments.

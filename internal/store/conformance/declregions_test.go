@@ -26,7 +26,7 @@ func insertDecls(t *testing.T, w *declregions.Writer, ds ...*declregions.Declare
 
 func TestDeclLatestAndCurrent(t *testing.T) {
 	eachDeclBackend(t, func(t *testing.T, b backend) {
-		w := declregions.NewWriter(b.db, b.d)
+		w := declregions.NewWriter(b.db)
 		late := decl("t1", "rxA", "2026-10-20T10:00:00.000Z", "old")
 		late.IngestedAt = "2026-10-25T00:00:00.000Z" // arrived last, observed first: must not win
 		fresh := decl("t1", "rxB", "2026-10-21T10:00:00.000Z", "a,b")
@@ -38,7 +38,7 @@ func TestDeclLatestAndCurrent(t *testing.T) {
 		if ins, err := w.Insert(decl("t1", "rxB", "2026-10-21T10:00:00.000Z", "dup")); err != nil || ins {
 			t.Fatalf("duplicate: inserted=%v err=%v", ins, err)
 		}
-		r := declregions.NewReader(b.db, b.d)
+		r := declregions.NewReader(b.db)
 
 		latest, err := r.LatestPerTarget()
 		if err != nil {
@@ -67,12 +67,12 @@ func TestDeclLatestAndCurrent(t *testing.T) {
 
 func TestDeclPrune(t *testing.T) {
 	eachDeclBackend(t, func(t *testing.T, b backend) {
-		w := declregions.NewWriter(b.db, b.d)
+		w := declregions.NewWriter(b.db)
 		insertDecls(t, w, decl("t1", "rx", "2026-10-01T00:00:00.000Z", "x"), decl("t1", "rx", "2026-10-20T00:00:00.000Z", "y"))
 		if n, err := w.Prune("2026-10-10T00:00:00.000Z"); err != nil || n != 1 {
 			t.Fatalf("prune: %d, %v", n, err)
 		}
-		if l, _ := declregions.NewReader(b.db, b.d).LatestPerTarget(); len(l) != 1 || l[0].RegionsCSV != "y" {
+		if l, _ := declregions.NewReader(b.db).LatestPerTarget(); len(l) != 1 || l[0].RegionsCSV != "y" {
 			t.Fatalf("after prune: %+v", l)
 		}
 	})

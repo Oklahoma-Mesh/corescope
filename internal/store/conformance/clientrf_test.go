@@ -31,7 +31,7 @@ func insertSamples(t *testing.T, w *clientrx.Writer, ss ...*clientrx.RfSample) {
 
 func TestRfSamplesNoiseAndTrack(t *testing.T) {
 	eachRfBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		insertSamples(t, w,
 			sample("aa", "2026-10-20T10:00:00.000Z", 1, false, 100, ip(-110), nil),
 			sample("aa", "2026-10-20T11:00:00.000Z", 2, true, 200, ip(-100), nil),  // stationary
@@ -41,7 +41,7 @@ func TestRfSamplesNoiseAndTrack(t *testing.T) {
 		if ins, err := w.InsertRfSample(sample("aa", "2026-10-20T10:00:00.000Z", 1, false, 100, nil, nil)); err != nil || ins {
 			t.Fatalf("duplicate insert: inserted=%v err=%v", ins, err)
 		}
-		r := clientrx.NewReader(b.db, b.d)
+		r := clientrx.NewReader(b.db)
 		box := clientrx.BBox{MinLat: 0, MinLon: 0, MaxLat: 10, MaxLon: 10}
 
 		noise, err := r.NoiseRows("", box)
@@ -77,7 +77,7 @@ func sortNoise(rows []clientrx.NoiseRow) []clientrx.NoiseRow {
 
 func TestRfWindowCarriesPreviousSample(t *testing.T) {
 	eachRfBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		insertSamples(t, w,
 			sample("aa", "2026-10-20T10:00:00.000Z", 1, false, 100, nil, i64(10)),
 			sample("aa", "2026-10-20T10:05:00.000Z", 1, true, 400, nil, i64(25)),
@@ -85,7 +85,7 @@ func TestRfWindowCarriesPreviousSample(t *testing.T) {
 			sample("zz", "2026-10-20T10:02:00.000Z", 1, false, 999, nil, i64(1)), // another radio
 			sample("aa", "2026-10-20T11:00:00.000Z", 1, false, 60, nil, i64(1)),  // outside [from, to)
 		)
-		rows, err := clientrx.NewReader(b.db, b.d).RfWindow("aa", "2026-10-20T10:00:00.000Z", "2026-10-20T11:00:00.000Z", nil)
+		rows, err := clientrx.NewReader(b.db).RfWindow("aa", "2026-10-20T10:00:00.000Z", "2026-10-20T11:00:00.000Z", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +114,7 @@ func fmtWindow(rows []clientrx.RfWindowRow) string {
 
 func TestRxObservationsInsertAndPrune(t *testing.T) {
 	eachRfBackend(t, func(t *testing.T, b backend) {
-		w := clientrx.NewWriter(b.db, b.d)
+		w := clientrx.NewWriter(b.db)
 		obs := func(rx, hash, at string, fwd *string) *clientrx.RxObservation {
 			return &clientrx.RxObservation{RxPubkey: rx, RxAt: at, IngestedAt: at, PktHash: hash,
 				RouteType: 1, PayloadType: 5, HashSize: 1, HopCount: 2, Forwarder: fwd, Lat: 1, Lon: 2}

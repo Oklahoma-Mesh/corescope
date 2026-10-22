@@ -6,27 +6,21 @@
 // give the "newest name" queries their explicit tie-breaks (D18).
 package clientnames
 
-import "github.com/meshcore-analyzer/store/dialect"
-
 // NewestName is the name of the newest observation in a query over
 // client_node_names aliased c, grouped by c.target, that also selects
 // MAX(c.observed_at). On ties it takes the lowest id.
-func NewestName(d dialect.Dialect) string {
-	return "(array_agg(c.name ORDER BY c.observed_at DESC, c.id))[1]"
-}
+const NewestName = "(array_agg(c.name ORDER BY c.observed_at DESC, c.id))[1]"
 
 // GroupOrder is the ORDER BY a query grouped by c.target needs before a
 // LIMIT, so it keeps the first targets in target order.
-func GroupOrder(d dialect.Dialect) string { return " ORDER BY c.target" }
+const GroupOrder = " ORDER BY c.target"
 
 // CurrentSQL returns the newest observation of one target, the argument; on
 // ties the highest id.
-func CurrentSQL(d dialect.Dialect) string {
-	return `SELECT target, rx_pubkey, observed_at, ingested_at, name, lat, lon, pos_acc_m, repeater_clock
-		FROM client_node_names
-		WHERE target = ?
-		ORDER BY observed_at DESC, id DESC LIMIT 1`
-}
+const CurrentSQL = `SELECT target, rx_pubkey, observed_at, ingested_at, name, lat, lon, pos_acc_m, repeater_clock
+	FROM client_node_names
+	WHERE target = ?
+	ORDER BY observed_at DESC, id DESC LIMIT 1`
 
 // PostgresDDL creates client_node_names.
 const PostgresDDL = `

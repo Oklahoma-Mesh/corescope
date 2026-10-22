@@ -20,10 +20,6 @@ const PostgresSchema = "users"
 
 var schemaName = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
-// OnPostgres reports whether the store is in Postgres: always, now that
-// accounts have no other home.
-func (s *Store) OnPostgres() bool { return true }
-
 // OpenPostgres opens the account store in the given schema of a Postgres
 // database, creating the schema and its tables if needed. The connection's
 // search_path is that schema alone, so this store cannot reach the

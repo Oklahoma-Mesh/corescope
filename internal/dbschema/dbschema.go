@@ -5,7 +5,7 @@
 // the expected shape and refuses to start otherwise.
 //
 // The ingestor creates the tables (migrate.PostgresSchema) when it opens the
-// database. AssertReadyDialect runs from the server at startup and returns an
+// database. AssertReady runs from the server at startup and returns an
 // error listing every missing column/table.
 package dbschema
 
@@ -14,27 +14,32 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Logger is the minimal logging surface used by EnsureObservationHopsSchema.
 // cmd/ingestor satisfies it with the stdlib `log` package's Printf.
 type Logger func(format string, args ...interface{})
 
-// AssertReadyDialect verifies the schema is in the expected shape. The server
+// TableExistsSQL is a query with one placeholder, a table name, returning a
+// row when that table exists in the current schema.
+const TableExistsSQL = "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?"
+
+// columnNamesSQL is a query with one placeholder, a table name, returning the
+// name of each of its columns; no rows when the table does not exist.
+const columnNamesSQL = "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?"
+
+// AssertReady verifies the schema is in the expected shape. The server
 // calls this at startup; if it returns non-nil, the server MUST fatal-log and
 // exit. The ingestor creates the whole schema at once (D16), so a miss means
-// the ingestor has not run against this database yet. d is always
-// dialect.Postgres.
-func AssertReadyDialect(ro *sql.DB, d dialect.Dialect) error {
+// the ingestor has not run against this database yet.
+func AssertReady(ro *sql.DB) error {
 	var missing []string
 
 	columns := map[string]map[string]bool{}
 	mustCol := func(table, col string) {
 		cols, ok := columns[table]
 		if !ok {
-			rows, err := ro.Query(d.ColumnNames(), table)
+			rows, err := ro.Query(columnNamesSQL, table)
 			if err != nil {
 				missing = append(missing, fmt.Sprintf("%s.%s (probe error: %v)", table, col, err))
 				return
@@ -60,7 +65,7 @@ func AssertReadyDialect(ro *sql.DB, d dialect.Dialect) error {
 	}
 	mustTable := func(name string) {
 		var n int
-		err := ro.QueryRow(d.TableExists(), name).Scan(&n)
+		err := ro.QueryRow(TableExistsSQL, name).Scan(&n)
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = append(missing, "table:"+name)
 		} else if err != nil {

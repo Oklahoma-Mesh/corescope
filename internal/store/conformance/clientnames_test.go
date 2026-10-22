@@ -23,9 +23,9 @@ func TestClientNamesNewestAndTies(t *testing.T) {
 	eachBackend(t, clientnames.PostgresDDL+clientNamesRows, func(t *testing.T, b backend) {
 		// Grouped, as lookupPrefixes asks: two targets of the range, each
 		// with the name of its newest observation.
-		q := `SELECT c.target, ` + clientnames.NewestName(b.d) + `, MAX(c.observed_at) FROM client_node_names c
-			WHERE c.target >= ? AND c.target < ? GROUP BY c.target` + clientnames.GroupOrder(b.d) + ` LIMIT 2`
-		rows, err := b.db.Query(b.d.Rebind(q), "aa", "ab")
+		q := `SELECT c.target, ` + clientnames.NewestName + `, MAX(c.observed_at) FROM client_node_names c
+			WHERE c.target >= ? AND c.target < ? GROUP BY c.target` + clientnames.GroupOrder + ` LIMIT 2`
+		rows, err := b.db.Query(q, "aa", "ab")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func TestClientNamesNewestAndTies(t *testing.T) {
 		var acc sql.NullFloat64
 		var lon sql.NullFloat64
 		var clk sql.NullInt64
-		if err := b.db.QueryRow(b.d.Rebind(clientnames.CurrentSQL(b.d)), "aa01").
+		if err := b.db.QueryRow(clientnames.CurrentSQL, "aa01").
 			Scan(&tg, &rx, &obs, &ing, &name, &lat, &lon, &acc, &clk); err != nil {
 			t.Fatal(err)
 		}

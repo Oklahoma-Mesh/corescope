@@ -11,8 +11,6 @@ import (
 	"database/sql"
 	"strings"
 	"time"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // storedTimestamp is the layout dropped_at is stored in.
@@ -57,10 +55,9 @@ type Row struct {
 // Reader runs the read-only queries. It holds no state of its own.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // List returns up to limit dropped packets, newest first, optionally only
 // those seen by observerID and/or attributed to nodePubkey. Packets dropped in
@@ -83,7 +80,7 @@ func (r *Reader) List(limit int, observerID, nodePubkey string) ([]Row, error) {
 	q += " ORDER BY dropped_at DESC, id DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := r.db.Query(r.d.Rebind(q), args...)
+	rows, err := r.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -110,15 +107,14 @@ func (r *Reader) Count() (int64, error) {
 // Writer runs the writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewWriter(db *sql.DB, d dialect.Dialect) *Writer { return &Writer{db: db, d: d} }
+func NewWriter(db *sql.DB) *Writer { return &Writer{db: db} }
 
 // Insert records a dropped packet; dropped_at takes the database's default.
 func (w *Writer) Insert(p Packet) error {
-	_, err := w.db.Exec(w.d.Rebind(
-		`INSERT INTO dropped_packets (hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+	_, err := w.db.Exec(
+		`INSERT INTO dropped_packets (hash, raw_hex, reason, observer_id, observer_name, node_pubkey, node_name) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		p.Hash, p.RawHex, p.Reason, p.ObserverID, p.ObserverName, p.NodePubKey, p.NodeName)
 	return err
 }
@@ -131,7 +127,7 @@ func (w *Writer) Insert(p Packet) error {
 // from that day goes regardless of its time: up to a day early. Kept as is;
 // see docs/postgres-migration.md.
 func (w *Writer) Prune(cutoff string) (int64, error) {
-	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM dropped_packets WHERE dropped_at < ?`), cutoff)
+	res, err := w.db.Exec(`DELETE FROM dropped_packets WHERE dropped_at < ?`, cutoff)
 	if err != nil {
 		return 0, err
 	}

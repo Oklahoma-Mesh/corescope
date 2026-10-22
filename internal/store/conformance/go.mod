@@ -7,6 +7,7 @@ go 1.25.0
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
+	github.com/meshcore-analyzer/pgconn v0.0.0
 	github.com/meshcore-analyzer/store v0.0.0
 )
 
@@ -18,4 +19,7 @@ require (
 	golang.org/x/text v0.29.0 // indirect
 )
 
-replace github.com/meshcore-analyzer/store => ../
+replace (
+	github.com/meshcore-analyzer/pgconn => ../../pgconn
+	github.com/meshcore-analyzer/store => ../
+)

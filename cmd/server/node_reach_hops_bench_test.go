@@ -33,7 +33,7 @@ func BenchmarkScanReachRows(b *testing.B) {
 	}
 	// The hop schema goes in first, with coverage from 0, so its triggers
 	// index every row as it is written, as a finished backfill would have.
-	if err := dbschema.EnsureObservationHopsSchema(conn, db.dialect, nil); err != nil {
+	if err := dbschema.EnsureObservationHopsSchema(conn, nil); err != nil {
 		b.Fatal(err)
 	}
 	if _, err := conn.Exec(`UPDATE observation_hops_coverage SET since = 0`); err != nil {

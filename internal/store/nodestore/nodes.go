@@ -14,8 +14,6 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Columns lists the node columns in table order. nodes and inactive_nodes
@@ -36,13 +34,12 @@ type Upsert struct {
 // Writer runs the node writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db                               *sql.DB
-	d                                dialect.Dialect
 	upsert, touch, advert, telemetry *sql.Stmt
 }
 
 // NewWriter prepares the statements the ingest path runs on every packet.
-func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
-	w := &Writer{db: db, d: d}
+func NewWriter(db *sql.DB) (*Writer, error) {
+	w := &Writer{db: db}
 	// LEAST/GREATEST skip NULL arguments, and none of these can be NULL: the
 	// stored value is COALESCEd and both parameters are always set.
 	lastSeen := "GREATEST(LEAST(COALESCE(nodes.last_seen, ''), ?), ?)"
@@ -52,7 +49,7 @@ func NewWriter(db *sql.DB, d dialect.Dialect) (*Writer, error) {
 			return nil
 		}
 		var st *sql.Stmt
-		st, err = db.Prepare(d.Rebind(q))
+		st, err = db.Prepare(q)
 		return st
 	}
 	w.upsert = prep(`
@@ -128,7 +125,7 @@ func (w *Writer) UpdateTelemetry(pubKey string, batteryMv *int, temperatureC *fl
 
 // MarkForeign flags a node whose advert placed it outside the geofilter (#730).
 func (w *Writer) MarkForeign(pubKey string) error {
-	_, err := w.db.Exec(w.d.Rebind(`UPDATE nodes SET foreign_advert = 1 WHERE public_key = ?`), pubKey)
+	_, err := w.db.Exec(`UPDATE nodes SET foreign_advert = 1 WHERE public_key = ?`, pubKey)
 	return err
 }
 
@@ -137,14 +134,14 @@ func (w *Writer) MarkForeign(pubKey string) error {
 // stored is not rewritten.
 func (w *Writer) SetDefaultScope(pubKey, scope string) error {
 	var cur sql.NullString
-	if w.db.QueryRow(w.d.Rebind(`SELECT default_scope FROM nodes WHERE public_key = ?`), pubKey).Scan(&cur) == nil &&
+	if w.db.QueryRow(`SELECT default_scope FROM nodes WHERE public_key = ?`, pubKey).Scan(&cur) == nil &&
 		cur.Valid && cur.String == scope {
 		return nil
 	}
-	if _, err := w.db.Exec(w.d.Rebind(`UPDATE nodes SET default_scope = ? WHERE public_key = ?`), scope, pubKey); err != nil {
+	if _, err := w.db.Exec(`UPDATE nodes SET default_scope = ? WHERE public_key = ?`, scope, pubKey); err != nil {
 		return err
 	}
-	_, err := w.db.Exec(w.d.Rebind(`UPDATE inactive_nodes SET default_scope = ? WHERE public_key = ?`), scope, pubKey)
+	_, err := w.db.Exec(`UPDATE inactive_nodes SET default_scope = ? WHERE public_key = ?`, scope, pubKey)
 	return err
 }
 
@@ -154,16 +151,16 @@ func (w *Writer) SetDefaultScope(pubKey, scope string) error {
 func (w *Writer) SetConfiguredScope(pubKey, scope, reportedAt string) error {
 	if reportedAt != "" {
 		var curAt sql.NullString
-		if w.db.QueryRow(w.d.Rebind(`SELECT configured_scope_at FROM nodes WHERE public_key = ?`), pubKey).Scan(&curAt) == nil &&
+		if w.db.QueryRow(`SELECT configured_scope_at FROM nodes WHERE public_key = ?`, pubKey).Scan(&curAt) == nil &&
 			curAt.Valid && curAt.String != "" && curAt.String >= reportedAt {
 			return nil
 		}
 	}
-	if _, err := w.db.Exec(w.d.Rebind(`UPDATE nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`),
+	if _, err := w.db.Exec(`UPDATE nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`,
 		scope, reportedAt, pubKey); err != nil {
 		return err
 	}
-	_, err := w.db.Exec(w.d.Rebind(`UPDATE inactive_nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`),
+	_, err := w.db.Exec(`UPDATE inactive_nodes SET configured_scope = ?, configured_scope_at = ? WHERE public_key = ?`,
 		scope, reportedAt, pubKey)
 	return err
 }
@@ -185,10 +182,10 @@ func (w *Writer) MoveStale(cutoff string) (int64, error) {
 		return 0, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(w.d.Rebind(copySQL), cutoff); err != nil {
+	if _, err := tx.Exec(copySQL, cutoff); err != nil {
 		return 0, fmt.Errorf("insert inactive: %w", err)
 	}
-	res, err := tx.Exec(w.d.Rebind(`DELETE FROM nodes WHERE last_seen < ?`), cutoff)
+	res, err := tx.Exec(`DELETE FROM nodes WHERE last_seen < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("delete stale: %w", err)
 	}
@@ -209,7 +206,7 @@ func (w *Writer) DeleteKeys(keys []string) (int64, error) {
 	for i, k := range keys {
 		args[i] = k
 	}
-	res, err := w.db.Exec(w.d.Rebind("DELETE FROM nodes WHERE public_key IN ("+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+")"), args...)
+	res, err := w.db.Exec("DELETE FROM nodes WHERE public_key IN ("+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+")", args...)
 	if err != nil {
 		return 0, err
 	}
@@ -226,14 +223,14 @@ type MultibyteBatch struct {
 func (w *Writer) BeginMultibyte(tx *sql.Tx) (*MultibyteBatch, error) {
 	b := &MultibyteBatch{}
 	var err error
-	if b.active, err = tx.Prepare(w.d.Rebind(`UPDATE nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`)); err != nil {
+	if b.active, err = tx.Prepare(`UPDATE nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`); err != nil {
 		return nil, err
 	}
-	if b.inactive, err = tx.Prepare(w.d.Rebind(`UPDATE inactive_nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`)); err != nil {
+	if b.inactive, err = tx.Prepare(`UPDATE inactive_nodes SET multibyte_sup=?, multibyte_evidence=? WHERE public_key=?`); err != nil {
 		b.Close()
 		return nil, err
 	}
-	if b.probe, err = tx.Prepare(w.d.Rebind(`SELECT 1 FROM nodes WHERE public_key=? LIMIT 1`)); err != nil {
+	if b.probe, err = tx.Prepare(`SELECT 1 FROM nodes WHERE public_key=? LIMIT 1`); err != nil {
 		b.Close()
 		return nil, err
 	}
@@ -269,10 +266,9 @@ func (b *MultibyteBatch) Close() {
 // Reader runs the ingestor's read-only node queries.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // PublicKeys returns every node's public key.
 func (r *Reader) PublicKeys() ([]string, error) {

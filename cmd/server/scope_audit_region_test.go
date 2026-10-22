@@ -158,7 +158,7 @@ func TestScopeAudit_RegionScanKeepsTheTimeIndex(t *testing.T) {
 	if err != nil || clause == "" {
 		t.Fatalf("clause=%q err=%v", clause, err)
 	}
-	plan := explainPlan(t, srv.db.conn, scopeAuditForwarderScanQuery(srv.db.dialect)+clause,
+	plan := explainPlan(t, srv.db.conn, scopeAuditForwarderScanQuery()+clause,
 		append([]interface{}{"2022-04-01T00:00:00Z"}, args...)...)
 	if strings.Contains(plan, "idx_observations_observer_idx") || !strings.Contains(plan, "idx_transmissions_first_seen") {
 		t.Fatalf("the region scan must start from the first_seen window, not the observer index:\n%s", plan)

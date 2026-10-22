@@ -51,7 +51,7 @@ func scopeStatsFixtureDB(tb testing.TB, numTx int) *DB {
 func TestScopeStatsByRegion_UsesFirstSeenIndex(t *testing.T) {
 	db := scopeStatsFixtureDB(t, 40000)
 	since := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
-	rows, err := db.conn.Query("EXPLAIN "+scopeStatsByRegionQuery(db.dialect), since)
+	rows, err := db.conn.Query("EXPLAIN "+scopeStatsByRegionQuery, since)
 	if err != nil {
 		t.Fatal(err)
 	}

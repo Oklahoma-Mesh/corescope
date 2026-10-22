@@ -220,7 +220,7 @@ func (s *Server) computeReportedNodes() (*ReportedNodesResponse, error) {
 	// clientnames.NewestName: the name of the newest observation (same as
 	// lookupPrefixes). Equal newest times keep target order.
 	rows, err := s.db.conn.Query(`
-		SELECT c.target, `+clientnames.NewestName(s.db.dialect)+`, MAX(c.observed_at), COUNT(DISTINCT c.rx_pubkey)
+		SELECT c.target, `+clientnames.NewestName+`, MAX(c.observed_at), COUNT(DISTINCT c.rx_pubkey)
 		FROM client_node_names c
 		WHERE NOT (`+advertised+`) AND `+s.db.clientNameHeard()+`
 		GROUP BY c.target

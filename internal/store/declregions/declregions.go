@@ -10,8 +10,6 @@ package declregions
 import (
 	"database/sql"
 	"fmt"
-
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // Declared is one declared-region observation.
@@ -38,15 +36,9 @@ type Latest struct {
 // Reader runs the read-only queries. It holds no state of its own.
 type Reader struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewReader(db *sql.DB, d dialect.Dialect) *Reader { return &Reader{db: db, d: d} }
-
-// Present reports whether the table exists. It always does: the ingestor
-// creates the whole schema at once (migrate.PostgresSchema, D16), so there
-// is no database without it. Kept until its callers drop the probe.
-func (r *Reader) Present() bool { return true }
+func NewReader(db *sql.DB) *Reader { return &Reader{db: db} }
 
 // LatestPerTarget returns each target's most recent declaration. Two
 // declarations at the same observed_at resolve to the first-inserted one
@@ -84,11 +76,11 @@ func (r *Reader) LatestPerTarget() ([]Latest, error) {
 func (r *Reader) Current(target string) (*Declared, error) {
 	var o Declared
 	var truncated int
-	err := r.db.QueryRow(r.d.Rebind(`
+	err := r.db.QueryRow(`
 		SELECT target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock
 		FROM node_declared_regions
 		WHERE target = ?
-		ORDER BY observed_at DESC, id ASC LIMIT 1`), target).
+		ORDER BY observed_at DESC, id ASC LIMIT 1`, target).
 		Scan(&o.Target, &o.RxPubkey, &o.ObservedAt, &o.IngestedAt, &o.RegionsCSV, &truncated, &o.Lat, &o.Lon, &o.PosAccM, &o.RepeaterClock)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -103,10 +95,9 @@ func (r *Reader) Current(target string) (*Declared, error) {
 // Writer runs the ingestor's writes. Only cmd/ingestor builds one (#1283).
 type Writer struct {
 	db *sql.DB
-	d  dialect.Dialect
 }
 
-func NewWriter(db *sql.DB, d dialect.Dialect) *Writer { return &Writer{db: db, d: d} }
+func NewWriter(db *sql.DB) *Writer { return &Writer{db: db} }
 
 // Insert stores one declaration. Idempotent on (target, rx_pubkey,
 // observed_at); inserted is false when the row existed.
@@ -115,11 +106,11 @@ func (w *Writer) Insert(o *Declared) (inserted bool, err error) {
 	if o.Truncated {
 		truncated = 1
 	}
-	res, err := w.db.Exec(w.d.Rebind(`
+	res, err := w.db.Exec(`
 		INSERT INTO node_declared_regions
 			(target, rx_pubkey, observed_at, ingested_at, regions_csv, truncated, lat, lon, pos_acc_m, repeater_clock)
 		VALUES (?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(target, rx_pubkey, observed_at) DO NOTHING`),
+		ON CONFLICT(target, rx_pubkey, observed_at) DO NOTHING`,
 		o.Target, o.RxPubkey, o.ObservedAt, o.IngestedAt, o.RegionsCSV, truncated, o.Lat, o.Lon, o.PosAccM, o.RepeaterClock)
 	if err != nil {
 		return false, err
@@ -131,7 +122,7 @@ func (w *Writer) Insert(o *Declared) (inserted bool, err error) {
 // Prune deletes declarations observed before cutoff (millisecond layout, as
 // stored). Returns the rows deleted.
 func (w *Writer) Prune(cutoff string) (int64, error) {
-	res, err := w.db.Exec(w.d.Rebind(`DELETE FROM node_declared_regions WHERE observed_at < ?`), cutoff)
+	res, err := w.db.Exec(`DELETE FROM node_declared_regions WHERE observed_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune node_declared_regions: %w", err)
 	}

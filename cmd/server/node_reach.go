@@ -16,7 +16,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/dbschema"
-	"github.com/meshcore-analyzer/store/dialect"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -717,16 +716,16 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 
 // reachScanSQL is the reach scan for nTokens path tokens. Arguments: the
 // window start (epoch seconds), one LIKE pattern per token, the row limit.
-// The patterns match ignoring case (dialect.Like).
-func reachScanSQL(d dialect.Dialect, nTokens int) string {
+// The patterns match ignoring case (ILIKE).
+func reachScanSQL(nTokens int) string {
 	likes := make([]string, nTokens)
 	for i := range likes {
-		likes[i] = d.Like("o.path_json")
+		likes[i] = "o.path_json ILIKE ?"
 	}
 	return `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
 	      FROM observations o
 	      JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON ` + d.ObserverKey("obs") + ` = o.observer_idx
+	      LEFT JOIN observers obs ON obs.idx = o.observer_idx
 	      WHERE o.timestamp >= ? AND (` + strings.Join(likes, " OR ") + `)
 	      LIMIT ?`
 }
@@ -772,7 +771,7 @@ func (s *Server) scanReachRows(ctx context.Context, tokens map[string]bool, sinc
 		args = append(args, "%\""+tok+"\"%")
 	}
 	args = append(args, reachScanRowLimit)
-	return s.readReachRows(ctx, reachScanSQL(s.db.dialect, len(toks)), args)
+	return s.readReachRows(ctx, reachScanSQL(len(toks)), args)
 }
 
 // readReachRows runs a reach scan query (column order fixed by the callers) and
@@ -876,7 +875,7 @@ func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]boo
 	q := `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
 	      FROM observations o
 	      JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
+	      LEFT JOIN observers obs ON obs.idx = o.observer_idx
 	      WHERE o.id IN (SELECT observation_id FROM observation_hops WHERE hop IN (` + strings.Join(marks, ",") + `) AND timestamp >= ?)
 	      LIMIT ?`
 	return s.readReachRows(ctx, q, args)

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 )
 
@@ -179,7 +178,7 @@ func TestNodeBatteryQueryUsesObserverIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows, err := db.conn.Query("EXPLAIN "+obsmetrics.BatteryHistoryQuery(dialect.Postgres), "ab", "AB", "2026-01-01T00:00:00Z")
+	rows, err := db.conn.Query("EXPLAIN "+obsmetrics.BatteryHistoryQuery, "ab", "AB", "2026-01-01T00:00:00Z")
 	if err != nil {
 		t.Fatal(err)
 	}
