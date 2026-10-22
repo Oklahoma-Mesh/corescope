@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func mustAudit(t *testing.T, st *Store, actor *int64, action string, target *int64, detail map[string]string) {
@@ -147,7 +149,11 @@ func TestUsersByID(t *testing.T) {
 func hasIndex(t *testing.T, st *Store, name string) bool {
 	t.Helper()
 	var n int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n); err != nil {
+	q := `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`
+	if st.d == dialect.Postgres {
+		q = `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`
+	}
+	if err := st.db.QueryRow(q, name).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n == 1

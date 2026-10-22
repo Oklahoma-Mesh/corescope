@@ -2,6 +2,7 @@ package users
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -131,5 +132,32 @@ func TestDeleteHashesEachMailRowOwnAddress(t *testing.T) {
 	rec, _ := st.MailByID(id)
 	if rec.ToEmail != HashedEmail("old@example.org") {
 		t.Fatalf("ToEmail = %q", rec.ToEmail)
+	}
+}
+
+// Events of the same second come back in the order they arrived (SQLite's
+// rowid, the idx column on Postgres), not sorted by name.
+func TestMailEventsSameSecondKeepArrivalOrder(t *testing.T) {
+	st, clk := newTestStore(t)
+	id, err := st.LogMail(nil, "s@example.org", "activate", "<msg-2@brevo>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := clk.Now().Add(time.Minute)
+	for _, ev := range []string{"opened", "clicked", "delivered"} {
+		if _, found, err := st.RecordMailEvent("<msg-2@brevo>", ev, at, ""); err != nil || !found {
+			t.Fatalf("%s: %v %v", ev, found, err)
+		}
+	}
+	rec, err := st.MailByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range rec.Events {
+		got = append(got, e.Event)
+	}
+	if strings.Join(got, ",") != "opened,clicked,delivered" {
+		t.Fatalf("events %v, want opened,clicked,delivered", got)
 	}
 }

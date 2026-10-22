@@ -25,3 +25,16 @@ func TestRebind(t *testing.T) {
 		t.Errorf("many placeholders: %q", got)
 	}
 }
+
+func TestWithParam(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"postgres://u:p@h/db", "postgres://u:p@h/db?search_path=users"},
+		{"postgres://u:p@h/db?sslmode=disable&search_path=x", "postgres://u:p@h/db?search_path=users&sslmode=disable"},
+		{"host=h dbname=db", "host=h dbname=db search_path=users"},
+	} {
+		got, err := WithParam(c.in, "search_path", "users")
+		if err != nil || got != c.want {
+			t.Errorf("WithParam(%q) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+}

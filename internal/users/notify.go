@@ -155,8 +155,8 @@ func (s *Store) NotifyPrefsFor(userID int64) (NotifyPrefs, error) {
 		return NotifyPrefs{}, err
 	}
 	d := DefaultNotifyPrefs(userID)
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO notification_prefs (user_id, enabled, events, unsub_token, updated_at)
-		VALUES (?, ?, ?, ?, ?)`, userID, d.Enabled, strings.Join(d.Events, ","), tok, unix(s.now())); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO notification_prefs (user_id, enabled, events, unsub_token, updated_at)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, userID, boolInt(d.Enabled), strings.Join(d.Events, ","), tok, unix(s.now())); err != nil {
 		return NotifyPrefs{}, err
 	}
 	p, err := s.getPrefs(userID)

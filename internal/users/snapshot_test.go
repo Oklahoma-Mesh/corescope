@@ -1,15 +1,37 @@
 package users
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
+
+// sqliteSnapshots skips a snapshot test on Postgres, where Snapshot is
+// refused by design (TestSnapshotRefusedOnPostgres).
+func sqliteSnapshots(t *testing.T, st *Store) {
+	if st.d == dialect.Postgres {
+		t.Skip("snapshots copy the SQLite file")
+	}
+}
+
+func TestSnapshotRefusedOnPostgres(t *testing.T) {
+	st, _ := newTestStore(t)
+	if st.d != dialect.Postgres {
+		t.Skip("Postgres only")
+	}
+	if err := st.Snapshot(filepath.Join(t.TempDir(), "snap.db")); !errors.Is(err, ErrSnapshotUnsupported) {
+		t.Fatalf("Snapshot on Postgres: %v, want ErrSnapshotUnsupported", err)
+	}
+}
 
 func TestSnapshotCopiesRows(t *testing.T) {
 	st, _ := newTestStore(t)
+	sqliteSnapshots(t, st)
 	u := mustCreate(t, st, "a@example.org", "Aaa")
 	uid := u.ID
 	if err := st.Audit(&uid, "user.register", &uid, nil); err != nil {
@@ -41,6 +63,7 @@ func TestSnapshotFileMode(t *testing.T) {
 		t.Skip("Unix file modes")
 	}
 	st, _ := newTestStore(t)
+	sqliteSnapshots(t, st)
 	path := filepath.Join(t.TempDir(), "snap.db")
 	if err := st.Snapshot(path); err != nil {
 		t.Fatal(err)
@@ -56,6 +79,7 @@ func TestSnapshotFileMode(t *testing.T) {
 
 func TestSnapshotRefusesExistingTarget(t *testing.T) {
 	st, _ := newTestStore(t)
+	sqliteSnapshots(t, st)
 	path := filepath.Join(t.TempDir(), "snap.db")
 	// An empty file: VACUUM INTO alone would accept and fill it.
 	if err := os.WriteFile(path, nil, 0o600); err != nil {

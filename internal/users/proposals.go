@@ -151,12 +151,8 @@ func (s *Store) Propose(kind, subject string, userID int64, lim ProposalLimits) 
 	}
 	var id int64
 	if cur == nil {
-		res, err := tx.Exec(`INSERT INTO proposals (kind, subject, status, proposer_id, created_at) VALUES (?, ?, 'pending', ?, ?)`,
-			kind, subject, userID, now)
-		if err != nil {
-			return nil, err
-		}
-		if id, err = res.LastInsertId(); err != nil {
+		if err := tx.QueryRow(`INSERT INTO proposals (kind, subject, status, proposer_id, created_at) VALUES (?, ?, 'pending', ?, ?)
+			RETURNING id`, kind, subject, userID, now).Scan(&id); err != nil {
 			return nil, err
 		}
 	} else {
@@ -250,7 +246,7 @@ func (s *Store) AllProposalsByUser(userID int64) ([]Proposal, error) {
 
 func (s *Store) proposalsByUser(userID int64, limit int) ([]Proposal, error) {
 	return s.queryProposals(`SELECT `+proposalCols+` FROM proposals WHERE proposer_id = ?
-		ORDER BY created_at DESC, id DESC LIMIT ?`, userID, limit)
+		ORDER BY created_at DESC, id DESC LIMIT ?`, userID, s.limitArg(limit))
 }
 
 func (s *Store) queryProposals(q string, args ...any) ([]Proposal, error) {
@@ -278,7 +274,7 @@ func (s *Store) ApprovedSubjects(kind string, limit int) ([]string, error) {
 	args := []any{kind}
 	if limit > 0 {
 		q += ` LIMIT ?`
-		args = append(args, limit)
+		args = append(args, s.limitArg(limit))
 	}
 	rows, err := s.db.Query(q, args...)
 	if err != nil {

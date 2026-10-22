@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/meshcore-analyzer/store/dialect"
 	_ "modernc.org/sqlite"
 )
 
@@ -37,13 +38,40 @@ var (
 	ErrChallengeMismatch = errors.New("users: link challenge bound to another user or pubkey")
 )
 
-// noLimit is SQLite's LIMIT value for "every row" (the account export).
+// noLimit asks a list for every row (the account export); see limitArg.
 const noLimit = -1
 
 // Store is the users.db handle. Safe for concurrent use.
 type Store struct {
 	db  *sql.DB
+	d   dialect.Dialect // SQLite (the zero value) or Postgres (OpenPostgres)
 	now func() time.Time
+}
+
+// limitArg is the LIMIT argument for limit: noLimit becomes SQLite's -1 or
+// Postgres's NULL, both meaning no limit (Postgres refuses a negative one).
+func (s *Store) limitArg(limit int) any {
+	if limit == noLimit && s.d == dialect.Postgres {
+		return nil
+	}
+	return limit
+}
+
+// boolInt stores a bool in an INTEGER column as 1 or 0.
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// like is the case-insensitive LIKE operator: SQLite's LIKE ignores ASCII
+// case, Postgres's does not.
+func (s *Store) like() string {
+	if s.d == dialect.Postgres {
+		return "ILIKE"
+	}
+	return "LIKE"
 }
 
 // Open opens (creating if needed) the users database at path and applies
@@ -135,5 +163,7 @@ func expectOne(res sql.Result, err error) error {
 }
 
 func isUniqueViolation(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+	// SQLite's message, or Postgres's unique_violation code as pgx reports it.
+	return err != nil && (strings.Contains(err.Error(), "UNIQUE constraint failed") ||
+		strings.Contains(err.Error(), "SQLSTATE 23505"))
 }

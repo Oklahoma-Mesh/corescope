@@ -69,16 +69,13 @@ func scanUser(row rowScanner) (*User, error) {
 
 // CreatePending inserts a new pending user. email must already be normalized.
 func (s *Store) CreatePending(email, displayName, passwordHash string) (*User, error) {
-	res, err := s.db.Exec(`INSERT INTO users (email, display_name, password_hash, role, status, created_at)
-		VALUES (?, ?, ?, 'user', 'pending', ?)`, email, displayName, passwordHash, unix(s.now()))
+	var id int64
+	err := s.db.QueryRow(`INSERT INTO users (email, display_name, password_hash, role, status, created_at)
+		VALUES (?, ?, ?, 'user', 'pending', ?) RETURNING id`, email, displayName, passwordHash, unix(s.now())).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrEmailTaken
 		}
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
 		return nil, err
 	}
 	return s.GetByID(id)
@@ -182,7 +179,8 @@ type ListFilter struct {
 }
 
 // List returns at most 1000 users, newest first. SQLite lower()/LIKE fold
-// ASCII only, so a non-ASCII search is case-sensitive.
+// ASCII only, so a non-ASCII search is case-sensitive there; Postgres's
+// lower()/ILIKE fold all of Unicode.
 func (s *Store) List(f ListFilter) ([]User, error) {
 	q := `SELECT ` + userCols + ` FROM users WHERE 1=1`
 	var args []any
@@ -199,7 +197,7 @@ func (s *Store) List(f ListFilter) ([]User, error) {
 	}
 	if t := strings.TrimSpace(f.Query); t != "" {
 		like := "%" + escapeLike(strings.ToLower(t)) + "%"
-		q += ` AND (email LIKE ? ESCAPE '\' OR lower(display_name) LIKE ? ESCAPE '\')`
+		q += ` AND (email ` + s.like() + ` ? ESCAPE '\' OR lower(display_name) ` + s.like() + ` ? ESCAPE '\')`
 		args = append(args, like, like)
 	}
 	q += ` ORDER BY created_at DESC, id DESC LIMIT 1000`
@@ -301,6 +299,8 @@ func (s *Store) PruneStalePending(maxAge time.Duration) (int64, error) {
 // change). Rows already hashed are skipped. The cursor is closed before any
 // UPDATE because the store uses a single connection.
 func hashMailLogTx(tx *sql.Tx, userID int64) error {
+	// HashedEmail writes the prefix in lower case, so LIKE's case folding
+	// (SQLite yes, Postgres no) makes no difference here.
 	rows, err := tx.Query(`SELECT id, to_email FROM mail_log WHERE user_id = ? AND to_email NOT LIKE 'sha256:%'`, userID)
 	if err != nil {
 		return err

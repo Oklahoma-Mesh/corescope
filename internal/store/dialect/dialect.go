@@ -105,7 +105,12 @@ func (d Dialect) InJSONArray(col string) string {
 
 // ObserverKey is the observers column that observations.observer_idx refers
 // to (D9): SQLite's implicit rowid, an explicit idx column on Postgres.
-func (d Dialect) ObserverKey(alias string) string {
+func (d Dialect) ObserverKey(alias string) string { return d.RowKey(alias) }
+
+// RowKey is a table's row key where SQLite code relies on the implicit rowid
+// (a join key, or insertion order on ties): rowid on SQLite, the explicit idx
+// identity column that table has on Postgres, filled from rowid by its copy.
+func (d Dialect) RowKey(alias string) string {
 	if d == Postgres {
 		return alias + ".idx"
 	}

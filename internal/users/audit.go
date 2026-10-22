@@ -65,7 +65,7 @@ func (s *Store) AuditAllFor(userID int64) ([]AuditEntry, error) {
 
 func (s *Store) auditFor(userID int64, limit int) ([]AuditEntry, error) {
 	rows, err := s.db.Query(`SELECT id, at, actor_user_id, action, target_user_id, detail FROM audit_log
-		WHERE target_user_id = ? OR actor_user_id = ? ORDER BY at DESC, id DESC LIMIT ?`, userID, userID, limit)
+		WHERE target_user_id = ? OR actor_user_id = ? ORDER BY at DESC, id DESC LIMIT ?`, userID, userID, s.limitArg(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func (s *Store) AuditList(f AuditFilter) ([]AuditEntry, error) {
 		var ors []string
 		for _, a := range f.Actions {
 			if group, ok := strings.CutSuffix(a, ".*"); ok {
-				ors = append(ors, `action = ? OR action LIKE ? ESCAPE '\'`)
+				ors = append(ors, `action = ? OR action `+s.like()+` ? ESCAPE '\'`)
 				args = append(args, group, escapeLike(group)+".%")
 			} else {
 				ors = append(ors, `action = ?`)
@@ -113,7 +113,7 @@ func (s *Store) AuditList(f AuditFilter) ([]AuditEntry, error) {
 		limit = AuditListMax
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
-	args = append(args, limit)
+	args = append(args, s.limitArg(limit))
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
