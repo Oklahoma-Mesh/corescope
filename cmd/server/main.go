@@ -89,14 +89,12 @@ func main() {
 	var (
 		configDir string
 		port      int
-		dbPath    string
 		publicDir string
 		pollMs    int
 	)
 
 	flag.StringVar(&configDir, "config-dir", ".", "Directory containing config.json")
 	flag.IntVar(&port, "port", 0, "HTTP port (overrides config)")
-	flag.StringVar(&dbPath, "db", "", "Ignored: the database is Postgres only (db.postgres or CORESCOPE_POSTGRES_DSN)")
 	flag.StringVar(&publicDir, "public", "public", "Directory to serve static files from")
 	flag.IntVar(&pollMs, "poll-ms", 1000, "Database poll interval for WebSocket broadcast (ms)")
 	flag.Parse()
@@ -113,9 +111,6 @@ func main() {
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 3000
-	}
-	if dbPath != "" {
-		cfg.DBPath = dbPath // only to log that it is ignored
 	}
 	if cfg.APIKey == "" {
 		log.Printf("[security] WARNING: no apiKey configured — write endpoints are BLOCKED (set apiKey in config.json to enable them)")
