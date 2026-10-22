@@ -10,9 +10,10 @@ deterministic in-memory-store read return identical results, and 20,000
 production observations replayed through the ingestor leave every table
 identical. The accounts of user management (`users.db`) move with them, into
 a `users` schema of the same database (D24), and `cmd/topostgres` copies both
-databases. Left: the opt-in `observation_hops` index (D19), file handoffs
-between the binaries for a multi-pod setup, and a dev deployment on
-CloudNativePG (prepared, waiting for approval).
+databases. The dev deployment runs on CloudNativePG since 2026-10-22
+(copied with `topostgres` by a one-shot Job, the sequence planned for prod).
+Left: the opt-in `observation_hops` index (D19), file handoffs between the
+binaries for a multi-pod setup, and the prod cutover.
 This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
