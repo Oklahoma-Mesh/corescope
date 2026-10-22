@@ -5,6 +5,9 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/nodestore"
 )
 
 // ResolvePrefixResp is the tiny reply for /api/nodes/resolve — lets a client
@@ -41,7 +44,7 @@ func (s *Server) handleResolvePrefix(w http.ResponseWriter, r *http.Request) {
 	}
 	// LIMIT 2: we only need to know unique vs ambiguous. nodes.public_key is the
 	// PK and stored lowercase; pfx is validated hex so the LIKE pattern is safe.
-	rows, err := s.db.conn.Query(`SELECT public_key, COALESCE(name,'') FROM nodes WHERE public_key LIKE ? LIMIT 2`, pfx+"%")
+	rows, err := s.db.conn.Query(nodestore.ByPrefix(dialect.SQLite, "public_key, COALESCE(name,'')"), pfx+"%")
 	if err != nil {
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return

@@ -20,6 +20,7 @@ import (
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/nodestore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
 	"golang.org/x/sync/singleflight"
 )
@@ -1161,121 +1162,48 @@ type NodeQuery struct {
 
 // GetNodes returns filtered, paginated node list.
 func (db *DB) GetNodes(nq NodeQuery) ([]map[string]interface{}, int, map[string]int, error) {
-	limit, offset := nq.Limit, nq.Offset
-	role, search, before, lastHeard, sortBy, region := nq.Role, nq.Search, nq.Before, nq.LastHeard, nq.SortBy, nq.Region
-	if nq.RegionPubkeys != nil {
-		region = ""
+	f := nodestore.ListFilter{
+		Role: nq.Role, Search: nq.Search, FirstSeenBefore: nq.Before,
+		RegionPubkeys: nq.RegionPubkeys, SortBy: nq.SortBy,
+		Limit: nq.Limit, Offset: nq.Offset, V3: db.isV3,
 	}
-	var where []string
-	var args []interface{}
-
-	if role != "" {
-		where = append(where, "role = ?")
-		args = append(args, role)
-	}
-	if search != "" {
-		where = append(where, "name LIKE ?")
-		args = append(args, "%"+search+"%")
-	}
-	if before != "" {
-		where = append(where, "first_seen <= ?")
-		args = append(args, before)
-	}
-	if lastHeard != "" {
+	if nq.LastHeard != "" {
 		durations := map[string]int64{
 			"1h": 3600000, "6h": 21600000, "24h": 86400000,
 			"7d": 604800000, "30d": 2592000000,
 		}
-		if ms, ok := durations[lastHeard]; ok {
-			since := time.Now().Add(-time.Duration(ms) * time.Millisecond).Format(time.RFC3339)
-			where = append(where, "last_seen > ?")
-			args = append(args, since)
+		if ms, ok := durations[nq.LastHeard]; ok {
+			f.LastSeenAfter = time.Now().Add(-time.Duration(ms) * time.Millisecond).Format(time.RFC3339)
 		}
 	}
-
-	if region != "" {
-		codes := normalizeRegionCodes(region)
-		if len(codes) > 0 {
-			placeholders := make([]string, len(codes))
-			regionArgs := make([]interface{}, len(codes))
-			for i, c := range codes {
-				placeholders[i] = "?"
-				regionArgs[i] = c
-			}
-			joinCond := "obs.rowid = o.observer_idx"
-			if !db.isV3 {
-				joinCond = "obs.id = o.observer_id"
-			}
-			// #1143: from_pubkey is a dedicated, indexed column populated at
-			// ingest (and backfilled) for ADVERT rows specifically so pubkey
-			// lookups don't need to JSON_EXTRACT + parse decoded_json per row.
-			subq := fmt.Sprintf(`public_key IN (
-				SELECT DISTINCT t.from_pubkey
-				FROM transmissions t
-				JOIN observations o ON o.transmission_id = t.id
-				JOIN observers obs ON %s
-				WHERE t.payload_type = 4
-				AND UPPER(TRIM(obs.iata)) IN (%s)
-			)`, joinCond, strings.Join(placeholders, ","))
-			where = append(where, subq)
-			args = append(args, regionArgs...)
-		}
+	// An explicit key list (an area) replaces the IATA region filter.
+	if nq.RegionPubkeys == nil && nq.Region != "" {
+		f.RegionCodes = normalizeRegionCodes(nq.Region)
 	}
-	if nq.RegionPubkeys != nil {
-		if len(nq.RegionPubkeys) == 0 {
-			where = append(where, "0")
-		} else {
-			// One JSON parameter rather than one placeholder per key: a region
-			// can hold thousands of nodes, and the IN list stays a primary-key
-			// lookup.
-			keysJSON, err := json.Marshal(nq.RegionPubkeys)
-			if err != nil {
-				return nil, 0, nil, err
-			}
-			where = append(where, "public_key IN (SELECT value FROM json_each(?))")
-			args = append(args, string(keysJSON))
-		}
-	}
-
-	w := ""
-	if len(where) > 0 {
-		w = "WHERE " + strings.Join(where, " AND ")
-	}
-
-	sortMap := map[string]string{
-		"name": "name ASC", "lastSeen": "last_seen DESC", "packetCount": "advert_count DESC",
-	}
-	order := "last_seen DESC"
-	if s, ok := sortMap[sortBy]; ok {
-		order = s
-	}
-
-	if limit <= 0 {
-		limit = 50
+	countSQL, countArgs, pageSQL, pageArgs, err := nodestore.List(dialect.SQLite, db.nodeSelectCols(), f)
+	if err != nil {
+		return nil, 0, nil, err
 	}
 
 	var total int
-	db.conn.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM nodes %s", w), args...).Scan(&total)
+	db.conn.QueryRow(countSQL, countArgs...).Scan(&total)
 
-	querySQL := fmt.Sprintf("SELECT %s FROM nodes %s ORDER BY %s LIMIT ? OFFSET ?", db.nodeSelectCols(), w, order)
-	qArgs := append(args, limit, offset)
-
-	rows, err := db.conn.Query(querySQL, qArgs...)
+	rows, err := db.conn.Query(pageSQL, pageArgs...)
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	defer rows.Close()
 
-	nodes := make([]map[string]interface{}, 0)
+	out := make([]map[string]interface{}, 0)
 	for rows.Next() {
 		n := db.scanNodeRow(rows)
 		if n != nil {
-			nodes = append(nodes, n)
+			out = append(out, n)
 		}
 	}
 
 	counts := db.GetAllRoleCounts()
-	return nodes, total, counts, nil
+	return out, total, counts, nil
 }
 
 // SearchNodes searches nodes by name or pubkey prefix.
@@ -1283,8 +1211,7 @@ func (db *DB) SearchNodes(query string, limit int) ([]map[string]interface{}, er
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := db.conn.Query(fmt.Sprintf("SELECT %s FROM nodes WHERE name LIKE ? OR public_key LIKE ? ORDER BY last_seen DESC LIMIT ?", db.nodeSelectCols()),
-		"%"+query+"%", query+"%", limit)
+	rows, err := db.conn.Query(nodestore.Search(dialect.SQLite, db.nodeSelectCols()), "%"+query+"%", query+"%", limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1320,10 +1247,7 @@ func (db *DB) GetNodeByPrefix(prefix string) (map[string]interface{}, bool, erro
 			return nil, false, nil
 		}
 	}
-	rows, err := db.conn.Query(
-		fmt.Sprintf("SELECT %s FROM nodes WHERE public_key LIKE ? LIMIT 2", db.nodeSelectCols()),
-		prefix+"%",
-	)
+	rows, err := db.conn.Query(nodestore.ByPrefix(dialect.SQLite, db.nodeSelectCols()), prefix+"%")
 	if err != nil {
 		return nil, false, err
 	}
@@ -3302,7 +3226,7 @@ type NodeForGeoPrune struct {
 // GetNodesForGeoPrune returns all nodes with their coordinates for geo-filter evaluation.
 // Read-only — safe on the server's mode=ro handle.
 func (db *DB) GetNodesForGeoPrune() ([]NodeForGeoPrune, error) {
-	rows, err := db.conn.Query("SELECT public_key, name, lat, lon FROM nodes ORDER BY name")
+	rows, err := db.conn.Query(nodestore.ByName(dialect.SQLite))
 	if err != nil {
 		return nil, err
 	}

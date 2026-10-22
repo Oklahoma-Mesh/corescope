@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/clientrx"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/nodestore"
 )
 
 // heardKeyResolverFor builds a nodeResolver for exactly the distinct heard_keys
@@ -68,17 +70,14 @@ func (s *Server) batchResolveHeardKeys(keys []string) map[string][2]string {
 			end = len(valid)
 		}
 		batch := valid[i:end]
-		parts := make([]string, len(batch))
 		args := make([]interface{}, 0, len(batch)*2)
-		for j, k := range batch {
+		for _, k := range batch {
 			// Parameterized: the prefix flows in as bound args, never interpolated,
 			// so this stays injection-safe regardless of how hexPrefixRe later
-			// evolves. The per-prefix LIMIT 2 lives in a subquery because a bare
-			// LIMIT on a UNION ALL term is a SQLite syntax error.
-			parts[j] = "SELECT * FROM (SELECT ? AS pfx, public_key, COALESCE(name,'') AS nm FROM nodes WHERE public_key LIKE ? LIMIT 2)"
+			// evolves.
 			args = append(args, k, k+"%")
 		}
-		rows, err := s.db.conn.Query(strings.Join(parts, " UNION ALL "), args...)
+		rows, err := s.db.conn.Query(nodestore.PrefixBatch(dialect.SQLite, len(batch)), args...)
 		if err != nil {
 			// Don't fail the request, but don't fail silently either: a swallowed
 			// error here presents as "every name is ambiguous" with no signal.
