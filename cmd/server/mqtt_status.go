@@ -150,7 +150,7 @@ type ingestorMqttStatusEnvelope struct {
 // or unparseable — the UI panel renders a "no data yet" state.
 func (s *Server) handleMqttStatus(w http.ResponseWriter, r *http.Request) {
 	resp := MqttStatusResponse{Sources: []MqttSourceStatus{}, SampleAt: ""}
-	data, err := os.ReadFile(IngestorStatsPath())
+	data, err := readIngestorStats(IngestorStatsPath(), os.ReadFile)
 	if err != nil {
 		writeJSON(w, resp)
 		return

@@ -374,6 +374,19 @@ func main() {
 	srv := NewServer(database, cfg, hub)
 	srv.configDir = configDir
 	srv.store = store
+	// Postgres: geo_filter edits and the ingestor's stats live in the
+	// database, shared by every server pod and the ingestor (M3).
+	if database.handoff != nil {
+		useIngestorStatsDB(database.conn)
+		if changed, err := srv.loadGeoFilterSetting(); err != nil {
+			log.Printf("[geofilter] reading the saved filter: %v", err)
+		} else if changed {
+			log.Printf("[geofilter] using the filter saved in the database over config.json")
+		}
+		stopGeoFilterWatch := make(chan struct{})
+		go srv.watchGeoFilterSetting(stopGeoFilterWatch)
+		defer close(stopGeoFilterWatch)
+	}
 	// Optional user management (off by default). Fails startup on a bad
 	// config rather than running with registration that cannot work.
 	if err := srv.initUserManagement(resolvedDB); err != nil {

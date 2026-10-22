@@ -7,6 +7,8 @@ import (
 	"os"
 
 	"github.com/meshcore-analyzer/mbcapqueue"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // MultibyteCapPersistStats holds counts for /api/healthz exposure / logging.
@@ -41,7 +43,7 @@ type MultibyteCapPersistStats struct {
 // pre-dates the multibyte_sup migration (#1386).
 func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 	var stats MultibyteCapPersistStats
-	snap, err := mbcapqueue.ReadSnapshot(s.path)
+	snap, err := s.readMbcapSnapshot()
 	if err != nil {
 		// os.ErrNotExist is the steady state until the server's first
 		// analytics cycle completes — silent no-op. A malformed file
@@ -117,6 +119,26 @@ func (s *Store) RunMultibyteCapPersist() (MultibyteCapPersistStats, error) {
 			stats.ReadEntries, stats.Skipped, stats.UpdatedActive, stats.UpdatedInactive)
 	}
 	return stats, nil
+}
+
+// readMbcapSnapshot reads the server's latest snapshot: the file on SQLite,
+// the mbcap_snapshot table on Postgres (M3). Nothing published yet is
+// os.ErrNotExist on both.
+func (s *Store) readMbcapSnapshot() (mbcapqueue.Snapshot, error) {
+	if s.dialect != dialect.Postgres {
+		return mbcapqueue.ReadSnapshot(s.path)
+	}
+	var snap mbcapqueue.Snapshot
+	at, entries, ok, err := handoff.Mbcap(s.db)
+	if err != nil {
+		return snap, err
+	}
+	if !ok {
+		return snap, os.ErrNotExist
+	}
+	snap.WrittenAt = at
+	err = json.Unmarshal(entries, &snap.Entries)
+	return snap, err
 }
 
 // isMalformedSnapshotErr returns true if err looks like a JSON parse /

@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/prunequeue"
 	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/handoff"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -4084,13 +4085,17 @@ func (s *Server) handlePruneGeoFilter(w http.ResponseWriter, r *http.Request) {
 		Reason:      "geo-prune",
 		Pubkeys:     pubkeys,
 	}
-	if err := prunequeue.WriteRequest(s.db.path, req); err != nil {
+	if s.db.handoff != nil {
+		err = s.db.handoff.EnqueuePrune(handoff.PruneRequest(req))
+	} else {
+		err = prunequeue.WriteRequest(s.db.path, req)
+	}
+	if err != nil {
 		log.Printf("[geo-prune] failed to enqueue request %s: %v", id, err)
 		writeError(w, http.StatusInternalServerError, "failed to enqueue prune request")
 		return
 	}
-	log.Printf("[geo-prune] enqueued request %s for %d node(s) (queue dir=%s)",
-		id, len(pubkeys), prunequeue.QueueDir(s.db.path))
+	log.Printf("[geo-prune] enqueued request %s for %d node(s)", id, len(pubkeys))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
@@ -4116,6 +4121,10 @@ func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if s.db.handoff != nil {
+		s.pruneStatusFromDB(w, id)
+		return
+	}
 	res, err := prunequeue.ReadResult(s.db.path, id)
 	if err != nil {
 		if strings.Contains(err.Error(), "invalid prune request id") {
@@ -4126,18 +4135,7 @@ func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if res != nil {
-		status := "done"
-		if res.Error != "" {
-			status = "error"
-		}
-		writeJSON(w, map[string]interface{}{
-			"requestId":   res.ID,
-			"status":      status,
-			"deleted":     res.Deleted,
-			"requestedAt": res.RequestedAt,
-			"completedAt": res.CompletedAt,
-			"error":       res.Error,
-		})
+		writeJSON(w, newPruneDone(res.ID, res.RequestedAt, res.CompletedAt, res.Deleted, res.Error))
 		return
 	}
 
@@ -4151,10 +4149,7 @@ func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if pending {
-		writeJSON(w, map[string]interface{}{
-			"requestId": id,
-			"status":    "pending",
-		})
+		writeJSON(w, pruneStatusPending{RequestID: id, Status: "pending"})
 		return
 	}
 	writeError(w, http.StatusNotFound, "unknown request id")
@@ -4205,7 +4200,16 @@ func (s *Server) handlePutConfigGeoFilter(w http.ResponseWriter, r *http.Request
 	}
 
 	s.saveMu.Lock()
-	if s.configDir != "" {
+	if s.db != nil && s.db.handoff != nil {
+		// Postgres: a setting every server and the ingestor read, not a
+		// config.json edit (which a read-only mounted config cannot take).
+		if err := s.db.handoff.SaveGeoFilter(gf); err != nil {
+			s.saveMu.Unlock()
+			log.Printf("[geofilter] save failed: %v", err)
+			writeError(w, http.StatusInternalServerError, "failed to save geo filter")
+			return
+		}
+	} else if s.configDir != "" {
 		if err := SaveGeoFilter(s.configDir, gf); err != nil {
 			s.saveMu.Unlock()
 			log.Printf("[geofilter] save failed: %v", err)

@@ -187,12 +187,10 @@ type ingestorIOPeek struct {
 // size differs from the cached entry.
 func readIngestorIOSample() *PerfIOSample {
 	path := IngestorStatsPath()
-	info, statErr := os.Stat(path)
+	mtimeNs, size, statErr := statIngestorStats(path)
 	if statErr != nil {
 		return nil
 	}
-	mtimeNs := info.ModTime().UnixNano()
-	size := info.Size()
 
 	ingestorIOCache.Lock()
 	if ingestorIOCache.mtimeUnixNano == mtimeNs && ingestorIOCache.size == size && ingestorIOCache.sample != nil {
@@ -211,7 +209,7 @@ func readIngestorIOSample() *PerfIOSample {
 	}
 	ingestorIOCache.Unlock()
 
-	data, err := os.ReadFile(path)
+	data, err := readIngestorStats(path, os.ReadFile)
 	if err != nil {
 		return nil
 	}
@@ -369,9 +367,9 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 		// Cheap mtime probe: if the file moved since we cached, fall
 		// through to the refresh path. Stat is cheap relative to
 		// ReadFile+Unmarshal.
-		info, err := os.Stat(path)
-		fresh := err == nil && info.ModTime().Equal(sourceLivenessCache.mtime)
-		if fresh || (err != nil && sourceLivenessCache.mtime.IsZero()) {
+		v, _, err := statIngestorStats(path)
+		fresh := err == nil && v == sourceLivenessCache.version
+		if fresh || (err != nil && sourceLivenessCache.version == 0) {
 			out := sourceLivenessCache.value
 			sourceLivenessCache.mu.RUnlock()
 			return out
@@ -385,21 +383,21 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 	// refreshed.
 	if sourceLivenessCache.path == path &&
 		time.Since(sourceLivenessCache.cachedAt) < sourceLivenessCacheTTL {
-		info, err := os.Stat(path)
-		fresh := err == nil && info.ModTime().Equal(sourceLivenessCache.mtime)
-		if fresh || (err != nil && sourceLivenessCache.mtime.IsZero()) {
+		v, _, err := statIngestorStats(path)
+		fresh := err == nil && v == sourceLivenessCache.version
+		if fresh || (err != nil && sourceLivenessCache.version == 0) {
 			return sourceLivenessCache.value
 		}
 	}
 
-	data, err := sourceLivenessReadFile(path)
+	data, err := readIngestorStats(path, sourceLivenessReadFile)
 	if err != nil {
 		// Cache the negative result too, so a missing file doesn't
 		// hammer the disk under /healthz pressure.
 		sourceLivenessCache.path = path
 		sourceLivenessCache.value = nil
 		sourceLivenessCache.cachedAt = now
-		sourceLivenessCache.mtime = time.Time{}
+		sourceLivenessCache.version = 0
 		return nil
 	}
 	var st IngestorStats
@@ -407,16 +405,16 @@ func readIngestorSourceLiveness() map[string]SourceLivenessSnapshot {
 		sourceLivenessCache.path = path
 		sourceLivenessCache.value = nil
 		sourceLivenessCache.cachedAt = now
-		sourceLivenessCache.mtime = time.Time{}
+		sourceLivenessCache.version = 0
 		return nil
 	}
 	sourceLivenessCache.path = path
 	sourceLivenessCache.value = st.SourceLiveness
 	sourceLivenessCache.cachedAt = now
-	if info, err := os.Stat(path); err == nil {
-		sourceLivenessCache.mtime = info.ModTime()
+	if v, _, err := statIngestorStats(path); err == nil {
+		sourceLivenessCache.version = v
 	} else {
-		sourceLivenessCache.mtime = time.Time{}
+		sourceLivenessCache.version = 0
 	}
 	return st.SourceLiveness
 }
@@ -433,13 +431,14 @@ var sourceLivenessReadFile = os.ReadFile
 var sourceLivenessCacheTTL = time.Second
 
 // sourceLivenessCache memoizes the parsed liveness map keyed by file
-// path + mtime. See readIngestorSourceLiveness.
+// path + version (the file's mtime, statIngestorStats). See
+// readIngestorSourceLiveness.
 var sourceLivenessCache struct {
 	mu       sync.RWMutex
 	path     string
 	value    map[string]SourceLivenessSnapshot
 	cachedAt time.Time
-	mtime    time.Time
+	version  int64
 }
 
 // resetSourceLivenessCache clears the memo. Test-only helper; callable
@@ -450,7 +449,7 @@ func resetSourceLivenessCache() {
 	sourceLivenessCache.path = ""
 	sourceLivenessCache.value = nil
 	sourceLivenessCache.cachedAt = time.Time{}
-	sourceLivenessCache.mtime = time.Time{}
+	sourceLivenessCache.version = 0
 }
 
 // handlePerfWriteSources reads the ingestor's stats file and returns a flat
@@ -461,7 +460,7 @@ func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) 
 		"sampleAt": "",
 	}
 
-	data, err := os.ReadFile(IngestorStatsPath())
+	data, err := readIngestorStats(IngestorStatsPath(), os.ReadFile)
 	if err != nil {
 		writeJSON(w, out)
 		return

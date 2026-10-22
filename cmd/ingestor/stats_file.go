@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/perfio"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // PerfIOSample is the canonical per-process I/O rate sample, sourced from the
@@ -319,7 +321,12 @@ func StartStatsFileWriter(s *Store, interval time.Duration) (stop func()) {
 			if n := len(b); n > 0 && b[n-1] == '\n' {
 				b = b[:n-1]
 			}
-			if err := writeStatsAtomic(path, b); err != nil {
+			if s.dialect == dialect.Postgres {
+				// The server reads it from the database: no shared volume (M3).
+				if err := handoff.WriteIngestorStats(s.db, tickAt, b); err != nil {
+					log.Printf("[stats-file] write ingestor_stats: %v", err)
+				}
+			} else if err := writeStatsAtomic(path, b); err != nil {
 				log.Printf("[stats-file] write %s: %v", path, err)
 			}
 		}

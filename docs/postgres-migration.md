@@ -12,8 +12,9 @@ identical. The accounts of user management (`users.db`) move with them, into
 a `users` schema of the same database (D24), and `cmd/topostgres` copies both
 databases. The dev deployment runs on CloudNativePG since 2026-10-22
 (copied with `topostgres` by a one-shot Job, the sequence planned for prod).
-Left: the opt-in `observation_hops` index (D19), file handoffs between the
-binaries for a multi-pod setup, and the prod cutover.
+The hop index runs on Postgres (D26), the files the binaries shared are
+tables (D27), and the perf page reports Postgres (D25). Left: the
+Postgres-only milestones M4-M6 (below), then the prod cutover.
 This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
@@ -85,8 +86,11 @@ harness in the nested module `store/conformance`.
 | D20 | The server's Postgres sessions are read-only: `OpenPostgres` adds `default_transaction_read_only=on` to the connection string | Enforces #1283 in the database instead of by convention: a server-side write fails at once rather than racing the ingestor. A dedicated read-only role (runtime phase) adds the same guarantee at the privilege level. |
 | D21 | Where a SQLite query's row order on ties came from the index its plan happened to read, the order is now written out (`observationTieOrder`: observer key, path, id), on both databases | Found by the parity test: the packet list's representative observation, the observation lists and the store's load order all depended on SQLite reading `idx_observations_dedup`. A different plan (or Postgres) changed which observer a packet row shows. Spelled out, the SQLite result stays what it was on the production copy and Postgres matches it (D18). |
 | D22 | Postgres is chosen by configuration: `db.postgres` (a connection string) in either binary's config, overridden by the `CORESCOPE_POSTGRES_DSN` environment variable; unset means the SQLite file at `dbPath` | One setting for both binaries (`internal/dbconfig`), and the environment variable keeps the password out of the config file (in Kubernetes it comes from CloudNativePG's generated Secret). Both binaries check the collation at startup (D15) and refuse a non-byte-wise one. |
-| D23 | On Postgres the ingestor runs none of the SQLite upkeep: no schema migrations or one-time backfills (D16), no `VACUUM`, `ANALYZE` or WAL checkpoints, and `retention.hopIndexDays > 0` is refused (D19). It creates any missing table from `migrate.PostgresSchema` at startup | Postgres runs autovacuum and autoanalyze itself; the migrations and backfills reshape SQLite history that a Postgres database never has. Each skipped method returns early on Postgres, so `main.go` keeps one startup sequence. |
-| D24 | On Postgres, user management keeps its accounts in a `users` schema of the analyzer database. The server opens it through its own pool whose `search_path` is that schema alone (the analyzer pool stays read-only, D20); the ingestor reads it in read-only sessions. The schema is created at the current users version (6); a later users migration needs a Postgres version before such a binary opens a Postgres store | One database to run, back up and copy; the `search_path` confinement keeps the users pool from naming analyzer tables, as `users.Open` refusing the analyzer file did. A separate role per pool can tighten it further at deployment. The file snapshots of `users.db` (scheduled backups, the admin download) are refused on Postgres: the database's backups cover accounts. |
+| D23 | On Postgres the ingestor runs none of the SQLite upkeep: no schema migrations or one-time backfills (D16), no `VACUUM`, `ANALYZE` or WAL checkpoints, and `retention.hopIndexDays > 0` was refused (D19) until the index was ported (D26). It creates any missing table from `migrate.PostgresSchema` at startup | Postgres runs autovacuum and autoanalyze itself; the migrations and backfills reshape SQLite history that a Postgres database never has. Each skipped method returns early on Postgres, so `main.go` keeps one startup sequence. |
+| D24 | On Postgres, user management keeps its accounts in a `users` schema of the analyzer database. The server opens it through its own pool whose `search_path` is that schema alone (the analyzer pool stays read-only, D20); the ingestor reads it in read-only sessions. The schema is created at the current users version (6); a later users migration needs a Postgres version before such a binary opens a Postgres store | One database to run, back up and copy; the `search_path` confinement keeps the users pool from naming analyzer tables, as `users.Open` refusing the analyzer file did. A separate role per pool can tighten it further at deployment. The file snapshots of `users.db` (scheduled backups, the admin download) were refused on Postgres and are now removed (D25): the database's backups cover accounts. |
+| D25 | The perf page reports Postgres from Postgres: `/api/perf` carries a `database` block (size, shared-buffer hit rate, connections, commits, rollbacks, deadlocks, temp spill, and the largest tables with live and dead rows and their last vacuum and analyze) instead of the `sqlite` one, and `/api/perf/sqlite` is 404 on Postgres. The analyzer backup download (`/api/backup`), the `users.db` download and the scheduled `users.db` snapshots are removed | The SQLite cards showed permanent zeros on Postgres, which read as healthy. Every figure comes from `pg_stat_database` and `pg_stat_user_tables`, catalogue reads of microseconds. Backups belong to the database (CloudNativePG, `pg_dump`); a download through the server would stage the whole database in the pod. |
+| D26 | The hop index (D19) runs on Postgres with the same tables, coverage mark and triggers: one PL/pgSQL function serves the three triggers, and `observation_hops_tokens()` stands in for `json_each` (distinct upper-cased strings of a JSON array). It needs Postgres 16 (`IS JSON`) | The ingestor's backfill and trim and the server's reader stay as they are, so the index invariant and its tests carry over unchanged. `upper()` is ASCII-only like SQLite's because the collation is C (D15). The cast of `path_json` follows the `CASE`: the planner folds a literal into the inlined function, and a cast inside the branch fails on invalid JSON. |
+| D27 | What the binaries handed each other through files (geo-prune requests and results, the multi-byte capability snapshot, the ingestor's stats in `/tmp`) and the geo_filter the server wrote back into `config.json` are tables on Postgres (`store/handoff`: `prune_requests`, `mbcap_snapshot`, `ingestor_stats`, `settings`). The server writes them through a writer of its own with exactly three methods; the ingestor and every server re-read the saved geo_filter (60 s, 30 s) | No shared volume is left, so the server can run as several pods and the config can be a read-only mount. The analyzer sessions stay read-only (D20), and `TestHandoffWriterIsNarrow` pins the writer's methods, so measurement data stays out of the server's reach (#1283). A saved geo_filter now reaches ingest without a restart. |
 
 ## What the spike found
 
@@ -351,6 +355,27 @@ Where the statements are:
 
 Test-first throughout: each slice lands with its conformance cases, and the
 full existing suites must stay green.
+
+**Postgres only (approved 2026-10-22).** Before the prod cutover the fork
+drops SQLite entirely, so what is tested on dev is what prod will run:
+
+- M1 Postgres-native housekeeping: the perf page reports Postgres and the
+  backup downloads go (D25); `corescope-decrypt` reads Postgres. *Done.*
+- M2 the hop index on Postgres (D26). *Done.*
+- M3 the file handoffs become tables (D27). *Done.*
+- M4 every test suite runs on Postgres (a per-test schema built from the
+  real DDL; `CORESCOPE_TEST_PG_DSN` becomes required).
+- M5 SQLite is deleted: dialect branches, SQLite DDL, `PRAGMA`/WAL/`VACUUM`
+  upkeep, `cmd/migrate`, the file handoffs and `dbPath`; no cgo. Only
+  `cmd/topostgres` keeps a SQLite reader (pure Go), for the prod cutover.
+- M6 docs, and the repository cleaned of the upstream project's Docker,
+  compose, GitHub and planning files; the image becomes a lean Kubernetes
+  image and dev runs the server and the ingestor as separate Deployments.
+
+PostGIS was considered and left out: the only table geographic queries
+touch is client RX coverage, empty on dev, and the rest of the geography is
+computed in memory. A generated location column with a spatial index can be
+added there if that table ever grows large.
 
 **Upstream sync** (2026-10-22): manual and as needed, nothing automated or
 scheduled. The fork's `main` follows upstream `master`; merge upstream in

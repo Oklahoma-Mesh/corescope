@@ -9674,7 +9674,7 @@ func (s *PacketStore) loadMultibyteCapFromDB() {
 // nodes.multibyte_* — see readonly_invariant_test.go. This helper is
 // the only side-effect path for capability data leaving the server.
 func (s *PacketStore) publishMultibyteCapSnapshot(entries []MultiByteCapEntry) {
-	if s.db == nil || s.db.path == "" {
+	if s.db == nil || (s.db.path == "" && s.db.handoff == nil) {
 		return
 	}
 	out := make([]mbcapqueue.Entry, 0, len(entries))
@@ -9684,6 +9684,12 @@ func (s *PacketStore) publishMultibyteCapSnapshot(entries []MultiByteCapEntry) {
 			Status:    e.Status,
 			Evidence:  e.Evidence,
 		})
+	}
+	if s.db.handoff != nil {
+		if err := s.db.handoff.PublishMbcap(out); err != nil {
+			log.Printf("[multibyte] publish snapshot: %v", err)
+		}
+		return
 	}
 	if err := mbcapqueue.WriteSnapshot(s.db.path, mbcapqueue.Snapshot{Entries: out}); err != nil {
 		log.Printf("[multibyte] publish snapshot: %v", err)

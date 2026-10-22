@@ -15,6 +15,7 @@ import (
 	"github.com/meshcore-analyzer/store/clientrx"
 	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/handoff"
 	"github.com/meshcore-analyzer/store/ingeststate"
 	"github.com/meshcore-analyzer/store/neighborstore"
 	"github.com/meshcore-analyzer/store/nodestore"
@@ -29,7 +30,7 @@ import (
 const PostgresSchema = txstore.PostgresDDL + nodestore.PostgresDDL + observerstore.PostgresDDL +
 	obsmetrics.PostgresDDL + dropped.PostgresDDL + rewritefeed.PostgresDDL +
 	clientrx.PostgresReceptionsDDL + clientrx.PostgresRfDDL + declregions.PostgresDDL + advertevidence.PostgresDDL +
-	neighborstore.PostgresDDL + ingeststate.PostgresDDL + clientnames.PostgresDDL
+	neighborstore.PostgresDDL + ingeststate.PostgresDDL + clientnames.PostgresDDL + handoff.PostgresDDL
 
 // Step copies one table group. Tables lists the SQLite tables it copies, so a
 // caller can count the source rows it should see.

@@ -26,6 +26,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/meshcore-analyzer/dbconfig"
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 func main() {
@@ -129,6 +130,16 @@ func main() {
 	if lc := newLinkedCompanionFilter(cfg); lc != nil {
 		store.linkedCompanions = lc
 		go lc.refreshLoop()
+	}
+
+	// A geo_filter an admin saved replaces config.json's (Postgres, M3).
+	if changed, err := store.RefreshGeoFilter(); err != nil {
+		log.Printf("[geofilter] reading the saved filter: %v", err)
+	} else if changed {
+		log.Printf("[geofilter] using the filter saved in the database over config.json")
+	}
+	if store.dialect == dialect.Postgres {
+		go store.refreshGeoFilterLoop()
 	}
 
 	regionSet := newRegionKeySet(cfg)
@@ -1207,7 +1218,7 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 				return
 			}
 			foreign := false
-			if !NodePassesGeoFilter(decoded.Payload.Lat, decoded.Payload.Lon, cfg.GeoFilter) {
+			if !NodePassesGeoFilter(decoded.Payload.Lat, decoded.Payload.Lon, store.GeoFilter(cfg.GeoFilter)) {
 				if cfg.ForeignAdverts.IsDropMode() {
 					return
 				}

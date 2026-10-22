@@ -81,6 +81,9 @@ type Store struct {
 	db    *sql.DB
 	path  string // filesystem path to the SQLite DB (used to resolve queue dirs)
 	Stats DBStats
+	// savedGeoFilter is the geo_filter saved in the database, nil until
+	// RefreshGeoFilter finds one (GeoFilter).
+	savedGeoFilter atomic.Pointer[savedGeoFilter]
 	// plannerStatsAt is when RefreshPlannerStats last succeeded in this
 	// process, in Unix nanoseconds (0: not yet).
 	plannerStatsAt atomic.Int64

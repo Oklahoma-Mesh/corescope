@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/prunequeue"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/handoff"
 )
 
 // DeleteNodesByPubkeys deletes nodes by public key. Returns the count deleted.
@@ -58,8 +60,13 @@ func (s *Store) DeleteNodesByPubkeys(pubkeys []string) (int64, error) {
 // result-<id>.json and removes the request file (atomic, via os.Rename in
 // prunequeue.WriteResult).
 //
-// Safe to call from a ticker — no-op when the queue is empty.
+// Safe to call from a ticker — no-op when the queue is empty. On Postgres the
+// queue is the prune_requests table (runPendingPruneRequestsDB).
 func (s *Store) RunPendingPruneRequests() {
+	if s.dialect == dialect.Postgres {
+		s.runPendingPruneRequestsDB()
+		return
+	}
 	paths, err := prunequeue.ListPending(s.path)
 	if err != nil {
 		log.Printf("[prune-queue] list pending failed: %v", err)
@@ -92,6 +99,31 @@ func (s *Store) RunPendingPruneRequests() {
 			log.Printf("[prune-queue] request %s deleted %d node(s) in %s", req.ID, deleted, time.Since(start))
 		}
 		if werr := prunequeue.WriteResult(s.path, res); werr != nil {
+			log.Printf("[prune-queue] write result for %s failed: %v", req.ID, werr)
+		}
+	}
+}
+
+// runPendingPruneRequestsDB is RunPendingPruneRequests on Postgres: the
+// server's requests come from prune_requests and each result goes back there.
+func (s *Store) runPendingPruneRequestsDB() {
+	reqs, err := handoff.PendingPrunes(s.db)
+	if err != nil {
+		log.Printf("[prune-queue] list pending failed: %v", err)
+		return
+	}
+	for _, req := range reqs {
+		log.Printf("[prune-queue] processing request %s: %d pubkey(s) (%s)", req.ID, len(req.Pubkeys), req.Reason)
+		start := time.Now()
+		deleted, derr := s.DeleteNodesByPubkeys(req.Pubkeys)
+		res := handoff.PruneResult{ID: req.ID, RequestedAt: req.RequestedAt, CompletedAt: time.Now().UTC(), Deleted: deleted}
+		if derr != nil {
+			res.Error = derr.Error()
+			log.Printf("[prune-queue] request %s FAILED after %s: %v", req.ID, time.Since(start), derr)
+		} else {
+			log.Printf("[prune-queue] request %s deleted %d node(s) in %s", req.ID, deleted, time.Since(start))
+		}
+		if werr := handoff.CompletePrune(s.db, res); werr != nil {
 			log.Printf("[prune-queue] write result for %s failed: %v", req.ID, werr)
 		}
 	}

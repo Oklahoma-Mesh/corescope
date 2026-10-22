@@ -50,10 +50,11 @@ type DB struct {
 	advertEvidenceReadHook func()      // test-only: immediately before a bulk mask query
 	conn                   *sql.DB
 	dialect                dialect.Dialect // SQL flavour of conn; the zero value is SQLite
-	// path is the SQLite database file. On Postgres it is still the configured
-	// dbPath: the file handoffs to the ingestor (prunequeue, mbcapqueue) live
-	// in its directory.
+	// path is the SQLite database file, beside which the file handoffs to the
+	// ingestor live (prunequeue, mbcapqueue). On Postgres those are tables,
+	// written through handoff (nil on SQLite).
 	path                    string
+	handoff                 *handoffWriter
 	isV3                    bool // v3 schema: observer_idx in observations (vs observer_id in v2)
 	hasResolvedPath         bool // observations table has resolved_path column
 	hasObsRawHex            bool // observations table has raw_hex column (#881)
@@ -178,6 +179,7 @@ func OpenDB(path string) (*DB, error) {
 // dataPath is the configured dbPath, whose directory holds the file handoffs
 // to the ingestor.
 func OpenPostgres(dsn, dataPath string) (*DB, error) {
+	writerDSN := dsn
 	dsn, err := pgReadOnlyDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -192,7 +194,15 @@ func OpenPostgres(dsn, dataPath string) (*DB, error) {
 		conn.Close()
 		return nil, err
 	}
-	return openWith(conn, dialect.Postgres, dataPath)
+	db, err := openWith(conn, dialect.Postgres, dataPath)
+	if err != nil {
+		return nil, err
+	}
+	if db.handoff, err = openHandoffWriter(writerDSN); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 // pgReadOnlyDSN adds default_transaction_read_only=on to a Postgres
@@ -295,6 +305,9 @@ func (db *DB) Close() error {
 	// error (778)" on it. Attempting it emitted a misleading storage-fault line
 	// on every shutdown that wasted incident investigation time (#1901); the
 	// ingestor (the writer) owns checkpointing.
+	if db.handoff != nil {
+		db.handoff.close()
+	}
 	return db.conn.Close()
 }
 
