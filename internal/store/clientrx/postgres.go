@@ -2,8 +2,8 @@ package clientrx
 
 import (
 	"database/sql"
-	"fmt"
-	"strings"
+
+	"github.com/meshcore-analyzer/store/pgcopy"
 )
 
 // PostgresReceptionsDDL creates client_receptions and client_observers on
@@ -45,68 +45,20 @@ func CopyReceptionsToPostgres(src, dst *sql.DB) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-
-	n, err := copyRows(src, tx,
-		`SELECT id, rx_pubkey, heard_key, heard_keylen, rssi, snr, lat, lon, pos_acc_m, rx_at, ingested_at, src FROM client_receptions ORDER BY id`,
-		`INSERT INTO client_receptions (id, rx_pubkey, heard_key, heard_keylen, rssi, snr, lat, lon, pos_acc_m, rx_at, ingested_at, src)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-		func(rows *sql.Rows) ([]interface{}, error) {
-			var id, keylen int64
-			var rxPub, heard, rxAt, ingested, srcCol string
-			var rssi sql.NullInt64
-			var snr, acc sql.NullFloat64
-			var lat, lon float64
-			err := rows.Scan(&id, &rxPub, &heard, &keylen, &rssi, &snr, &lat, &lon, &acc, &rxAt, &ingested, &srcCol)
-			return []interface{}{id, rxPub, heard, keylen, rssi, snr, lat, lon, acc, rxAt, ingested, srcCol}, err
-		})
+	n, err := pgcopy.Table(src, tx, "client_receptions",
+		"id, rx_pubkey, heard_key, heard_keylen, rssi, snr, lat, lon, pos_acc_m, rx_at, ingested_at, src",
+		"issiiffffsss", "id")
 	if err != nil {
-		return n, fmt.Errorf("client_receptions: %w", err)
+		return n, err
 	}
-	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('client_receptions', 'id'),
-		COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM client_receptions`); err != nil {
-		return n, fmt.Errorf("move client_receptions id sequence: %w", err)
+	if err := pgcopy.MoveSequence(tx, "client_receptions", "id"); err != nil {
+		return n, err
 	}
-
-	m, err := copyRows(src, tx,
-		`SELECT pubkey, name, last_seen FROM client_observers ORDER BY pubkey`,
-		`INSERT INTO client_observers (pubkey, name, last_seen) VALUES ($1, $2, $3)`,
-		func(rows *sql.Rows) ([]interface{}, error) {
-			var pk string
-			var name, seen sql.NullString
-			err := rows.Scan(&pk, &name, &seen)
-			return []interface{}{pk, name, seen}, err
-		})
+	m, err := pgcopy.Table(src, tx, "client_observers", "pubkey, name, last_seen", "sss", "pubkey")
 	if err != nil {
-		return n + m, fmt.Errorf("client_observers: %w", err)
+		return n + m, err
 	}
 	return n + m, tx.Commit()
-}
-
-// copyRows streams every row of selectSQL on src through scan into insertSQL
-// on tx. Returns the rows copied.
-func copyRows(src *sql.DB, tx *sql.Tx, selectSQL, insertSQL string, scan func(*sql.Rows) ([]interface{}, error)) (int64, error) {
-	rows, err := src.Query(selectSQL)
-	if err != nil {
-		return 0, fmt.Errorf("read sqlite: %w", err)
-	}
-	defer rows.Close()
-	ins, err := tx.Prepare(insertSQL)
-	if err != nil {
-		return 0, err
-	}
-	defer ins.Close()
-	var n int64
-	for rows.Next() {
-		vals, err := scan(rows)
-		if err != nil {
-			return n, fmt.Errorf("read sqlite row: %w", err)
-		}
-		if _, err := ins.Exec(vals...); err != nil {
-			return n, fmt.Errorf("insert row %d: %w", n+1, err)
-		}
-		n++
-	}
-	return n, rows.Err()
 }
 
 // PostgresRfDDL creates client_rf_samples and client_rx_observations on
@@ -170,7 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_crf_prune ON client_rf_samples (sampled_at);
 CREATE INDEX IF NOT EXISTS idx_crf_track ON client_rf_samples (rx_pubkey, sampled_at);
 `
 
-// rfCopies lists the RF tables' copy columns and their kinds for scanNullable.
+// rfCopies lists the RF tables' copy columns and their pgcopy kinds.
 var rfCopies = []struct{ table, cols, kinds string }{
 	{"client_rx_observations",
 		"id, rx_pubkey, rx_at, ingested_at, pkt_hash, route_type, payload_type, code1, code2, scope_name, hash_size, hop_count, path_json, forwarder, snr, rssi, lat, lon, pos_acc_m",
@@ -191,62 +143,14 @@ func CopyRfToPostgres(src, dst *sql.DB) (int64, error) {
 	defer tx.Rollback()
 	var total int64
 	for _, c := range rfCopies {
-		n, err := copyRows(src, tx,
-			"SELECT "+c.cols+" FROM "+c.table+" ORDER BY id",
-			"INSERT INTO "+c.table+" ("+c.cols+") VALUES ("+dollarList(len(c.kinds))+")",
-			scanNullable(c.kinds))
+		n, err := pgcopy.Table(src, tx, c.table, c.cols, c.kinds, "id")
 		total += n
 		if err != nil {
-			return total, fmt.Errorf("%s: %w", c.table, err)
+			return total, err
 		}
-		if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('` + c.table + `', 'id'),
-			COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM ` + c.table); err != nil {
-			return total, fmt.Errorf("move %s id sequence: %w", c.table, err)
+		if err := pgcopy.MoveSequence(tx, c.table, "id"); err != nil {
+			return total, err
 		}
 	}
 	return total, tx.Commit()
-}
-
-// scanNullable scans one row whose columns have the given kinds ('s' text,
-// 'i' integer, 'f' float; every column nullable) into insertable values.
-func scanNullable(kinds string) func(*sql.Rows) ([]interface{}, error) {
-	return func(rows *sql.Rows) ([]interface{}, error) {
-		dest := make([]interface{}, len(kinds))
-		for i, k := range kinds {
-			switch k {
-			case 's':
-				dest[i] = new(sql.NullString)
-			case 'i':
-				dest[i] = new(sql.NullInt64)
-			case 'f':
-				dest[i] = new(sql.NullFloat64)
-			default:
-				return nil, fmt.Errorf("scanNullable: unknown kind %q", k)
-			}
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		vals := make([]interface{}, len(dest))
-		for i, d := range dest {
-			switch v := d.(type) {
-			case *sql.NullString:
-				vals[i] = *v
-			case *sql.NullInt64:
-				vals[i] = *v
-			case *sql.NullFloat64:
-				vals[i] = *v
-			}
-		}
-		return vals, nil
-	}
-}
-
-// dollarList returns "$1, $2, …, $n".
-func dollarList(n int) string {
-	parts := make([]string, n)
-	for i := range parts {
-		parts[i] = fmt.Sprintf("$%d", i+1)
-	}
-	return strings.Join(parts, ", ")
 }

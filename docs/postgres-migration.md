@@ -67,6 +67,8 @@ harness in the nested module `store/conformance`.
 | D4 | `REAL` maps to `DOUBLE PRECISION` | SQLite `REAL` is an 8-byte float; `real` in Postgres is 4 bytes. |
 | D5 | `INSERT OR REPLACE` becomes `ON CONFLICT (...) DO UPDATE SET` every column from `EXCLUDED` | `OR REPLACE` replaces the whole row, NULLs included; a merge would keep stale values. |
 | D6 | Postgres DDL lives next to the package's queries for now (`PostgresDDL`) | A real migration runner for Postgres comes with the runtime wiring (phase 3), not before. |
+| D15 | The Postgres database uses the `C` collation; the runtime checks `datcollate` at startup and refuses anything else | Text comparison follows the collation. `C` compares bytes, like SQLite, which D3's text timestamps and every `ORDER BY` over keys rely on: under `en-US`, `'ab12' < 'AB12'` flips. CloudNativePG creates databases with `C` by default (checked on the cluster); the conformance database uses it too. |
+| D16 | One-time SQLite migrations and backfills (lowercasing keys, recounting adverts, adding columns, ...) get no Postgres version | A Postgres database starts at the final schema and receives already-migrated data (the cutover runs the fork's SQLite migrations first); on a fresh install they would have nothing to do. Only steady-state statements are ported. |
 
 ## What the spike found
 
@@ -109,6 +111,17 @@ dropped-packet prune compares an RFC 3339 cutoff with that stored text, so on
 the cutoff day `' '` sorts before `'T'` and every row from that day is pruned
 whatever its time (up to a day early). Fixing it is a behaviour change for a
 separate commit, once Postgres-native timestamps arrive.
+
+The `nodes` slice added:
+- SQLite's two-argument `MIN`/`MAX` become `LEAST`/`GREATEST`. They differ on
+  NULL (SQLite returns NULL, Postgres skips it); the node upsert's arguments
+  can never be NULL, which the conformance case pins.
+- Inside `ON CONFLICT ... DO UPDATE`, existing-row columns are qualified
+  (`nodes.name`), which both databases accept.
+- `pgcopy` checks each copied column's declared kind against the Postgres
+  column type before copying. Postgres accepts a text value for an integer
+  column as long as it parses, so a wrong kind would otherwise pass every
+  test and only fail on an odd value mid-migration.
 
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,

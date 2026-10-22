@@ -11,6 +11,7 @@ import (
 
 	"github.com/meshcore-analyzer/store/declregions"
 	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/nodestore"
 )
 
 // declaredRegionStat is one region name as reported over RF, with the two
@@ -109,27 +110,13 @@ func (s *Store) declaredRegionSources() ([]declaredRegionStat, error) {
 		}
 	}
 
-	rows, err := s.db.Query(`
-		SELECT COALESCE(configured_scope, ''), COALESCE(configured_scope_at, '')
-		FROM nodes
-		WHERE configured_scope IS NOT NULL AND configured_scope != ''
-	`)
+	reports, err := nodestore.NewReader(s.db, dialect.SQLite).ConfiguredScopes()
 	if err != nil {
 		return nil, fmt.Errorf("declared regions from configured_scope: %w", err)
 	}
-	for rows.Next() {
-		var csv, at string
-		if err := rows.Scan(&csv, &at); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("declared regions from configured_scope scan: %w", err)
-		}
-		count(csv, at)
+	for _, r := range reports {
+		count(r.Scope, r.ReportedAt)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, fmt.Errorf("declared regions from configured_scope rows: %w", err)
-	}
-	rows.Close()
 
 	if ndr := declregions.NewReader(s.db, dialect.SQLite); ndr.Present() {
 		latest, err := ndr.LatestPerTarget()

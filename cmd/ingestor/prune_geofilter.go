@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/meshcore-analyzer/prunequeue"
@@ -31,12 +30,6 @@ func (s *Store) DeleteNodesByPubkeys(pubkeys []string) (int64, error) {
 			end = len(pubkeys)
 		}
 		batch := pubkeys[start:end]
-		placeholders := strings.Repeat("?,", len(batch))
-		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]interface{}, len(batch))
-		for i, pk := range batch {
-			args[i] = pk
-		}
 		// Cascade cleanup: a node row carries the canonical identity, but
 		// observations/transmissions reference the pubkey too via observer
 		// metadata and originator fields. There are no FK constraints in
@@ -48,11 +41,10 @@ func (s *Store) DeleteNodesByPubkeys(pubkeys []string) (int64, error) {
 		// referenced observation/transmission history is retained for
 		// audit; operators can run the regular packet-retention prune to
 		// age it out. If a future schema introduces FKs, revisit.
-		res, err := s.db.Exec("DELETE FROM nodes WHERE public_key IN ("+placeholders+")", args...)
+		n, err := s.nodesWriter.DeleteKeys(batch)
 		if err != nil {
 			return total, fmt.Errorf("delete batch [%d:%d]: %w", start, end, err)
 		}
-		n, _ := res.RowsAffected()
 		total += n
 	}
 	return total, nil

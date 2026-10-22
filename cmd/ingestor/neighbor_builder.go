@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/nodestore"
 )
 
 // NeighborEdgesBuilderInterval is how often the ingestor rescans
@@ -317,18 +319,13 @@ type prefixIndex map[string][]string
 // map. We index every 1-byte (2 hex char) prefix length the firmware
 // uses (1, 2, 3, 4, 6, 8). Memory cost is O(nodes × len(prefixLens)).
 func buildPrefixIndex(db *sql.DB) (prefixIndex, error) {
-	rows, err := db.Query(`SELECT public_key FROM nodes`)
+	keys, err := nodestore.NewReader(db, dialect.SQLite).PublicKeys()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	idx := make(prefixIndex, 1024)
 	var prefixLens = []int{1 * 2, 2 * 2, 3 * 2, 4 * 2, 6 * 2, 8 * 2}
-	for rows.Next() {
-		var pk string
-		if err := rows.Scan(&pk); err != nil {
-			continue
-		}
+	for _, pk := range keys {
 		pkLower := strings.ToLower(pk)
 		for _, n := range prefixLens {
 			if len(pkLower) < n {
