@@ -171,17 +171,14 @@ func containsCI(s, sub string) bool {
 // RunMultibyteCapPersist on legacy DBs that pre-date the
 // internal/dbschema migration (#1386).
 func (s *Store) hasMultibyteSupColumns() bool {
-	rows, err := s.db.Query(`PRAGMA table_info(nodes)`)
+	rows, err := s.db.Query(s.dialect.ColumnNames(), "nodes")
 	if err != nil {
 		return false
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt interface{}
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			return false
 		}
 		if name == "multibyte_sup" {

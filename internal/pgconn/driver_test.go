@@ -116,3 +116,11 @@ func TestDriverRunsQuestionMarkSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The test database is created with the C collation (D15), like CloudNativePG
+// creates them.
+func TestCheckCollationAcceptsC(t *testing.T) {
+	if err := CheckCollation(openTest(t)); err != nil {
+		t.Fatal(err)
+	}
+}

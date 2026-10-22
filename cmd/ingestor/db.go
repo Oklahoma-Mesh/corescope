@@ -17,9 +17,11 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/packetpath"
+	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/advertevidence"
 	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/dropped"
+	"github.com/meshcore-analyzer/store/migrate"
 	"github.com/meshcore-analyzer/store/nodestore"
 	"github.com/meshcore-analyzer/store/observerstore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
@@ -96,6 +98,7 @@ type Store struct {
 	nodesWriter              *nodestore.Writer
 	observersWriter          *observerstore.Writer
 	txWriter                 *txstore.Writer
+	dialect                  dialect.Dialect // SQL flavour of db; the zero value is SQLite
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
@@ -137,6 +140,53 @@ const relayTouchedMaxEntries = 50000
 // v3 schema that is compatible with the Node.js server.
 func OpenStore(dbPath string) (*Store, error) {
 	return OpenStoreWithInterval(dbPath, 300)
+}
+
+// OpenPostgresStore opens a Postgres analyzer database for ingest, creating
+// any missing table (migrate.PostgresSchema). None of the SQLite migrations
+// run: a Postgres database is created at the final schema, empty or copied
+// from a migrated SQLite file (D16). The database must order text byte by
+// byte (D15).
+func OpenPostgresStore(dsn string, sampleIntervalSec int) (*Store, error) {
+	db, err := pgconn.Open(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("opening db: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("pinging db: %w", err)
+	}
+	// One connection, as on SQLite: every write already queues on writerMu,
+	// and the single-connection shape keeps behaviour the same (D7, D11).
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := pgconn.CheckCollation(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(migrate.PostgresSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("applying schema: %w", err)
+	}
+	// With no history there is nothing for the advert evidence backfill to
+	// recover; a copied database brings its own (finished) record.
+	if _, err := db.Exec(`INSERT INTO _async_migrations (name, status) VALUES ('advert_route_evidence_v1', 'done') ON CONFLICT DO NOTHING`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("recording the evidence backfill: %w", err)
+	}
+
+	s := &Store{db: db, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
+	if err := s.prepareStatements(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("preparing statements: %w", err)
+	}
+	if err := s.LoadScopeMatchTotals(); err != nil {
+		log.Printf("[regions] restoring scope-match tally: %v", err)
+	}
+	var evidenceStatus string
+	_ = db.QueryRow(`SELECT status FROM _async_migrations WHERE name='advert_route_evidence_v1'`).Scan(&evidenceStatus)
+	s.advertEvidenceComplete.Store(evidenceStatus == "done")
+	return s, nil
 }
 
 // OpenStoreWithInterval opens or creates a SQLite DB with a configurable sample interval.
@@ -948,22 +998,22 @@ func (s *Store) prepareStatements() error {
 	// backfill completes. Recorded in _migrations under
 	// "tx_last_seen_backfill_v1".
 	// PREFLIGHT: async=true reason="prepared-statement row-level UPDATE BY PRIMARY KEY (transmissions.id) — single-row touch per observation, indexed by PK, constant-time at any scale. Not a migration."
-	s.txWriter, err = txstore.NewWriter(s.db, dialect.SQLite)
+	s.txWriter, err = txstore.NewWriter(s.db, s.dialect)
 	if err != nil {
 		return err
 	}
 
-	s.nodesWriter, err = nodestore.NewWriter(s.db, dialect.SQLite)
+	s.nodesWriter, err = nodestore.NewWriter(s.db, s.dialect)
 	if err != nil {
 		return fmt.Errorf("preparing node statements: %w", err)
 	}
 
-	s.observersWriter, err = observerstore.NewWriter(s.db, dialect.SQLite)
+	s.observersWriter, err = observerstore.NewWriter(s.db, s.dialect)
 	if err != nil {
 		return err
 	}
 
-	s.metricsWriter, err = obsmetrics.NewWriter(s.db, dialect.SQLite)
+	s.metricsWriter, err = obsmetrics.NewWriter(s.db, s.dialect)
 	if err != nil {
 		return err
 	}
@@ -1359,6 +1409,9 @@ func (s *Store) PruneOldMetrics(retentionDays int) (int64, error) {
 // CheckAutoVacuum inspects the current auto_vacuum mode and logs a warning
 // if not INCREMENTAL. Performs opt-in full VACUUM if db.vacuumOnStartup is set (#919).
 func (s *Store) CheckAutoVacuum(cfg *Config) {
+	if s.dialect == dialect.Postgres {
+		return // Postgres runs autovacuum itself
+	}
 	var autoVacuum int
 	if err := s.db.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
 		log.Printf("[db] warning: could not read auto_vacuum: %v", err)
@@ -1403,6 +1456,9 @@ func (s *Store) CheckAutoVacuum(cfg *Config) {
 // RunIncrementalVacuum returns free pages to the OS (#919).
 // Safe to call on auto_vacuum=NONE databases (noop).
 func (s *Store) RunIncrementalVacuum(pages int) {
+	if s.dialect == dialect.Postgres {
+		return
+	}
 	// Tagged for /api/perf writer-lock visibility (#1340).
 	if _, err := s.instrumentedExec("vacuum", fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages)); err != nil {
 		log.Printf("[vacuum] incremental_vacuum error: %v", err)
@@ -1452,7 +1508,7 @@ func (s *Store) RunIncrementalVacuum(pages int) {
 // Returns whether the statistics were refreshed. This function owns its
 // logging; callers need add nothing.
 func (s *Store) RefreshPlannerStats(analysisLimit int) bool {
-	if analysisLimit < 0 {
+	if analysisLimit < 0 || s.dialect == dialect.Postgres { // autoanalyze keeps Postgres's statistics
 		return false
 	}
 	first := !s.hasPlannerStats()
@@ -1604,6 +1660,9 @@ func (s *Store) hasPlannerStats() bool {
 // TRUNCATE resets the WAL file to zero bytes when all frames are checkpointed;
 // if active readers hold frames, it checkpoints what it can and leaves the rest.
 func (s *Store) Checkpoint() int {
+	if s.dialect == dialect.Postgres {
+		return 0 // no WAL file to fold back
+	}
 	var busy, walFrames, checkpointed int
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &walFrames, &checkpointed); err != nil {
 		log.Printf("[db] WAL checkpoint error: %v", err)
@@ -1621,6 +1680,9 @@ func (s *Store) Checkpoint() int {
 // because new observations get path_json at write time; this only touches NULL rows.
 // Idempotent: skips if migration already recorded.
 func (s *Store) BackfillPathJSONAsync() {
+	if s.dialect == dialect.Postgres {
+		return // SQLite history: a Postgres database starts migrated (D16)
+	}
 	s.backfillWg.Add(1)
 	go func() {
 		defer s.backfillWg.Done()
@@ -2052,7 +2114,7 @@ type DroppedPacket struct {
 
 // InsertDroppedPacket records a rejected packet in the dropped_packets table.
 func (s *Store) InsertDroppedPacket(dp *DroppedPacket) error {
-	err := dropped.NewWriter(s.db, dialect.SQLite).Insert(dropped.Packet{
+	err := dropped.NewWriter(s.db, s.dialect).Insert(dropped.Packet{
 		Hash: dp.Hash, RawHex: dp.RawHex, Reason: dp.Reason,
 		ObserverID: dp.ObserverID, ObserverName: dp.ObserverName,
 		NodePubKey: dp.NodePubKey, NodeName: dp.NodeName,
@@ -2071,7 +2133,7 @@ func (s *Store) PruneDroppedPackets(retentionDays int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
-	n, err := dropped.NewWriter(s.db, dialect.SQLite).Prune(cutoff)
+	n, err := dropped.NewWriter(s.db, s.dialect).Prune(cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune dropped packets: %w", err)
 	}

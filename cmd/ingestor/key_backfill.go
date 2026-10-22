@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/meshcore-analyzer/store/dialect"
+	"github.com/meshcore-analyzer/store/ingeststate"
 	"github.com/meshcore-analyzer/store/rewritefeed"
 )
 
@@ -162,7 +162,7 @@ func (b *keyBackfiller) pass(ctx context.Context) {
 
 // pruneFeed drops feed rows older than txRewriteFeedRetention.
 func (b *keyBackfiller) pruneFeed(ctx context.Context) {
-	if err := rewritefeed.NewWriter(dialect.SQLite).Prune(ctx, b.store.db,
+	if err := rewritefeed.NewWriter(b.store.dialect).Prune(ctx, b.store.db,
 		time.Now().Add(-txRewriteFeedRetention).Unix()); err != nil && ctx.Err() == nil {
 		log.Printf("[key-backfill] pruning tx_rewrite_feed: %v", err)
 	}
@@ -416,7 +416,7 @@ func (b *keyBackfiller) resumeOrStart(ctx context.Context, kind, runFP string) (
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM transmissions`).Scan(&upper); err != nil {
 		return 0, 0, 0, fmt.Errorf("backfill upper bound: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO key_backfill_state(kind, run_fp, cursor, upper, rewritten) VALUES(?,?,0,?,0)`,
+	if _, err := db.ExecContext(ctx, ingeststate.StartKeyBackfillSQL,
 		kind, runFP, upper); err != nil {
 		return 0, 0, 0, fmt.Errorf("start backfill run: %w", err)
 	}
@@ -432,7 +432,7 @@ func finishRun(ctx context.Context, db *sql.DB, kind, runFP string, all []string
 	}
 	defer tx.Rollback()
 	for _, fp := range all {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO key_backfill_done(kind, key_fp) VALUES(?,?)`, kind, fp); err != nil {
+		if _, err := tx.ExecContext(ctx, ingeststate.KeyBackfillDoneSQL, kind, fp); err != nil {
 			return fmt.Errorf("record done key: %w", err)
 		}
 	}
@@ -596,7 +596,7 @@ func (b *keyBackfiller) commit(ctx context.Context, kind, runFP string, next int
 			continue // resolved meanwhile by someone else; theirs stands
 		}
 		n++
-		if err := rewritefeed.NewWriter(dialect.SQLite).Append(ctx, tx, int64(r.id)); err != nil {
+		if err := rewritefeed.NewWriter(b.store.dialect).Append(ctx, tx, int64(r.id)); err != nil {
 			return 0, fmt.Errorf("feed tx %d: %w", r.id, err)
 		}
 		// A node whose default_scope is still unknown gets the region its own

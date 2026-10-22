@@ -7,4 +7,8 @@ require (
 	github.com/meshcore-analyzer/dbschema v0.0.0
 )
 
+require github.com/meshcore-analyzer/store v0.0.0 // indirect
+
 replace github.com/meshcore-analyzer/dbschema => ../../internal/dbschema
+
+replace github.com/meshcore-analyzer/store => ../../internal/store

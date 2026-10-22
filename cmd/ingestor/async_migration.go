@@ -35,6 +35,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+
+	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // ensureAsyncMigrationsTable creates the bookkeeping table used by
@@ -67,6 +69,12 @@ func ensureAsyncMigrationsTable(db *sql.DB) error {
 //   - The caller's WaitGroup tracks the goroutine so tests/shutdown can
 //     wait via Store.WaitForAsyncMigrations().
 func (s *Store) RunAsyncMigration(ctx context.Context, name string, fn func(context.Context, *sql.DB) error) error {
+	if s.dialect == dialect.Postgres {
+		// Every async migration so far reshapes SQLite history; a Postgres
+		// database is created at the final schema with migrated data (D16).
+		log.Printf("[migration/async] %s: not needed on Postgres", name)
+		return nil
+	}
 	if err := ensureAsyncMigrationsTable(s.db); err != nil {
 		return fmt.Errorf("ensure _async_migrations: %w", err)
 	}

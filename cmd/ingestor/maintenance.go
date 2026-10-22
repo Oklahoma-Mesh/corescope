@@ -122,7 +122,7 @@ func (s *Store) PruneOldClientReceptions(days int) (int64, error) {
 	err := s.WriterTx("prune_client_receptions", func(tx *sql.Tx) error {
 		// Also drops companion name rows not refreshed within the window.
 		var err error
-		n, err = clientrx.NewWriter(s.db, dialect.SQLite).PruneReceptions(tx, cutoff)
+		n, err = clientrx.NewWriter(s.db, s.dialect).PruneReceptions(tx, cutoff)
 		return err
 	})
 	if err != nil {
@@ -146,7 +146,7 @@ func (s *Store) PruneOldClientRxObservations(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	n, err := clientrx.NewWriter(s.db, dialect.SQLite).PruneRxObservations(cutoff)
+	n, err := clientrx.NewWriter(s.db, s.dialect).PruneRxObservations(cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -168,7 +168,7 @@ func (s *Store) PruneOldClientRfSamples(days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(rxTimeMillisLayout)
-	n, err := clientrx.NewWriter(s.db, dialect.SQLite).PruneRfSamples(cutoff)
+	n, err := clientrx.NewWriter(s.db, s.dialect).PruneRfSamples(cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -205,7 +205,7 @@ func (s *Store) PruneOldClientDeclaredRegions(days int) (int64, error) {
 // specific side of it.
 func (s *Store) pruneOldClientDeclaredRegionsAt(cutoffInstant time.Time) (int64, error) {
 	cutoff := cutoffInstant.Format(rxTimeMillisLayout)
-	return declregions.NewWriter(s.db, dialect.SQLite).Prune(cutoff)
+	return declregions.NewWriter(s.db, s.dialect).Prune(cutoff)
 }
 
 // SoftDeleteBlacklistedObservers marks observers in the blacklist as
@@ -261,6 +261,12 @@ type FromPubkeyBackfillStats struct {
 // Chunked + yields between batches. Safe to call repeatedly; once a row
 // is set to either "" or hex it never matches the WHERE clause again.
 func (s *Store) BackfillFromPubkey(chunkSize int, yieldDuration time.Duration, progress func(total, processed int64, done bool)) {
+	if s.dialect == dialect.Postgres {
+		if progress != nil {
+			progress(0, 0, true)
+		}
+		return // SQLite history: a Postgres database starts migrated (D16)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[backfill] from_pubkey panic recovered: %v", r)
