@@ -1,6 +1,6 @@
 # corescope-decrypt
 
-Standalone CLI tool to decrypt and export MeshCore hashtag channel messages from a CoreScope SQLite database.
+Standalone CLI tool to decrypt and export MeshCore hashtag channel messages from a CoreScope database (Postgres, or a SQLite file).
 
 ## Why
 
@@ -45,8 +45,12 @@ The binary is statically linked — no dependencies, runs on any Linux.
 ## Usage
 
 ```
+corescope-decrypt --channel NAME --postgres DSN [--format FORMAT] [--output FILE]
 corescope-decrypt --channel NAME --db PATH [--format FORMAT] [--output FILE]
 ```
+
+`--postgres` defaults to `$CORESCOPE_POSTGRES_DSN`, so inside the CoreScope container, which
+has it set, `--channel` is enough. The session is read-only. `--db` reads a SQLite file instead.
 
 Run `corescope-decrypt --help` for full flag documentation.
 
@@ -138,5 +142,5 @@ go test -v ./...
 
 - **Hashtag channels only.** Only channels where the key is derived from `SHA-256("#name")` are supported. Custom PSK channels require the raw key (not implemented).
 - **No DM decryption.** Direct messages (`TXT_MSG`) use per-peer asymmetric encryption and cannot be decrypted by this tool.
-- **Read-only.** The tool opens the database in read-only mode and never modifies it.
+- **Read-only.** The tool opens the database read-only (a read-only Postgres session) and never modifies it.
 - **Timestamps are UTC.** The sender's embedded timestamp is used when available, displayed in UTC.

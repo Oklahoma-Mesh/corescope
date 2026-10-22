@@ -22,6 +22,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/prunequeue"
+	"github.com/meshcore-analyzer/store/dialect"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -319,7 +320,6 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.Handle("/api/admin/prune-geo-filter/status", s.requireAdmin(http.HandlerFunc(s.handlePruneGeoFilterStatus))).Methods("GET")
 	r.Handle("/api/debug/affinity", s.requireAdmin(http.HandlerFunc(s.handleDebugAffinity))).Methods("GET")
 	r.Handle("/api/dropped-packets", s.requireAdmin(http.HandlerFunc(s.handleDroppedPackets))).Methods("GET")
-	r.Handle("/api/backup", s.requireAdmin(http.HandlerFunc(s.handleBackup))).Methods("GET")
 
 	// Packet endpoints
 	r.HandleFunc("/api/packets/observations", s.handleBatchObservations).Methods("POST")
@@ -1074,9 +1074,13 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		breakdownNote = memBreakdownNote
 	}
 
-	// SQLite stats
+	// Database stats: the Postgres block, or on SQLite the file's.
 	var sqliteStats *SqliteStats
-	if s.db != nil {
+	var dbStats *DatabaseStats
+	if s.db != nil && s.db.dialect == dialect.Postgres {
+		ds := s.db.GetPostgresStats()
+		dbStats = &ds
+	} else if s.db != nil {
 		ss := s.db.GetDBSizeStatsTyped()
 		sqliteStats = &ss
 	}
@@ -1090,6 +1094,7 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		Cache:               perfCS,
 		PacketStore:         pktStoreStats,
 		Sqlite:              sqliteStats,
+		Database:            dbStats,
 		MemoryBreakdown:     memBreakdown,
 		MemoryBreakdownNote: breakdownNote,
 		GoRuntime: func() *GoRuntimeStats {

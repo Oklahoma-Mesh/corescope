@@ -75,7 +75,7 @@ const sqliteData = {
   cacheSize: 2000, cacheHitRate: 0.987
 };
 const sourcesData = {
-  sources: { tx_inserted: 25, obs_inserted: 1787, backfill_path_json: 0, node_upserts: 329, observer_upserts: 1823, walCommits: 100 },
+  sources: { tx_inserted: 25, obs_inserted: 1787, backfill_path_json: 0, node_upserts: 329, observer_upserts: 1823, commits: 100 },
   sampleAt: '2026-01-01T00:00:00Z'
 };
 

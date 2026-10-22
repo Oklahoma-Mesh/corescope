@@ -86,7 +86,7 @@ func BenchmarkStatsFileWriter_Tick(b *testing.B) {
 			ObserverUpserts:    n.Load(),
 			WriteErrors:        n.Load(),
 			SignatureDrops:     n.Load(),
-			WALCommits:         n.Load(),
+			Commits:            n.Load(),
 			GroupCommitFlushes: 0,
 			BackfillUpdates:    backfills,
 			ProcIO:             io,

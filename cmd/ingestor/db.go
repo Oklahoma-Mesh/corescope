@@ -43,9 +43,8 @@ type DBStats struct {
 	// RelayTouches counts nodes.last_seen refreshes driven by relay
 	// participation rather than an ADVERT (#1598).
 	RelayTouches atomic.Int64
-	// WALCommits tracks every successful tx.Commit() that may have flushed
-	// WAL pages.
-	WALCommits atomic.Int64
+	// Commits counts the committed packet inserts.
+	Commits atomic.Int64
 	// BackfillUpdates tracks per-named-backfill row write counts so an
 	// infinite-loop backfill (cf #1119) is obvious from the perf page.
 	BackfillUpdates sync.Map // name (string) -> *atomic.Int64
@@ -1187,9 +1186,9 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		}
 	}
 
-	// Each prepared-stmt Exec auto-commits. Count one WAL commit per
+	// Each prepared-stmt Exec auto-commits. Count one commit per
 	// successful InsertTransmission so the perf page sees commit pressure.
-	s.Stats.WALCommits.Add(1)
+	s.Stats.Commits.Add(1)
 
 	return isNew, nil
 }

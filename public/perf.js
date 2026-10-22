@@ -91,6 +91,69 @@ async function resetPerfStats(win, fetchFn, alertFn) {
   return true;
 }
 
+// Postgres block of /api/perf (server.database). Thresholds: cache hit
+// below 90% and dead rows above 20% of a table (autovacuum's default scale
+// factor, so autovacuum is behind) are flagged.
+var PG_CACHE_HIT_WARN = 0.9;
+var PG_DEAD_RATIO_WARN = 0.2;
+
+function perfEsc(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+// perfAgo: "3m ago" style age of an ISO time, or '—' when absent.
+function perfAgo(iso, nowMs) {
+  var t = Date.parse(iso || '');
+  if (!isFinite(t)) return '—';
+  var s = Math.max(0, Math.round(((nowMs != null ? nowMs : Date.now()) - t) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+
+function renderDatabaseSection(db, nowMs) {
+  if (!db) return '';
+  var warn = ' <svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg>';
+  var card = function (num, label, color) {
+    return '<div class="perf-card"><div class="perf-num"' + (color ? ' style="color:' + color + '"' : '') + '>' + num + '</div><div class="perf-label">' + label + '</div></div>';
+  };
+  var hit = Number(db.cacheHitRate) || 0;
+  var rows = db.rows || {};
+  var html = '<h3>Database (Postgres)</h3><div style="display:flex;gap:16px;flex-wrap:wrap;margin:8px 0;">';
+  html += card((Number(db.sizeMB) || 0).toFixed(1) + 'MB', 'DB Size');
+  html += card((hit * 100).toFixed(1) + '%' + (hit < PG_CACHE_HIT_WARN ? warn : ''), 'Cache Hit Rate');
+  html += card((db.connections || 0) + ' / ' + (db.maxConnections || 0), 'Connections');
+  html += card((db.commits || 0).toLocaleString(), 'Commits');
+  html += card((db.rollbacks || 0).toLocaleString(), 'Rollbacks');
+  html += card(db.deadlocks || 0, 'Deadlocks', db.deadlocks > 0 ? 'var(--status-yellow)' : '');
+  html += card(((db.tempBytes || 0) / 1048576).toFixed(1) + 'MB', 'Temp Spill');
+  html += card((rows.transmissions || 0).toLocaleString(), 'Transmissions');
+  html += card((rows.observations || 0).toLocaleString(), 'Observations');
+  html += card((rows.nodes || 0).toLocaleString(), 'Nodes');
+  html += card((rows.observers || 0).toLocaleString(), 'Observers');
+  html += '</div>';
+  var tables = db.tables || [];
+  if (tables.length) {
+    html += '<table class="perf-table"><thead><tr><th>Table</th><th>Size</th><th>Live rows</th><th>Dead rows</th><th>Last vacuum</th><th>Last analyze</th></tr></thead><tbody>';
+    for (var i = 0; i < tables.length; i++) {
+      var t = tables[i];
+      var live = Number(t.liveRows) || 0, dead = Number(t.deadRows) || 0;
+      var ratio = live + dead > 0 ? dead / (live + dead) : 0;
+      html += '<tr><td><code>' + perfEsc(t.name) + '</code></td><td>' + (Number(t.sizeMB) || 0).toFixed(1) + 'MB</td><td>' + live.toLocaleString() +
+        '</td><td>' + dead.toLocaleString() + (ratio > PG_DEAD_RATIO_WARN ? warn : '') + '</td><td>' + perfAgo(t.lastVacuum, nowMs) +
+        '</td><td>' + perfAgo(t.lastAnalyze, nowMs) + '</td></tr>';
+    }
+    html += '</tbody></table>';
+  }
+  if (db.statsReset) {
+    html += '<div style="font-size:11px;color:var(--text-muted);margin-top:4px">Counters since ' + perfEsc(db.statsReset) + ' · row counts refresh every 60 s</div>';
+  }
+  return html;
+}
+
 function renderVersionCard(health) {
   if (!health || (!health.version && !health.commit)) return '';
   var ver = health.version && health.version !== 'unknown' ? health.version : null;
@@ -246,8 +309,11 @@ function renderVersionCard(health) {
         }
       }
 
+      // Postgres: one block replaces both SQLite ones.
+      if (server.database) html += renderDatabaseSection(server.database);
+
       // SQLite perf (separate from existing SQLite block — focused on WAL + cache hit) (#1120)
-      if (sqliteStats) {
+      if (sqliteStats && !server.database) {
         const walMB = sqliteStats.walSizeMB || 0;
         const walFlag = walMB > 100 ? ' <svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg>' : '';
         const hitRate = (sqliteStats.cacheHitRate || 0) * 100;

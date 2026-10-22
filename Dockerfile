@@ -114,6 +114,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 WORKDIR /build/decrypt
 COPY cmd/decrypt/go.mod cmd/decrypt/go.sum ./
 COPY internal/channel/ ../../internal/channel/
+COPY internal/pgconn/ ../../internal/pgconn/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/tmp/zig-cache \

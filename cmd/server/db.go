@@ -116,7 +116,7 @@ type DB struct {
 	stmtMaxObsID            *sql.Stmt // COALESCE(MAX(id), 0) FROM observations
 	// rowCounts caches the /api/perf table row counts (cachedRowCounts).
 	rowCountsMu sync.Mutex
-	rowCounts   *SqliteRowCounts
+	rowCounts   *RowCounts
 	rowCountsAt time.Time
 }
 
@@ -742,13 +742,13 @@ const perfRowCountsTTL = 60 * time.Second
 // cachedRowCounts returns the row counts of the four main tables, counted
 // at most once per perfRowCountsTTL: a COUNT(*) reads a whole index, 116 ms
 // for observations on an 18M-row database (#2146).
-func (db *DB) cachedRowCounts() *SqliteRowCounts {
+func (db *DB) cachedRowCounts() *RowCounts {
 	db.rowCountsMu.Lock()
 	defer db.rowCountsMu.Unlock()
 	if db.rowCounts != nil && time.Since(db.rowCountsAt) < perfRowCountsTTL {
 		return db.rowCounts
 	}
-	rows := &SqliteRowCounts{}
+	rows := &RowCounts{}
 	failed := false
 	for _, table := range []string{"transmissions", "observations", "nodes", "observers"} {
 		var count int

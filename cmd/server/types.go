@@ -267,7 +267,8 @@ type WalPages struct {
 	Busy         int `json:"busy"`
 }
 
-type SqliteRowCounts struct {
+// RowCounts are the row counts of the four main tables.
+type RowCounts struct {
 	Transmissions int `json:"transmissions"`
 	Observations  int `json:"observations"`
 	Nodes         int `json:"nodes"`
@@ -275,11 +276,37 @@ type SqliteRowCounts struct {
 }
 
 type SqliteStats struct {
-	DbSizeMB   float64          `json:"dbSizeMB"`
-	WalSizeMB  float64          `json:"walSizeMB"`
-	FreelistMB float64          `json:"freelistMB"`
-	WalPages   *WalPages        `json:"walPages"`
-	Rows       *SqliteRowCounts `json:"rows"`
+	DbSizeMB   float64    `json:"dbSizeMB"`
+	WalSizeMB  float64    `json:"walSizeMB"`
+	FreelistMB float64    `json:"freelistMB"`
+	WalPages   *WalPages  `json:"walPages"`
+	Rows       *RowCounts `json:"rows"`
+}
+
+// DatabaseStats is the Postgres database in /api/perf.
+type DatabaseStats struct {
+	Backend        string         `json:"backend"`
+	SizeMB         float64        `json:"sizeMB"`
+	CacheHitRate   float64        `json:"cacheHitRate"` // shared-buffer hits / block reads, 0..1
+	Connections    int            `json:"connections"`
+	MaxConnections int            `json:"maxConnections"`
+	Commits        int64          `json:"commits"`
+	Rollbacks      int64          `json:"rollbacks"`
+	Deadlocks      int64          `json:"deadlocks"`
+	TempBytes      int64          `json:"tempBytes"`
+	StatsReset     string         `json:"statsReset,omitempty"` // counters run from here
+	Tables         []PgTableStats `json:"tables"`
+	Rows           *RowCounts     `json:"rows"`
+}
+
+// PgTableStats is one table of DatabaseStats, from pg_stat_user_tables.
+type PgTableStats struct {
+	Name        string  `json:"name"`
+	SizeMB      float64 `json:"sizeMB"` // with indexes and TOAST
+	LiveRows    int64   `json:"liveRows"`
+	DeadRows    int64   `json:"deadRows"`
+	LastVacuum  string  `json:"lastVacuum,omitempty"`
+	LastAnalyze string  `json:"lastAnalyze,omitempty"`
 }
 
 type PerfResponse struct {
@@ -291,6 +318,7 @@ type PerfResponse struct {
 	Cache         PerfCacheStats                `json:"cache"`
 	PacketStore   *PerfPacketStoreStats         `json:"packetStore"`
 	Sqlite        *SqliteStats                  `json:"sqlite"`
+	Database      *DatabaseStats                `json:"database,omitempty"`
 	GoRuntime     *GoRuntimeStats               `json:"goRuntime,omitempty"`
 	// MemoryBreakdown is populated only for /api/perf?mem=1 (an O(tx+obs)
 	// walk, opt-in so the normal hot endpoint stays cheap). It sizes the

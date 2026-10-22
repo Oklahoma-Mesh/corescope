@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -298,17 +297,12 @@ func TestPostgresParity(t *testing.T) {
 	compareStoreImages(t, ls, ps)
 
 	// Startup on the copy: the server's schema check passes, and the
-	// SQLite-only endpoints say so instead of failing.
+	// database stats come from Postgres.
 	if err := dbschema.AssertReadyDialect(pg.conn, pg.dialect); err != nil {
 		t.Errorf("AssertReadyDialect on the Postgres copy: %v", err)
 	}
-	if st := pg.GetDBSizeStatsTyped(); st.DbSizeMB <= 0 || st.Rows == nil || st.Rows.Transmissions == 0 {
-		t.Errorf("Postgres size stats: %+v", st)
-	}
-	rec := httptest.NewRecorder()
-	(&Server{db: pg}).handleBackup(rec, httptest.NewRequest("GET", "/api/backup", nil))
-	if rec.Code != 501 {
-		t.Errorf("backup on Postgres: status %d, want 501", rec.Code)
+	if st := pg.GetPostgresStats(); st.SizeMB <= 0 || st.Rows == nil || st.Rows.Transmissions == 0 {
+		t.Errorf("Postgres stats: %+v", st)
 	}
 }
 
@@ -462,11 +456,6 @@ func TestInitUserManagementOnPostgres(t *testing.T) {
 	var n int
 	if err := admin.QueryRow(`SELECT COUNT(*) FROM ` + users.PostgresSchema + `.users`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("accounts in the users schema: %d (%v), want 1", n, err)
-	}
-	rec := httptest.NewRecorder()
-	srv.handleAdminUsersBackup(rec, httptest.NewRequest("GET", "/api/admin/users/backup", nil), nil, nil)
-	if rec.Code != 501 {
-		t.Fatalf("users backup on Postgres: status %d, want 501", rec.Code)
 	}
 }
 

@@ -23,7 +23,7 @@ type PerfIOSample = perfio.Sample
 //
 // NOTE: each field below is sampled with an independent atomic.Load(), so the
 // snapshot is EVENTUALLY-CONSISTENT — invariants like
-// `walCommits >= tx_inserted` may be momentarily violated
+// `commits >= tx_inserted` may be momentarily violated
 // in a single sample. Consumers MUST NOT derive ratios on the assumption these
 // counters were captured at the same instant; treat each field as an
 // independent monotonically-increasing counter and look at deltas across
@@ -40,7 +40,7 @@ type IngestorStatsSnapshot struct {
 	// ClientUnlinkedDropped counts client-topic messages dropped by the
 	// linked-only filter (clientRxCoverage.requireLinkedCompanion).
 	ClientUnlinkedDropped int64            `json:"client_unlinked_dropped"`
-	WALCommits            int64            `json:"walCommits"`
+	Commits               int64            `json:"commits"`
 	GroupCommitFlushes    int64            `json:"groupCommitFlushes"` // always 0 — group commit reverted (refs #1129)
 	BackfillUpdates       map[string]int64 `json:"backfillUpdates"`
 	// ProcIO is the ingestor's own /proc/self/io rate snapshot. Surfaced via
@@ -295,7 +295,7 @@ func StartStatsFileWriter(s *Store, interval time.Duration) (stop func()) {
 				WriteErrors:           s.Stats.WriteErrors.Load(),
 				SignatureDrops:        s.Stats.SignatureDrops.Load(),
 				ClientUnlinkedDropped: s.Stats.ClientUnlinkedDropped.Load(),
-				WALCommits:            s.Stats.WALCommits.Load(),
+				Commits:               s.Stats.Commits.Load(),
 				GroupCommitFlushes:    0, // group commit reverted (refs #1129)
 				BackfillUpdates:       s.Stats.SnapshotBackfills(),
 				ProcIO:                ioRate,

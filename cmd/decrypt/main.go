@@ -1,8 +1,11 @@
-// corescope-decrypt decrypts and exports hashtag channel messages from a CoreScope SQLite database.
+// corescope-decrypt decrypts and exports hashtag channel messages from a CoreScope database.
 //
 // Usage:
 //
+//	corescope-decrypt --channel "#wardriving" --postgres postgres://... [--format json|html] [--output file]
 //	corescope-decrypt --channel "#wardriving" --db meshcore.db [--format json|html] [--output file]
+//
+// --postgres defaults to $CORESCOPE_POSTGRES_DSN.
 package main
 
 import (
@@ -20,6 +23,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/meshcore-analyzer/channel"
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 // Version info (set via ldflags).
@@ -47,7 +51,8 @@ type Observer struct {
 
 func main() {
 	channelName := flag.String("channel", "", "Channel name (e.g. \"#wardriving\")")
-	dbPath := flag.String("db", "", "Path to CoreScope SQLite database")
+	dbPath := flag.String("db", "", "Path to a CoreScope SQLite database")
+	pgDSN := flag.String("postgres", os.Getenv("CORESCOPE_POSTGRES_DSN"), "CoreScope Postgres connection string (default $CORESCOPE_POSTGRES_DSN)")
 	format := flag.String("format", "json", "Output format: json, html, irc (or log)")
 	output := flag.String("output", "", "Output file (default: stdout)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
@@ -56,7 +61,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, `corescope-decrypt — Decrypt and export MeshCore hashtag channel messages
 
 USAGE
+  corescope-decrypt --channel NAME --postgres DSN [--format FORMAT] [--output FILE]
   corescope-decrypt --channel NAME --db PATH [--format FORMAT] [--output FILE]
+
+  --postgres defaults to $CORESCOPE_POSTGRES_DSN; --db reads a SQLite file instead.
 
 FLAGS
   --channel NAME   Channel name to decrypt (e.g. "#wardriving", "wardriving")
@@ -107,7 +115,7 @@ LIMITATIONS
 		os.Exit(0)
 	}
 
-	if *channelName == "" || *dbPath == "" {
+	if *channelName == "" || (*dbPath == "" && *pgDSN == "") {
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -118,24 +126,73 @@ LIMITATIONS
 		ch = "#" + ch
 	}
 
-	key := channel.DeriveKey(ch)
-	chHash := channel.ChannelHash(key)
-
-	db, err := sql.Open("sqlite3", "file:"+*dbPath+"?mode=ro")
+	db, observerKey, err := openDB(*dbPath, *pgDSN)
 	if err != nil {
 		log.Fatalf("Failed to open database: %v", err)
 	}
 	defer db.Close()
 
-	// Query all GRP_TXT packets
-	rows, err := db.Query(`SELECT id, hash, raw_hex, first_seen FROM transmissions WHERE payload_type = 5`)
+	messages, total, decrypted, err := decryptChannel(db, observerKey, ch)
 	if err != nil {
 		log.Fatalf("Query failed: %v", err)
 	}
-	defer rows.Close()
 
-	var messages []ChannelMessage
-	decrypted, total := 0, 0
+	log.Printf("Scanned %d GRP_TXT packets, decrypted %d for channel %s", total, decrypted, ch)
+
+	// Generate output
+	var out []byte
+	switch *format {
+	case "json":
+		out, err = json.MarshalIndent(messages, "", "  ")
+		if err != nil {
+			log.Fatalf("JSON marshal: %v", err)
+		}
+		out = append(out, '\n')
+	case "html":
+		out = renderHTML(messages, ch)
+	case "irc", "log":
+		out = renderIRC(messages)
+	default:
+		log.Fatalf("Unknown format: %s (use json, html, irc, or log)", *format)
+	}
+
+	if *output != "" {
+		if err := os.WriteFile(*output, out, 0644); err != nil {
+			log.Fatalf("Write file: %v", err)
+		}
+		log.Printf("Written to %s", *output)
+	} else {
+		os.Stdout.Write(out)
+	}
+}
+
+// openDB opens the analyzer database read-only: Postgres when dsn is set,
+// otherwise the SQLite file at path. observerKey is the observers column that
+// observations.observer_idx refers to.
+func openDB(path, dsn string) (db *sql.DB, observerKey string, err error) {
+	if dsn != "" {
+		if dsn, err = pgconn.WithParam(dsn, "default_transaction_read_only", "on"); err != nil {
+			return nil, "", err
+		}
+		db, err = pgconn.Open(dsn)
+		return db, "idx", err
+	}
+	db, err = sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	return db, "rowid", err
+}
+
+// decryptChannel decrypts every GRP_TXT packet of channel ch (with its '#'),
+// sorted by message time. total is the GRP_TXT packets scanned.
+func decryptChannel(db *sql.DB, observerKey, ch string) (messages []ChannelMessage, total, decrypted int, err error) {
+	key := channel.DeriveKey(ch)
+	chHash := channel.ChannelHash(key)
+
+	// Query all GRP_TXT packets
+	rows, err := db.Query(`SELECT id, hash, raw_hex, first_seen FROM transmissions WHERE payload_type = 5`)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer rows.Close()
 
 	for rows.Next() {
 		var id int
@@ -189,7 +246,7 @@ LIMITATIONS
 		path := getPathFromDB(db, id)
 
 		// Get observers
-		observers := getObservers(db, id)
+		observers := getObservers(db, observerKey, id)
 
 		messages = append(messages, ChannelMessage{
 			Hash:      txHash,
@@ -208,33 +265,15 @@ LIMITATIONS
 		return messages[i].Timestamp < messages[j].Timestamp
 	})
 
-	log.Printf("Scanned %d GRP_TXT packets, decrypted %d for channel %s", total, decrypted, ch)
-
-	// Generate output
-	var out []byte
-	switch *format {
-	case "json":
-		out, err = json.MarshalIndent(messages, "", "  ")
-		if err != nil {
-			log.Fatalf("JSON marshal: %v", err)
-		}
-		out = append(out, '\n')
-	case "html":
-		out = renderHTML(messages, ch)
-	case "irc", "log":
-		out = renderIRC(messages)
-	default:
-		log.Fatalf("Unknown format: %s (use json, html, irc, or log)", *format)
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, err
 	}
 
-	if *output != "" {
-		if err := os.WriteFile(*output, out, 0644); err != nil {
-			log.Fatalf("Write file: %v", err)
-		}
-		log.Printf("Written to %s", *output)
-	} else {
-		os.Stdout.Write(out)
-	}
+	// Sort by timestamp
+	sort.Slice(messages, func(i, j int) bool {
+		return messages[i].Timestamp < messages[j].Timestamp
+	})
+	return messages, total, decrypted, nil
 }
 
 // extractGRPPayload parses a raw hex packet and returns the GRP_TXT payload bytes.
@@ -294,11 +333,12 @@ func getPathFromDB(db *sql.DB, txID int) []string {
 	return nil
 }
 
-func getObservers(db *sql.DB, txID int) []Observer {
+// getObservers lists who heard the transmission; observerKey is openDB's.
+func getObservers(db *sql.DB, observerKey string, txID int) []Observer {
 	rows, err := db.Query(`
 		SELECT o.name, obs.snr, obs.rssi, obs.timestamp
 		FROM observations obs
-		LEFT JOIN observers o ON o.id = CAST(obs.observer_idx AS TEXT)
+		LEFT JOIN observers o ON o.`+observerKey+` = obs.observer_idx
 		WHERE obs.transmission_id = ?
 		ORDER BY obs.timestamp
 	`, txID)

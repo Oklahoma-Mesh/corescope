@@ -249,6 +249,10 @@ func readIngestorIOSample() *PerfIOSample {
 
 // handlePerfSqlite returns SQLite WAL size + cache hit-rate stats.
 func (s *Server) handlePerfSqlite(w http.ResponseWriter, r *http.Request) {
+	if s.db != nil && s.db.dialect == dialect.Postgres {
+		writeError(w, http.StatusNotFound, "not a SQLite database: see the database block of /api/perf")
+		return
+	}
 	resp := PerfSqliteResponse{}
 	if s.db != nil && s.db.conn != nil {
 		var pageCount, pageSize int64
@@ -271,7 +275,7 @@ func (s *Server) handlePerfSqlite(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if s.db.dialect == dialect.SQLite && s.db.path != "" && s.db.path != ":memory:" {
+		if s.db.path != "" && s.db.path != ":memory:" {
 			if info, err := os.Stat(s.db.path + "-wal"); err == nil {
 				resp.WalSize = info.Size()
 				resp.WalSizeMB = float64(info.Size()) / 1048576
@@ -292,7 +296,7 @@ type IngestorStats struct {
 	ObserverUpserts    int64            `json:"observer_upserts"`
 	WriteErrors        int64            `json:"write_errors"`
 	SignatureDrops     int64            `json:"sig_drops"`
-	WALCommits         int64            `json:"walCommits"`
+	Commits            int64            `json:"commits"`
 	GroupCommitFlushes int64            `json:"groupCommitFlushes"`
 	BackfillUpdates    map[string]int64 `json:"backfillUpdates"`
 	// ProcIO is the ingestor's own /proc/self/io rates (since its previous
@@ -475,7 +479,7 @@ func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) 
 		"observer_upserts":   st.ObserverUpserts,
 		"write_errors":       st.WriteErrors,
 		"sig_drops":          st.SignatureDrops,
-		"walCommits":         st.WALCommits,
+		"commits":            st.Commits,
 		"groupCommitFlushes": st.GroupCommitFlushes,
 	}
 	for name, v := range st.BackfillUpdates {
