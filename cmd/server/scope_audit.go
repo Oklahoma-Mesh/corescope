@@ -409,8 +409,8 @@ func (db *DB) observerRegionClause(q interface {
 	if err := rows.Err(); err != nil {
 		return "", nil, err
 	}
-	if len(ids) == 0 {
-		return " AND 0", nil, nil
+	if len(ids) == 0 { // 1 = 0, not a bare 0: Postgres wants a boolean
+		return " AND 1 = 0", nil, nil
 	}
 	// The unary + keeps SQLite off the observer index. Driven from it, the
 	// scan reads every observation the region's observers ever made and checks

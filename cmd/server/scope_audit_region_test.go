@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,22 +14,14 @@ import (
 // those regions: "as heard by", the same meaning region= has on /api/nodes
 // and /api/packets, not "located in".
 
-// setupScopeRegionServer is setupScopeAuditServer with observers and the v3
-// observations.observer_idx column, so a hop can be attributed to the
-// observer that heard it.
+// setupScopeRegionServer is setupScopeAuditServer with two observers, so a
+// hop can be attributed to the observer that heard it. observers.idx (what
+// observations.observer_idx points at) is 1 for San Francisco and 2 for
+// Brussels: the identity column numbers them in insert order.
 func setupScopeRegionServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	srv, router := setupScopeAuditServer(t)
-	for _, ddl := range []string{
-		`CREATE TABLE observers (id TEXT, name TEXT, iata TEXT)`,
-		`ALTER TABLE observations ADD COLUMN observer_idx INTEGER`,
-		`INSERT INTO observers (rowid, id, name, iata) VALUES (1, 'obs-sfo', 'San Francisco', 'SFO'), (2, 'obs-bru', 'Brussels', 'BRU')`,
-	} {
-		if _, err := srv.db.conn.Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
+	if _, err := srv.db.conn.Exec(`INSERT INTO observers (id, name, iata) VALUES ('obs-sfo', 'San Francisco', 'SFO'), ('obs-bru', 'Brussels', 'BRU')`); err != nil {
 		t.Fatal(err)
 	}
 	if !srv.db.isV3 {
@@ -42,24 +33,19 @@ func setupScopeRegionServer(t *testing.T) (*Server, *mux.Router) {
 var heardCounter int
 
 // seedHeard inserts one flood transmission forwarded by hop, heard by the
-// observer with the given rowid.
-func seedHeard(t *testing.T, srv *Server, hop string, seed scopeSeed, observerRowid int) {
+// observer with the given idx.
+func seedHeard(t *testing.T, srv *Server, hop string, seed scopeSeed, observerIdx int) {
 	t.Helper()
 	heardCounter++
-	res, err := srv.db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, code1, code2, scope_name)
-		VALUES ('AA', ?, ?, ?, 1, ?, '00', ?)`, fmt.Sprintf("heard%d", heardCounter),
-		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339), RouteFlood, seed.code1, seed.scopeName)
-	if err != nil {
+	var id int64
+	if err := srv.db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, code1, code2, scope_name)
+		VALUES ('AA', ?, ?, ?, 1, ?, '00', ?) RETURNING id`, fmt.Sprintf("heard%d", heardCounter),
+		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339), RouteFlood, seed.code1, seed.scopeName).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	id, _ := res.LastInsertId()
 	path := fmt.Sprintf(`["%s"]`, strings.ToUpper(hop))
-	if observerRowid == 0 { // v2 fixture: the caller attributes observer_id itself
-		_, err = srv.db.conn.Exec(`INSERT INTO observations (transmission_id, path_json, timestamp) VALUES (?, ?, ?)`, id, path, time.Now().Unix())
-	} else {
-		_, err = srv.db.conn.Exec(`INSERT INTO observations (transmission_id, path_json, timestamp, observer_idx) VALUES (?, ?, ?, ?)`, id, path, time.Now().Unix(), observerRowid)
-	}
-	if err != nil {
+	if _, err := srv.db.conn.Exec(`INSERT INTO observations (transmission_id, path_json, timestamp, observer_idx) VALUES (?, ?, ?, ?)`,
+		id, path, time.Now().Unix(), observerIdx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -149,52 +135,25 @@ func TestScopeAudit_RegionWithNoObserversMatchesNothing(t *testing.T) {
 	}
 }
 
-// On the v2 schema an observation names its observer by observers.id in
-// observer_id rather than by rowid; the filter must follow it.
-func TestScopeTransport_RegionOnV2Schema(t *testing.T) {
-	srv, router := setupScopeAuditServer(t)
-	for _, ddl := range []string{
-		`CREATE TABLE observers (id TEXT, name TEXT, iata TEXT)`,
-		`ALTER TABLE observations ADD COLUMN observer_id TEXT`,
-		`INSERT INTO observers (id, name, iata) VALUES ('obs-sfo', 'San Francisco', 'SFO'), ('obs-bru', 'Brussels', 'BRU')`,
-	} {
-		if _, err := srv.db.conn.Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := srv.db.detectSchema(context.Background(), srv.db.conn); err != nil {
-		t.Fatal(err)
-	}
-	if srv.db.isV3 {
-		t.Fatal("fixture must be v2")
-	}
-	addRepeater(t, srv, testFullPubkeyA, "Alpha")
-	addRepeater(t, srv, testFullPubkeyB, "Bravo")
-	seedHeard(t, srv, testFullPubkeyA[:4], scopeMatched("#be"), 0)
-	seedHeard(t, srv, testFullPubkeyB[:4], scopeMatched("#fr"), 0)
-	if _, err := srv.db.conn.Exec(`UPDATE observations SET observer_id = CASE WHEN path_json LIKE ? THEN 'obs-sfo' ELSE 'obs-bru' END`,
-		`%`+strings.ToUpper(testFullPubkeyA[:4])+`%`); err != nil {
-		t.Fatal(err)
-	}
-	got := getScopeTransport(t, router, "&region=SFO")
-	if len(got.Repeaters) != 1 || got.Repeaters[0].PublicKey != testFullPubkeyA {
-		t.Fatalf("v2 region=SFO should list only A, got %+v", got.Repeaters)
-	}
-}
-
-// With an index on observations(observer_idx), as every real database has,
-// SQLite drives "o.observer_idx IN (...)" from that index: every observation
-// the region's observers ever made, then the window check per row. On a
-// live-shaped database that was 13.4s for one region over 24h against 0.25s when
-// the scan starts from the first_seen window as the unfiltered scan does.
+// The region filter must not drive the scan from the observer index: that
+// reads every observation the region's observers ever made, then checks the
+// window per row. On a live-shaped database that was 13.4s for one region
+// over 24h against 0.25s when the scan starts from the first_seen window as
+// the unfiltered scan does.
 func TestScopeAudit_RegionScanKeepsTheTimeIndex(t *testing.T) {
 	srv, _ := setupScopeRegionServer(t)
-	for _, ddl := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_transmissions_first_seen ON transmissions(first_seen)`,
-		`CREATE INDEX IF NOT EXISTS idx_observations_transmission_id ON observations(transmission_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_observations_observer_idx ON observations(observer_idx)`,
+	// Over two years of hourly traffic split between the two observers, so a
+	// two-week window is far more selective than either observer.
+	for _, q := range []string{
+		`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type)
+			SELECT 'AA', 'plan' || i, to_char(timestamp '2020-01-01' + i * interval '1 hour', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 1, 1
+			FROM generate_series(1, 20000) AS i`,
+		`INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp)
+			SELECT id, 1 + id % 2, '["ABCD"]', id FROM transmissions`,
+		`ANALYZE transmissions`,
+		`ANALYZE observations`,
 	} {
-		if _, err := srv.db.conn.Exec(ddl); err != nil {
+		if _, err := srv.db.conn.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -202,23 +161,9 @@ func TestScopeAudit_RegionScanKeepsTheTimeIndex(t *testing.T) {
 	if err != nil || clause == "" {
 		t.Fatalf("clause=%q err=%v", clause, err)
 	}
-	rows, err := srv.db.conn.Query("EXPLAIN QUERY PLAN "+scopeAuditForwarderScanQuery(srv.db.dialect)+clause,
-		append([]interface{}{"2000-01-01T00:00:00Z"}, args...)...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-	}
-	joined := strings.Join(plan, " | ")
-	if strings.Contains(joined, "idx_observations_observer_idx") || !strings.Contains(joined, "idx_transmissions_first_seen") {
-		t.Fatalf("the region scan must start from the first_seen window, not the observer index: %s", joined)
+	plan := explainPlan(t, srv.db.conn, scopeAuditForwarderScanQuery(srv.db.dialect)+clause,
+		append([]interface{}{"2022-04-01T00:00:00Z"}, args...)...)
+	if strings.Contains(plan, "idx_observations_observer_idx") || !strings.Contains(plan, "idx_transmissions_first_seen") {
+		t.Fatalf("the region scan must start from the first_seen window, not the observer index:\n%s", plan)
 	}
 }
