@@ -9,7 +9,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/store/clientrx"
-	"github.com/meshcore-analyzer/store/dialect"
 )
 
 // coverageRow is one raw reception read from client_receptions.
@@ -268,7 +267,7 @@ func sqlPlaceholders(n int) string {
 // clientRx returns the mobile-client query layer over this read-only
 // connection. It holds no state, so building one per call costs nothing.
 func (db *DB) clientRx() *clientrx.Reader {
-	return clientrx.NewReader(db.conn, dialect.SQLite)
+	return clientrx.NewReader(db.conn, db.dialect)
 }
 
 // queryCoverageRows returns raw coverage rows where the directly-heard node

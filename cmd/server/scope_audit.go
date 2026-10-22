@@ -20,6 +20,7 @@ package main
 // #1975 come from a 1179-repeater instance.
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -112,7 +113,7 @@ func (db *DB) declaredRegionsTablePresent() bool {
 	if db.hasDeclaredRegionsTable || db.declaredRegionsTableLate.Load() {
 		return true
 	}
-	if !declregions.NewReader(db.conn, dialect.SQLite).Present() {
+	if !declregions.NewReader(db.conn, db.dialect).Present() {
 		return false
 	}
 	db.declaredRegionsTableLate.Store(true)
@@ -188,7 +189,7 @@ func (db *DB) AllCurrentDeclaredRegions() ([]DeclaredRegionsRow, error) {
 	}
 
 	if db.declaredRegionsTablePresent() {
-		latest, err := declregions.NewReader(db.conn, dialect.SQLite).LatestPerTarget()
+		latest, err := declregions.NewReader(db.conn, db.dialect).LatestPerTarget()
 		if err != nil {
 			return nil, fmt.Errorf("declared regions from node_declared_regions: %w", err)
 		}
@@ -353,25 +354,25 @@ func scopeAuditPrefixIndex(targets []string) map[int]map[string][]string {
 // transmission twice for one target, and it is now load-bearing rather than
 // belt-and-braces: one path can carry the same target on several hops.
 // It applies the SAME three conditions scopeConformanceQuery does —
-// minForwarderHopHexLen, scopeConformanceForwarderRouteTypesSQL, and the
-// explicit json_valid guard against a single malformed path_json row
-// erroring the whole query — but does not join against any target list:
+// minForwarderHopHexLen, scopeConformanceForwarderRouteTypesSQL, and a
+// guard against a single malformed path_json row erroring the whole query
+// (inside dialect.JSONArrayValues) — but does not join against any target list:
 // attribution to a specific declared target happens in Go
 // (ScopeAuditForwarding), against the small in-memory prefix index built by
 // scopeAuditPrefixIndex, so the SQL cost stays O(rows in window) regardless
 // of len(targets).
-var scopeAuditForwarderScanQuery = `
+func scopeAuditForwarderScanQuery(d dialect.Dialect) string {
+	return `
 	SELECT t.id, je.value
 	FROM transmissions t
 	JOIN observations o ON o.transmission_id = t.id
-	JOIN json_each(o.path_json) je
+	JOIN ` + d.JSONArrayValues("o.path_json", "je") + ` ON 1 = 1
 	WHERE t.first_seen >= ?
 	  AND ` + scopeConformanceForwarderRouteTypesSQL + `
 	  AND o.path_json IS NOT NULL
-	  AND json_valid(o.path_json)
-	  AND json_array_length(o.path_json) > 0
 	  AND LENGTH(je.value) >= ` + fmt.Sprint(minForwarderHopHexLen) + `
 `
+}
 
 // observerRegionClause returns the condition that limits a query over
 // observations aliased o to those heard by observers in codes, with its
@@ -385,7 +386,7 @@ func (db *DB) observerRegionClause(q interface {
 	}
 	col, obsCol := "o.observer_id", "id"
 	if db.isV3 {
-		col, obsCol = "o.observer_idx", "rowid"
+		col, obsCol = "o.observer_idx", db.dialect.ObserverKey("observers")
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(codes)), ",")
 	args := make([]interface{}, len(codes))
@@ -609,7 +610,7 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	// transmission arriving between them would otherwise appear in the hop scan
 	// with no metadata to attribute it by — rare, but the fix is a shared
 	// snapshot rather than a rule about what to do with the leftovers.
-	tx, err := s.db.conn.Begin()
+	tx, err := s.db.conn.BeginTx(context.Background(), s.db.dialect.SnapshotTx())
 	if err != nil {
 		return nil, fmt.Errorf("scope audit forwarder scan begin: %w", err)
 	}
@@ -624,7 +625,7 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	if err != nil {
 		return nil, fmt.Errorf("scope audit region observers: %w", err)
 	}
-	rows, err := tx.Query(scopeAuditForwarderScanQuery+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
+	rows, err := tx.Query(scopeAuditForwarderScanQuery(s.db.dialect)+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("scope audit forwarder scan: %w", err)
 	}

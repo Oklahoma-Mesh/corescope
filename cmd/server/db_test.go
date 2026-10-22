@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2478,12 +2479,12 @@ func TestLoadIndexesRelayHopsFromResolvedPath(t *testing.T) {
 // table to fail, so the #1901 fail-loud path can be exercised deterministically.
 type failingQuerier struct {
 	real   *sql.DB
-	failOn string // if the query text contains this substring, return err
+	failOn string // if the query text or its arguments contain this substring, return err
 	err    error
 }
 
 func (f *failingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if f.failOn != "" && strings.Contains(query, f.failOn) {
+	if f.failOn != "" && strings.Contains(query+" "+fmt.Sprint(args...), f.failOn) {
 		return nil, f.err
 	}
 	return f.real.QueryContext(ctx, query, args...)
@@ -2515,7 +2516,7 @@ func TestDetectSchemaFailsLoudOnProbeError(t *testing.T) {
 	}
 	defer real.Close()
 
-	q := &failingQuerier{real: real, failOn: "table_info(observations)", err: errors.New("injected probe failure")}
+	q := &failingQuerier{real: real, failOn: "observations", err: errors.New("injected probe failure")}
 	db := &DB{}
 	if err := db.detectSchema(context.Background(), q); err == nil {
 		t.Fatal("detectSchema must return an error when a schema probe fails (#1901)")

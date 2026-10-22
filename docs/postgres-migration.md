@@ -1,12 +1,20 @@
 # Postgres support: design and migration plan
 
-Status (2026-10-22): **13 of ~41 tables** have their writes and Postgres
-schema in `internal/store`, each with its SQLite-to-Postgres copy, rehearsed
-on a production backup copy: the four core tables (`nodes`,
-`inactive_nodes`, `observers`, `transmissions` + `observations`), plus
-`observer_metrics`, `dropped_packets`, `tx_rewrite_feed`, the four
-`client_*` tables and `node_declared_regions`. The server's reads of the core
-tables are next, then the Postgres runtime. This document records the approach, the
+Status (2026-10-22): **16 of the analyzer database's 22 tables** have their
+writes and Postgres schema in `internal/store`, each with its
+SQLite-to-Postgres copy, rehearsed on a production backup copy: the core tables (`nodes`, `inactive_nodes`,
+`observers`, `transmissions`, `observations`), plus `observer_metrics`,
+`dropped_packets`, `tx_rewrite_feed`, the four `client_*` tables,
+`node_declared_regions`, `advert_route_evidence` (with its backfill row) and
+`neighbor_edges`. The server opens a Postgres database read-only
+(`OpenPostgres`), and a parity test runs its reads against a production copy
+in both databases: all 76 database reads and every deterministic
+in-memory-store read return identical results. Left in the analyzer
+database: `scope_match_totals`, the migration bookkeeping (`_migrations`,
+`_async_migrations`), a one-time backfill's two state tables, and the opt-in
+`observation_hops` (D19). `users.db` (about 14 tables) is a separate step.
+Next: the Postgres runtime (configuration, the ingestor on Postgres, startup
+checks). This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
 
@@ -74,6 +82,8 @@ harness in the nested module `store/conformance`.
 | D17 | Placeholder-only statements stay where they are: on Postgres the connection rewrites `?` to `$n` (a thin wrapper around the pgx driver, aware of quoted strings), and only statements that differ in substance move into `internal/store` | Most of the 636 statements differ only in placeholder style. Moving each into a package would be churn without a test benefit. Substance means: `LIKE`, `ORDER BY` over nullable columns or with ties, `GROUP BY`, date/time functions, `rowid`, upserts, SQLite-only syntax or functions, declared date types (driver conversion). Each slice reviews the statements it leaves behind against that list; the shadow run (phase 4) checks them end to end. |
 | D18 | Lists ordered by a column that can tie break the tie on the primary key (e.g. `ORDER BY last_seen DESC, public_key`) | Without it the order of tied rows is whatever each engine produces, so a page could differ between SQLite and Postgres or between two requests. On SQLite this can change the order of rows that tie exactly (and only those): a deliberate, visible-only-in-ties change. Where an existing order must be kept exactly, the tiebreak follows what SQLite did instead (as for `dropped_packets`). |
 | D19 | The opt-in hop index (`observation_hops`, `retention.hopIndexDays`, kept current by SQLite triggers) moves in a slice of its own, after the core tables; until then the Postgres runtime refuses `hopIndexDays > 0` | It is off by default and absent from the production database, and its triggers need a PL/pgSQL rewrite with their own tests. Refusing the setting at startup keeps a Postgres instance from silently running without an index it was configured to have. |
+| D20 | The server's Postgres sessions are read-only: `OpenPostgres` adds `default_transaction_read_only=on` to the connection string | Enforces #1283 in the database instead of by convention: a server-side write fails at once rather than racing the ingestor. A dedicated read-only role (runtime phase) adds the same guarantee at the privilege level. |
+| D21 | Where a SQLite query's row order on ties came from the index its plan happened to read, the order is now written out (`observationTieOrder`: observer key, path, id), on both databases | Found by the parity test: the packet list's representative observation, the observation lists and the store's load order all depended on SQLite reading `idx_observations_dedup`. A different plan (or Postgres) changed which observer a packet row shows. Spelled out, the SQLite result stays what it was on the production copy and Postgres matches it (D18). |
 
 ## What the spike found
 
@@ -162,6 +172,51 @@ The `transmissions` + `observations` slice (`txstore`) added:
   Every stored score is a whole number (checked on the production copy); the
   conformance case binds 3.0 and reads back 3 on both databases.
 
+`advert_route_evidence` and `neighbor_edges` moved as small slices of their
+own, needed by the server's startup load:
+- The evidence insert (`INSERT ... SELECT ?, ? WHERE NOT EXISTS`, which
+  unlike `ON CONFLICT DO NOTHING` consumes no id on a duplicate) runs
+  unchanged on both. Its history backfill is a one-time SQLite migration
+  (D16); the copy brings its finished progress row along.
+- The edge upsert's `count = count + 1` is ambiguous on Postgres (qualified
+  now), and two-argument `MAX` on text becomes `GREATEST`. Both checked by
+  reverting each and watching only the Postgres case fail.
+
+The server-reads slice added (each checked against a real Postgres 17):
+- **Parity test** (`cmd/server/postgres_parity_test.go`): copies a production
+  copy into a throwaway Postgres schema with `store/migrate`, opens it with
+  `OpenPostgres`, and runs 76 `DB` reads (packet lists under each filter,
+  grouped packets, nodes under each sort, observers, channels, traces,
+  metrics, scope statistics, ...) and 18 reads of the in-memory store loaded
+  from each database. Each read also runs on a second SQLite instance: where
+  two SQLite instances disagree only on order (Go map iteration, unstable
+  sorts in the analytics), the comparison ignores order; where they disagree
+  on content (`GetAnalyticsTopology`), it is skipped. Result: everything
+  identical. Before the fixes below, 47 of 76 database reads matched and the
+  store load differed in most reads.
+- A placeholder alone in a `SELECT` list is typed as text by Postgres, and pgx
+  then refuses a Go integer for it; it needs a `CAST` (`advert_stats.go`).
+  In `INSERT ... SELECT ?, ?` Postgres types it from the target columns, so
+  the evidence insert works unchanged (checked by removing the casts again).
+- `CROSS JOIN ... ON` (SQLite's way of fixing a join order) is a syntax error
+  on Postgres; it gets a plain `JOIN`.
+- A read transaction is one snapshot on SQLite (WAL) but not on Postgres at
+  `READ COMMITTED`; the scope audit's two-pass read uses
+  `dialect.SnapshotTx()` (`REPEATABLE READ, READ ONLY` on Postgres).
+- `json_each` becomes `json_array_elements_text`, guarded with `IS JSON
+  ARRAY` (Postgres 16+) so one malformed `path_json` cannot fail the query;
+  5-minute and 6-hour buckets use `date_bin` (Postgres 14+). The cluster runs
+  17.
+- The server's column probes (`PRAGMA table_info`) became
+  `dialect.ColumnNames()`; `dbschema.AssertReady` (startup only) still uses
+  `PRAGMA` and moves with the runtime.
+- `cmd/server/hash_migrate.go` writes from the server (a one-time hash
+  migration, already broken on the read-only SQLite connection). It has no
+  Postgres version (D16).
+- An upstream finding, unrelated to Postgres: some analytics endpoints
+  (topology, RF, hash sizes, channels) return equal values in a different
+  order on every load, and topology's best-path lists can differ in content.
+
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
   `WHERE +t.payload_type = ?`) stops SQLite using an index. Postgres accepts
@@ -236,9 +291,11 @@ conformance and rehearsal tests before pushing.
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies
 its tables unchanged (IDs included), moves identity sequences past the copied
 IDs, and has a conformance case that compares every reader across the two
-databases after the copy. The migration tool (phase 4) runs them in foreign-key
-order: parents (`observers`, `transmissions`) before children
-(`observations`, `tx_rewrite_feed`, ...).
+databases after the copy. `internal/store/migrate` lists them once, with the
+combined schema, in foreign-key order (parents such as `transmissions` before
+children such as `observations`, `tx_rewrite_feed`, `advert_route_evidence`);
+the rehearsal, the server's parity test and the migration tool (phase 4) all
+use that list.
 
 Measured on a production database (v3.14.0 release schema, nightly backup
 copy, opened read-only, 2026-10-21):

@@ -183,8 +183,8 @@ func main() {
 	defer dbClose()
 
 	// Verify DB has expected tables
-	var tableName string
-	err = database.conn.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='transmissions'").Scan(&tableName)
+	var tableExists int
+	err = database.conn.QueryRow(database.dialect.TableExists(), "transmissions").Scan(&tableExists)
 	if err == sql.ErrNoRows {
 		log.Fatalf("[db] table 'transmissions' not found — is this a CoreScope database?")
 	}

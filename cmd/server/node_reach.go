@@ -16,6 +16,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/dbschema"
+	"github.com/meshcore-analyzer/store/dialect"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -711,7 +712,7 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 		SELECT pk, COUNT(*) neigh FROM (
 			SELECT node_a pk FROM neighbor_edges
 			UNION ALL SELECT node_b FROM neighbor_edges
-		) GROUP BY pk`)
+		) AS e GROUP BY pk`)
 	if err != nil {
 		log.Printf("[reach] degree snapshot query failed: %v (serving stale)", err)
 		return stale // serve stale on error rather than zeroing
@@ -743,15 +744,22 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 // read through idx_observations_timestamp for the window. With a plain JOIN
 // the planner scanned every transmission and probed observations per row
 // (3.2-3.3 s against 1.8-2.0 s on an 18M-observation database, #2146).
-func reachScanSQL(nTokens int) string {
+// Postgres rejects CROSS JOIN with ON and plans the join by its own
+// statistics, so it gets a plain JOIN. The patterns match ignoring case on
+// both (dialect.Like).
+func reachScanSQL(d dialect.Dialect, nTokens int) string {
 	likes := make([]string, nTokens)
 	for i := range likes {
-		likes[i] = "o.path_json LIKE ?"
+		likes[i] = d.Like("o.path_json")
+	}
+	join := "CROSS JOIN"
+	if d == dialect.Postgres {
+		join = "JOIN"
 	}
 	return `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
 	      FROM observations o
-	      CROSS JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+	      ` + join + ` transmissions t ON t.id = o.transmission_id
+	      LEFT JOIN observers obs ON ` + d.ObserverKey("obs") + ` = o.observer_idx
 	      WHERE o.timestamp >= ? AND (` + strings.Join(likes, " OR ") + `)
 	      LIMIT ?`
 }
@@ -797,7 +805,7 @@ func (s *Server) scanReachRows(ctx context.Context, tokens map[string]bool, sinc
 		args = append(args, "%\""+tok+"\"%")
 	}
 	args = append(args, reachScanRowLimit)
-	return s.readReachRows(ctx, reachScanSQL(len(toks)), args)
+	return s.readReachRows(ctx, reachScanSQL(s.db.dialect, len(toks)), args)
 }
 
 // readReachRows runs a reach scan query (column order fixed by the callers) and
@@ -901,7 +909,7 @@ func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]boo
 	q := `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
 	      FROM observations o
 	      JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+	      LEFT JOIN observers obs ON ` + s.db.dialect.ObserverKey("obs") + ` = o.observer_idx
 	      WHERE o.id IN (SELECT observation_id FROM observation_hops WHERE hop IN (` + strings.Join(marks, ",") + `) AND timestamp >= ?)
 	      LIMIT ?`
 	return s.readReachRows(ctx, q, args)

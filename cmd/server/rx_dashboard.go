@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/meshcore-analyzer/store/clientrx"
-	"github.com/meshcore-analyzer/store/dialect"
 	"github.com/meshcore-analyzer/store/nodestore"
 )
 
@@ -77,7 +76,7 @@ func (s *Server) batchResolveHeardKeys(keys []string) map[string][2]string {
 			// evolves.
 			args = append(args, k, k+"%")
 		}
-		rows, err := s.db.conn.Query(nodestore.PrefixBatch(dialect.SQLite, len(batch)), args...)
+		rows, err := s.db.conn.Query(nodestore.PrefixBatch(s.db.dialect, len(batch)), args...)
 		if err != nil {
 			// Don't fail the request, but don't fail silently either: a swallowed
 			// error here presents as "every name is ambiguous" with no signal.

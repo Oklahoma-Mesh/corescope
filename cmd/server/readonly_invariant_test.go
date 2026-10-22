@@ -57,6 +57,8 @@ func TestServerSourceHasNoCachedRWCalls(t *testing.T) {
 		// server may only build Readers. Writers are ingestor-owned. Add
 		// each new internal/store package to this alternation.
 		regexp.MustCompile(`\b(obsmetrics|dropped|rewritefeed|clientrx|declregions|nodestore|observerstore|txstore)\.NewWriter\s*\(`),
+		// Packages without a Writer export their write statements instead.
+		regexp.MustCompile(`\b(advertevidence\.InsertSQL|neighborstore\.UpsertEdgeSQL)\b`),
 	}
 	violations := []string{}
 	for _, e := range entries {
