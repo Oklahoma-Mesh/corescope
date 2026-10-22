@@ -22,6 +22,7 @@ import (
 	"github.com/meshcore-analyzer/store/nodestore"
 	"github.com/meshcore-analyzer/store/observerstore"
 	"github.com/meshcore-analyzer/store/obsmetrics"
+	"github.com/meshcore-analyzer/store/txstore"
 )
 
 // DBStats tracks operational metrics for the ingestor database.
@@ -86,11 +87,6 @@ type Store struct {
 	// (linked_companions.go); nil means off.
 	linkedCompanions *linkedCompanionSet
 
-	stmtGetTxByHash          *sql.Stmt
-	stmtInsertTransmission   *sql.Stmt
-	stmtUpdateTxFirstSeen    *sql.Stmt
-	stmtBumpTxLastSeen       *sql.Stmt
-	stmtInsertObservation    *sql.Stmt
 	stmtInsertAdvertEvidence *sql.Stmt
 	hopBackfillCancel        context.CancelFunc // stops the observation_hops backfill on Close
 	hopIndexDays             int                // retention.hopIndexDays; 0 = no hop index (see ConfigureObservationHops)
@@ -98,6 +94,7 @@ type Store struct {
 	metricsWriter            *obsmetrics.Writer
 	nodesWriter              *nodestore.Writer
 	observersWriter          *observerstore.Writer
+	txWriter                 *txstore.Writer
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
@@ -941,55 +938,23 @@ func (s *Store) prepareStatements() error {
 		return err
 	}
 
-	s.stmtGetTxByHash, err = s.db.Prepare("SELECT id, first_seen FROM transmissions WHERE hash = ?")
-	if err != nil {
-		return err
-	}
-
-	s.stmtInsertTransmission, err = s.db.Prepare(`
-		INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, payload_version, decoded_json, channel_hash, scope_name, from_pubkey, last_seen, code1, code2)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
-	if err != nil {
-		return err
-	}
-
-	s.stmtUpdateTxFirstSeen, err = s.db.Prepare("UPDATE transmissions SET first_seen = ? WHERE id = ?")
-	if err != nil {
-		return err
-	}
-
 	// #1690: bump transmissions.last_seen to MAX(current, ?) on every
 	// observation insert so cold-load can filter on effective recency.
 	// This is NOT a migration — it's the steady-state writer path. The
 	// one-time backfill (BackfillPathJSONAsync-shaped) runs via
-	// RunAsyncMigration above; this prepared-statement UPDATE is the
+	// RunAsyncMigration above; txstore's BumpLastSeen is the
 	// per-row maintenance that keeps the column current after the
 	// backfill completes. Recorded in _migrations under
 	// "tx_last_seen_backfill_v1".
 	// PREFLIGHT: async=true reason="prepared-statement row-level UPDATE BY PRIMARY KEY (transmissions.id) — single-row touch per observation, indexed by PK, constant-time at any scale. Not a migration."
+	s.txWriter, err = txstore.NewWriter(s.db, dialect.SQLite)
+	if err != nil {
+		return err
+	}
+
 	s.nodesWriter, err = nodestore.NewWriter(s.db, dialect.SQLite)
 	if err != nil {
 		return fmt.Errorf("preparing node statements: %w", err)
-	}
-
-	s.stmtBumpTxLastSeen, err = s.db.Prepare("UPDATE transmissions SET last_seen = ? WHERE id = ? AND last_seen < ?")
-	if err != nil {
-		return err
-	}
-
-	s.stmtInsertObservation, err = s.db.Prepare(`
-		INSERT INTO observations (transmission_id, observer_idx, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(transmission_id, observer_idx, COALESCE(path_json, '')) DO UPDATE SET
-			snr           = COALESCE(excluded.snr,           snr),
-			rssi          = COALESCE(excluded.rssi,          rssi),
-			score         = COALESCE(excluded.score,         score),
-			raw_hex       = COALESCE(excluded.raw_hex,       raw_hex),
-			resolved_path = COALESCE(excluded.resolved_path, resolved_path)
-	`)
-	if err != nil {
-		return err
 	}
 
 	s.observersWriter, err = observerstore.NewWriter(s.db, dialect.SQLite)
@@ -1038,33 +1003,30 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	isNew := false
 
 	// Check for existing transmission
-	var existingID int64
-	var existingFirstSeen string
-	err := s.stmtGetTxByHash.QueryRow(hash).Scan(&existingID, &existingFirstSeen)
-	if err == nil {
+	existingID, existingFirstSeen, found, _ := s.txWriter.Lookup(hash)
+	if found {
 		// Existing transmission
 		txID = existingID
 		if rxTime < existingFirstSeen {
-			_, _ = s.stmtUpdateTxFirstSeen.Exec(rxTime, txID)
+			_ = s.txWriter.SetFirstSeen(txID, rxTime)
 		}
 	} else {
 		// New transmission
 		isNew = true
-		result, err := s.stmtInsertTransmission.Exec(
-			data.RawHex, hash, rxTime,
-			data.RouteType, data.PayloadType, data.PayloadVersion,
-			data.DecodedJSON, nilIfEmpty(data.ChannelHash),
-			scopeNameForDB(data),
-			nilIfEmpty(data.FromPubkey),
-			epochSecondsForLastSeen(rxTime),
-			nilIfEmpty(data.Code1),
-			nilIfEmpty(data.Code2),
-		)
+		var err error
+		txID, err = s.txWriter.Insert(txstore.Tx{
+			RawHex: data.RawHex, Hash: hash, FirstSeen: rxTime,
+			RouteType: data.RouteType, PayloadType: data.PayloadType, PayloadVersion: data.PayloadVersion,
+			DecodedJSON: data.DecodedJSON, ChannelHash: data.ChannelHash,
+			ScopeName:  scopeNameForDB(data),
+			FromPubkey: data.FromPubkey,
+			LastSeen:   epochSecondsForLastSeen(rxTime),
+			Code1:      data.Code1, Code2: data.Code2,
+		})
 		if err != nil {
 			s.Stats.WriteErrors.Add(1)
 			return false, fmt.Errorf("insert transmission: %w", err)
 		}
-		txID, _ = result.LastInsertId()
 		s.Stats.TransmissionsInserted.Add(1)
 	}
 
@@ -1129,12 +1091,12 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	)
 	resolvedJSON := marshalResolvedPath(resolved)
 
-	_, err = s.stmtInsertObservation.Exec(
-		txID, observerIdx, data.Direction,
-		data.SNR, data.RSSI, data.Score,
-		data.PathJSON, epochTs, nilIfEmpty(data.RawHex),
-		nilIfEmpty(resolvedJSON),
-	)
+	err := s.txWriter.InsertObservation(txstore.Obs{
+		TxID: txID, ObserverIdx: observerIdx, Direction: data.Direction,
+		SNR: data.SNR, RSSI: data.RSSI, Score: data.Score,
+		PathJSON: data.PathJSON, Timestamp: epochTs, RawHex: data.RawHex,
+		ResolvedPath: resolvedJSON,
+	})
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		log.Printf("[db] observation insert (non-fatal): %v", err)
@@ -1147,7 +1109,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		// #1690: bump transmissions.last_seen so cold-load can filter on
 		// effective recency. Conditional `last_seen < ?` so we never go
 		// backwards on out-of-order ingest.
-		if _, err := s.stmtBumpTxLastSeen.Exec(epochTs, txID, epochTs); err != nil {
+		if err := s.txWriter.BumpLastSeen(txID, epochTs); err != nil {
 			log.Printf("[db] tx last_seen bump (non-fatal): %v", err)
 		}
 	}
