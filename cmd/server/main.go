@@ -174,7 +174,7 @@ func main() {
 	// CORESCOPE_POSTGRES_DSN), else the SQLite file.
 	var database *DB
 	if dsn := dbconfig.PostgresDSN(cfg.DB); dsn != "" {
-		if database, err = OpenPostgres(dsn); err != nil {
+		if database, err = OpenPostgres(dsn, resolvedDB); err != nil {
 			log.Fatalf("[db] failed to open Postgres: %v", err)
 		}
 		log.Printf("[db] Postgres opened (read-only sessions)")

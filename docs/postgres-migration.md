@@ -8,9 +8,11 @@ ingestor to Postgres (D22). Two parity tests run each side against a
 production copy in both databases: the server's 76 database reads and every
 deterministic in-memory-store read return identical results, and 20,000
 production observations replayed through the ingestor leave every table
-identical. Left: the opt-in `observation_hops` index (D19), `users.db`
-(about 14 tables, still a SQLite file next to the analyzer database), the
-data migration tool, and a dev deployment on CloudNativePG.
+identical. The accounts of user management (`users.db`) move with them, into
+a `users` schema of the same database (D24), and `cmd/topostgres` copies both
+databases. Left: the opt-in `observation_hops` index (D19), file handoffs
+between the binaries for a multi-pod setup, and a dev deployment on
+CloudNativePG (prepared, waiting for approval).
 This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
@@ -83,6 +85,7 @@ harness in the nested module `store/conformance`.
 | D21 | Where a SQLite query's row order on ties came from the index its plan happened to read, the order is now written out (`observationTieOrder`: observer key, path, id), on both databases | Found by the parity test: the packet list's representative observation, the observation lists and the store's load order all depended on SQLite reading `idx_observations_dedup`. A different plan (or Postgres) changed which observer a packet row shows. Spelled out, the SQLite result stays what it was on the production copy and Postgres matches it (D18). |
 | D22 | Postgres is chosen by configuration: `db.postgres` (a connection string) in either binary's config, overridden by the `CORESCOPE_POSTGRES_DSN` environment variable; unset means the SQLite file at `dbPath` | One setting for both binaries (`internal/dbconfig`), and the environment variable keeps the password out of the config file (in Kubernetes it comes from CloudNativePG's generated Secret). Both binaries check the collation at startup (D15) and refuse a non-byte-wise one. |
 | D23 | On Postgres the ingestor runs none of the SQLite upkeep: no schema migrations or one-time backfills (D16), no `VACUUM`, `ANALYZE` or WAL checkpoints, and `retention.hopIndexDays > 0` is refused (D19). It creates any missing table from `migrate.PostgresSchema` at startup | Postgres runs autovacuum and autoanalyze itself; the migrations and backfills reshape SQLite history that a Postgres database never has. Each skipped method returns early on Postgres, so `main.go` keeps one startup sequence. |
+| D24 | On Postgres, user management keeps its accounts in a `users` schema of the analyzer database. The server opens it through its own pool whose `search_path` is that schema alone (the analyzer pool stays read-only, D20); the ingestor reads it in read-only sessions. The schema is created at the current users version (6); a later users migration needs a Postgres version before such a binary opens a Postgres store | One database to run, back up and copy; the `search_path` confinement keeps the users pool from naming analyzer tables, as `users.Open` refusing the analyzer file did. A separate role per pool can tighten it further at deployment. The file snapshots of `users.db` (scheduled backups, the admin download) are refused on Postgres: the database's backups cover accounts. |
 
 ## What the spike found
 
@@ -247,6 +250,30 @@ The runtime slice added (each checked against a real Postgres 17):
   Dockerfile's own `COPY` lines without Docker, so this is checked before
   pushing.
 
+The users slice added:
+- The whole `internal/users` test suite (110 tests) runs on Postgres with
+  `CORESCOPE_USERS_BACKEND=postgres`; three tests of the SQLite file snapshot
+  skip there, replaced by one that checks the refusal. The concurrent
+  registration test has a Postgres variant: a second connection holds the row
+  lock, and the `UPDATE ... WHERE status = 'pending'` re-checks the committed
+  row after the lock is released, as SQLite's writer lock made it.
+- Differences found by that suite: `LastInsertId` (four inserts now use
+  `RETURNING id`), `INSERT OR IGNORE` (now `ON CONFLICT DO NOTHING`),
+  `LIMIT -1` for "no limit" (Postgres refuses a negative limit; it gets
+  NULL), Go `bool` bound to an INTEGER column (the SQLite driver converts it,
+  pgx does not), `SUM(comparison)` (Postgres has no sum of booleans; now
+  `COUNT(*) FILTER (WHERE ...)`, which SQLite has too), two-argument `MAX`, a
+  `HAVING` on an output alias and a column outside the `GROUP BY`, the unique
+  violation's error text, and `mail_events` ordering ties by `rowid` (an
+  `idx` column on Postgres, D9's pattern).
+- The ingestor's readers of approved channels and linked companions read the
+  `users` schema with raw SQL (no `internal/users` import, as before) and
+  treat Postgres's missing-table code like SQLite's message.
+- The file handoffs between server and ingestor (`prunequeue`,
+  `mbcapqueue`) still live beside the configured `dbPath`, which both
+  binaries keep as their data directory on Postgres. Running more than one
+  server pod needs them moved into the database.
+
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
   `WHERE +t.payload_type = ?`) stops SQLite using an index. Postgres accepts
@@ -347,7 +374,9 @@ copy to the fork's SQLite schema, then copy it into Postgres.
 
     corescope-topostgres -sqlite /data/meshcore.db -postgres "$CORESCOPE_POSTGRES_DSN"
 
-It opens the SQLite file read-only and refuses to start unless the file is
+With `-users` (by default the `users.db` beside the analyzer file, if there
+is one) it first copies the accounts into the `users` schema. It opens the
+SQLite files read-only and refuses to start unless the analyzer file is
 at this build's schema (`dbschema.AssertReady`), has no foreign-key
 violations and no unfinished async migration, and the Postgres database is
 byte-ordered (D15) and empty. It then creates the schema, runs every

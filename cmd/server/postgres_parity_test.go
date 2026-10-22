@@ -18,13 +18,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/meshcore-analyzer/dbconfig"
 	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/migrate"
+	"github.com/meshcore-analyzer/users"
 )
 
 // openParityPair opens the rehearsal database as the server would, and a
@@ -76,7 +79,7 @@ func openParityPair(t *testing.T) (lite, pg *DB) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lite.Close() })
-	if pg, err = OpenPostgres(u.String()); err != nil {
+	if pg, err = OpenPostgres(u.String(), filepath.Join(t.TempDir(), "meshcore.db")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pg.Close() })
@@ -409,4 +412,52 @@ func aroundFirstDiff(a, b []byte) (string, string) {
 		return "…" + string(x[from:to]) + "…"
 	}
 	return cut(a), cut(b)
+}
+
+// With the analyzer on Postgres, user management keeps its accounts in the
+// users schema of the same database and writes no users.db. It uses the
+// fixed schema users.PostgresSchema, so the test drops it again; run it only
+// against a database kept for tests.
+func TestInitUserManagementOnPostgres(t *testing.T) {
+	dsn := os.Getenv("CORESCOPE_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("CORESCOPE_TEST_PG_DSN not set")
+	}
+	t.Setenv(dbconfig.PostgresEnv, "")
+	admin, err := pgconn.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	defer admin.Exec("DROP SCHEMA IF EXISTS " + users.PostgresSchema + " CASCADE")
+	dir := t.TempDir()
+	srv := &Server{cfg: &Config{
+		DB: &DBConfig{Postgres: dsn},
+		UserManagement: &UserManagementConfig{
+			Enabled: true, PublicBaseURL: testBase,
+			Mail: UserMailConfig{BrevoAPIKey: "k", FromEmail: "noreply@example.org"},
+		},
+	}}
+	if err := srv.initUserManagement(filepath.Join(dir, "meshcore.db")); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.closeUserManagement()
+	if !srv.auth.st.OnPostgres() {
+		t.Fatal("accounts store is not on Postgres")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "users.db")); err == nil {
+		t.Fatal("a users.db was created although the analyzer is on Postgres")
+	}
+	if _, err := srv.auth.st.CreatePending("pg@example.org", "Pg", "hash"); err != nil {
+		t.Fatalf("creating an account on Postgres: %v", err)
+	}
+	var n int
+	if err := admin.QueryRow(`SELECT COUNT(*) FROM ` + users.PostgresSchema + `.users`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("accounts in the users schema: %d (%v), want 1", n, err)
+	}
+	rec := httptest.NewRecorder()
+	srv.handleAdminUsersBackup(rec, httptest.NewRequest("GET", "/api/admin/users/backup", nil), nil, nil)
+	if rec.Code != 501 {
+		t.Fatalf("users backup on Postgres: status %d, want 501", rec.Code)
+	}
 }

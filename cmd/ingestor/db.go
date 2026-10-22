@@ -146,8 +146,9 @@ func OpenStore(dbPath string) (*Store, error) {
 // any missing table (migrate.PostgresSchema). None of the SQLite migrations
 // run: a Postgres database is created at the final schema, empty or copied
 // from a migrated SQLite file (D16). The database must order text byte by
-// byte (D15).
-func OpenPostgresStore(dsn string, sampleIntervalSec int) (*Store, error) {
+// byte (D15). dataPath is the configured dbPath: the file handoffs from the
+// server (prunequeue, mbcapqueue) live in its directory.
+func OpenPostgresStore(dsn, dataPath string, sampleIntervalSec int) (*Store, error) {
 	db, err := pgconn.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening db: %w", err)
@@ -175,7 +176,7 @@ func OpenPostgresStore(dsn string, sampleIntervalSec int) (*Store, error) {
 		return nil, fmt.Errorf("recording the evidence backfill: %w", err)
 	}
 
-	s := &Store{db: db, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
+	s := &Store{db: db, path: dataPath, dialect: dialect.Postgres, sampleIntervalSec: sampleIntervalSec}
 	if err := s.prepareStatements(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing statements: %w", err)

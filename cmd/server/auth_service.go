@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/meshcore-analyzer/dbconfig"
 	"github.com/meshcore-analyzer/mailer"
 	"github.com/meshcore-analyzer/users"
 )
@@ -73,7 +74,17 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 	if err != nil {
 		return err
 	}
-	st, err := users.Open(set.dbPath, measurementDBPath)
+	// Accounts live beside the analyzer tables when those are on Postgres,
+	// in their own schema; otherwise in users.db.
+	var st *users.Store
+	if dsn := dbconfig.PostgresDSN(s.cfg.DB); dsn != "" {
+		st, err = users.OpenPostgres(dsn, users.PostgresSchema)
+		if err == nil && set.backup.enabled {
+			log.Printf("[users] userManagement.backup snapshots the users.db file and is skipped on Postgres: the database's own backups cover accounts")
+		}
+	} else {
+		st, err = users.Open(set.dbPath, measurementDBPath)
+	}
 	if err != nil {
 		return err
 	}

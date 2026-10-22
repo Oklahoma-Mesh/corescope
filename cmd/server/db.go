@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -44,21 +43,24 @@ const routeTypeNonTransportSQL = "route_type IN (1, 2)"
 
 // DB wraps a read-only connection to the MeshCore SQLite database.
 type DB struct {
-	advertEvidenceTable     atomic.Bool
-	txRewriteFeedTable      atomic.Bool // tx_rewrite_feed present (#2107); re-probed while absent
-	advertEvidenceReadHook  func()      // test-only: immediately before a bulk mask query
-	conn                    *sql.DB
-	dialect                 dialect.Dialect // SQL flavour of conn; the zero value is SQLite
-	path                    string          // filesystem path to the database file
-	isV3                    bool            // v3 schema: observer_idx in observations (vs observer_id in v2)
-	hasResolvedPath         bool            // observations table has resolved_path column
-	hasObsRawHex            bool            // observations table has raw_hex column (#881)
-	hasScopeName            bool            // transmissions.scope_name column exists (#899)
-	hasDefaultScope         bool            // nodes.default_scope column exists (#899)
-	hasConfiguredScope      bool            // nodes.configured_scope column exists (#1865)
-	hasDeclaredRegionsTable bool            // node_declared_regions table exists at startup (#1975); read via declaredRegionsTablePresent
-	hasMultibyteSupCols     bool            // nodes/inactive_nodes have multibyte_sup/multibyte_evidence (#903)
-	hasLastSeen             bool            // transmissions.last_seen column exists (#1690)
+	advertEvidenceTable    atomic.Bool
+	txRewriteFeedTable     atomic.Bool // tx_rewrite_feed present (#2107); re-probed while absent
+	advertEvidenceReadHook func()      // test-only: immediately before a bulk mask query
+	conn                   *sql.DB
+	dialect                dialect.Dialect // SQL flavour of conn; the zero value is SQLite
+	// path is the SQLite database file. On Postgres it is still the configured
+	// dbPath: the file handoffs to the ingestor (prunequeue, mbcapqueue) live
+	// in its directory.
+	path                    string
+	isV3                    bool // v3 schema: observer_idx in observations (vs observer_id in v2)
+	hasResolvedPath         bool // observations table has resolved_path column
+	hasObsRawHex            bool // observations table has raw_hex column (#881)
+	hasScopeName            bool // transmissions.scope_name column exists (#899)
+	hasDefaultScope         bool // nodes.default_scope column exists (#899)
+	hasConfiguredScope      bool // nodes.configured_scope column exists (#1865)
+	hasDeclaredRegionsTable bool // node_declared_regions table exists at startup (#1975); read via declaredRegionsTablePresent
+	hasMultibyteSupCols     bool // nodes/inactive_nodes have multibyte_sup/multibyte_evidence (#903)
+	hasLastSeen             bool // transmissions.last_seen column exists (#1690)
 
 	// declaredRegionsTableLate latches true once node_declared_regions is found
 	// after startup. The ingestor creates that table, and the two processes
@@ -171,7 +173,9 @@ func OpenDB(path string) (*DB, error) {
 // writes measurement data (#1283): every session starts with
 // default_transaction_read_only, so a stray write fails instead of racing the
 // ingestor. Statements keep their ? placeholders; pgconn rewrites them.
-func OpenPostgres(dsn string) (*DB, error) {
+// dataPath is the configured dbPath, whose directory holds the file handoffs
+// to the ingestor.
+func OpenPostgres(dsn, dataPath string) (*DB, error) {
 	dsn, err := pgReadOnlyDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -186,27 +190,17 @@ func OpenPostgres(dsn string) (*DB, error) {
 		conn.Close()
 		return nil, err
 	}
-	return openWith(conn, dialect.Postgres, "")
+	return openWith(conn, dialect.Postgres, dataPath)
 }
 
-// pgReadOnlyDSN adds default_transaction_read_only=on to a Postgres URL or
-// keyword/value connection string.
+// pgReadOnlyDSN adds default_transaction_read_only=on to a Postgres
+// connection string.
 func pgReadOnlyDSN(dsn string) (string, error) {
-	if !strings.Contains(dsn, "://") {
-		return dsn + " default_transaction_read_only=on", nil
-	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		return "", fmt.Errorf("postgres dsn: %w", err)
-	}
-	q := u.Query()
-	q.Set("default_transaction_read_only", "on")
-	u.RawQuery = q.Encode()
-	return u.String(), nil
+	return pgconn.WithParam(dsn, "default_transaction_read_only", "on")
 }
 
 // openWith finishes opening a database: ping, schema detection, prepared
-// statements. path is the SQLite file, empty on Postgres.
+// statements. path is the SQLite file, or on Postgres the configured dbPath.
 func openWith(conn *sql.DB, dia dialect.Dialect, path string) (*DB, error) {
 	if err := conn.Ping(); err != nil {
 		conn.Close()
@@ -620,7 +614,7 @@ func (db *DB) GetDBSizeStats() map[string]interface{} {
 
 	// DB file size
 	var dbSizeMB float64
-	if db.path != "" && db.path != ":memory:" {
+	if db.dialect == dialect.SQLite && db.path != "" && db.path != ":memory:" {
 		if info, err := os.Stat(db.path); err == nil {
 			dbSizeMB = math.Round(float64(info.Size())/1048576*10) / 10
 		}
@@ -629,7 +623,7 @@ func (db *DB) GetDBSizeStats() map[string]interface{} {
 
 	// WAL file size
 	var walSizeMB float64
-	if db.path != "" && db.path != ":memory:" {
+	if db.dialect == dialect.SQLite && db.path != "" && db.path != ":memory:" {
 		if info, err := os.Stat(db.path + "-wal"); err == nil {
 			walSizeMB = math.Round(float64(info.Size())/1048576*10) / 10
 		}
@@ -686,13 +680,13 @@ func (db *DB) GetDBSizeStats() map[string]interface{} {
 func (db *DB) GetDBSizeStatsTyped() SqliteStats {
 	result := SqliteStats{}
 
-	if db.path != "" && db.path != ":memory:" {
+	if db.dialect == dialect.SQLite && db.path != "" && db.path != ":memory:" {
 		if info, err := os.Stat(db.path); err == nil {
 			result.DbSizeMB = math.Round(float64(info.Size())/1048576*10) / 10
 		}
 	}
 
-	if db.path != "" && db.path != ":memory:" {
+	if db.dialect == dialect.SQLite && db.path != "" && db.path != ":memory:" {
 		if info, err := os.Stat(db.path + "-wal"); err == nil {
 			result.WalSizeMB = math.Round(float64(info.Size())/1048576*10) / 10
 		}

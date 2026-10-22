@@ -34,17 +34,17 @@ func TestCopyRealDatabase(t *testing.T) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 
-	if err := run(path, u.String(), t.Logf); err != nil {
+	if err := run(path, "", u.String(), t.Logf); err != nil {
 		t.Fatal(err)
 	}
-	err = run(path, u.String(), t.Logf)
+	err = run(path, "", u.String(), t.Logf)
 	if err == nil || !strings.Contains(err.Error(), "already has") {
 		t.Fatalf("second copy into a filled database: %v, want a refusal", err)
 	}
 }
 
 func TestRefusesMissingFile(t *testing.T) {
-	if err := run("/nonexistent/meshcore.db", "postgres://localhost/x", t.Logf); err == nil {
+	if err := run("/nonexistent/meshcore.db", "", "postgres://localhost/x", t.Logf); err == nil {
 		t.Fatal("a missing SQLite file was accepted")
 	}
 }
