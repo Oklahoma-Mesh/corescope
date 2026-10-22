@@ -1,4 +1,4 @@
-/* Unit tests for the admin area (docs/specs/2026-10-07-admin-dashboard-design.md):
+/* Unit tests for the admin area (docs/user-guide/accounts.md, The admin area):
  * public/admin-audit.js, public/admin-overview.js and public/admin.js, each
  * loaded from disk into a vm sandbox (same pattern as
  * test-user-management-ui.js). */

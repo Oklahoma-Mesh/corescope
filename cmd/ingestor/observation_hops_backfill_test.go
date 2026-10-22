@@ -498,8 +498,8 @@ func TestOpenStoreDoesNotScheduleHopBackfill(t *testing.T) {
 }
 
 // Both shipped defaults leave the index off: no config file (zero-config
-// startup) and config.example.json, which docker/entrypoint.sh copies to
-// config.json on a fresh install. On the store side anything at or below 0 is
+// startup) and config.example.json, the starting point for a new config.
+// On the store side anything at or below 0 is
 // off; a negative value never gets this far from a config file
 // (TestLoadConfig_RejectsNegativeHopIndexDays).
 func TestHopIndex_ShippedDefaultsAreOff(t *testing.T) {

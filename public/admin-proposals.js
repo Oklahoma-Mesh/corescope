@@ -1,4 +1,4 @@
-/* Proposals tab of #/admin (docs/specs/2026-10-07-channel-proposals-design.md):
+/* Proposals tab of #/admin (docs/user-guide/accounts.md, Channel proposals):
  * hashtag channels users proposed, with approve / reject / revoke and an
  * optional note. Approving asks first: the channel becomes readable for every
  * visitor of this instance. Deep link: #/admin?tab=proposals&status=<status>

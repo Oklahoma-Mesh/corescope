@@ -54,7 +54,7 @@ var cdnHeaders = []string{
 
 // cdnDetectionMiddleware inspects each incoming request for CDN
 // headers and, on the FIRST one observed, logs a single warning
-// pointing the operator at docs/deployment-behind-cdn.md. The
+// pointing the operator at docs/deployment.md, Behind a CDN. The
 // middleware always calls next; it never blocks or rewrites.
 func cdnDetectionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +68,7 @@ func cdnDetectionMiddleware(next http.Handler) http.Handler {
 		if hdr := firstCDNHeader(r.Header); hdr != "" {
 			cdnWarnOnce.Do(func() {
 				log.Printf("[security] WARNING: detected request via CDN (%s header present). "+
-					"Ensure /api/* is bypassed in your CDN config — see docs/deployment-behind-cdn.md. "+
+					"Ensure /api/* is bypassed in your CDN config — see docs/deployment.md, Behind a CDN. "+
 					"Cached API responses cause observer-flap and incorrect dashboards.", hdr)
 				cdnWarned.Store(true)
 			})

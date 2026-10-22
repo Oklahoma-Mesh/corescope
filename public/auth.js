@@ -1,4 +1,4 @@
-/* Optional user management client (docs/specs/2026-10-06-user-management-design.md).
+/* Optional user management client (docs/user-guide/accounts.md).
  * Inert unless /api/config/client advertises userManagement.enabled (roles.js
  * sets window.MC_USER_MGMT). Exposes window.CSAuth and window.CS_USER, and
  * fires 'cs-auth-changed' on window whenever the user changes. */

@@ -14,7 +14,7 @@ import (
 )
 
 // notifier evaluates node notifications on a timer and mails the changes
-// (docs/specs/2026-10-07-node-notifications-design.md). authService.notify
+// (docs/user-guide/accounts.md, Node notifications). authService.notify
 // is nil unless userManagement.notifications.enabled.
 type notifier struct {
 	a   *authService

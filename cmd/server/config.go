@@ -190,7 +190,7 @@ type Config struct {
 	ClientRfSamples *ClientRfSamplesConfig `json:"clientRfSamples,omitempty"`
 
 	// UserManagement gates optional accounts
-	// (docs/specs/2026-10-06-user-management-design.md). Absent/nil means off;
+	// (docs/user-guide/accounts.md). Absent/nil means off;
 	// see UserManagementEnabled.
 	UserManagement *UserManagementConfig `json:"userManagement,omitempty"`
 
@@ -757,11 +757,11 @@ func (h HealthThresholds) ToClientMs() map[string]int {
 	}
 }
 
-// warnRetiredDBPath logs once at startup when the config, -db or DB_PATH
+// warnRetiredDBPath logs once at startup when the config or DB_PATH
 // still names a database file: the server reads Postgres only.
 func (c *Config) warnRetiredDBPath() {
 	if c.DBPath != "" || os.Getenv("DB_PATH") != "" {
-		log.Printf("[config] dbPath / -db / DB_PATH is ignored: the database is Postgres only (db.postgres or %s)", dbconfig.PostgresEnv)
+		log.Printf("[config] dbPath / DB_PATH is ignored: the database is Postgres only (db.postgres or %s)", dbconfig.PostgresEnv)
 	}
 }
 

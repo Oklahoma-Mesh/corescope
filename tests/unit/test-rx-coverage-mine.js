@@ -1,6 +1,6 @@
 'use strict';
 const REPO_ROOT = require('path').resolve(__dirname, '..', '..');
-// "My coverage" toggle (docs/specs/2026-10-08-companion-linking-design.md,
+// "My coverage" toggle (docs/client-rx-coverage.md, Linked companions only,
 // Coverage attribution): shown to logged-in users only, it adds mine=1 to the
 // signal-layer request. The real public/rx-coverage.js is loaded in a vm, with
 // a window that has no addEventListener, like test-rx-coverage-config-race.js.

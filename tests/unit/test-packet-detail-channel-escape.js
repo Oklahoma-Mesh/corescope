@@ -1,6 +1,6 @@
 /**
  * The packet detail pane renders a decoded channel name as text. Approved
- * channel proposals (docs/specs/2026-10-07-channel-proposals-design.md) make
+ * channel proposals (docs/user-guide/accounts.md, Channel proposals) make
  * decoded.channel a user-chosen name, and the name rules allow "<" and ">",
  * so the message meta line must escape it. Drives the real renderDetail.
  */

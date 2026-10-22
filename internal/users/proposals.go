@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Proposals (docs/specs/2026-10-07-channel-proposals-design.md): one row per
+// Proposals (docs/user-guide/accounts.md, Channel proposals): one row per
 // (kind, subject); a state change updates the row, history is in the audit log.
 
 // KindHashtagChannel is the one proposal kind of this version. Subject is a

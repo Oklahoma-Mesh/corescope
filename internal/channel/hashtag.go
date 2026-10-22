@@ -27,7 +27,7 @@ const (
 )
 
 // ValidateHashtagName trims raw, prefixes a missing "#" and checks the name
-// rules of docs/specs/2026-10-07-channel-proposals-design.md. It returns the
+// rules of docs/user-guide/accounts.md, Channel proposals. It returns the
 // exact name the channel key is derived from (case preserved).
 // public/channel-proposals.js mirrors these rules; this function decides.
 func ValidateHashtagName(raw string) (string, error) {

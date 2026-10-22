@@ -15,7 +15,7 @@ import (
 	"github.com/meshcore-analyzer/users"
 )
 
-// Node notification routes (docs/specs/2026-10-07-node-notifications-design.md).
+// Node notification routes (docs/user-guide/accounts.md, Node notifications).
 // Registered only when userManagement.notifications.enabled (see
 // registerAuthRoutes).
 

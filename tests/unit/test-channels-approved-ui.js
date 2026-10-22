@@ -1,5 +1,5 @@
 /* Channels page and approved hashtag channels
- * (docs/specs/2026-10-07-channel-proposals-design.md): loadChannels() merges
+ * (docs/user-guide/accounts.md, Channel proposals): loadChannels() merges
  * approvedChannels through CSProposals.mergeApproved, rows carry an
  * "approved" marker, and channel names are escaped in every attribute and
  * CSS selector (approved names may contain " < > \). Sandbox pattern of

@@ -1,5 +1,5 @@
 // Package users is CoreScope's optional account store (user management,
-// docs/specs/2026-10-06-user-management-design.md). It keeps the accounts
+// docs/user-guide/accounts.md). It keeps the accounts
 // in a schema of their own in the analyzer's Postgres database. cmd/server
 // never writes measurement data (#1283); this package is the single, opt-in
 // exception, and its connections cannot name the analyzer's tables (see

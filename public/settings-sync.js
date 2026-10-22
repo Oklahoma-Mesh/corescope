@@ -1,5 +1,5 @@
 /* Settings sync for optional user management
- * (docs/specs/2026-10-06-user-settings-sync-design.md). Inert unless
+ * (docs/user-guide/accounts.md). Inert unless
  * window.MC_USER_MGMT is on and CSAuth reports a logged-in user. While
  * active it wraps Storage.prototype.setItem/removeItem for the keys the
  * server allowlists, merges this device with the account's copy and

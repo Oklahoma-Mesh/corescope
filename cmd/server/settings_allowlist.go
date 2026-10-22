@@ -26,7 +26,7 @@ func scalarSettings(keys ...string) []settingsKey {
 }
 
 // settingsAllowlist is the single source of the synced keys
-// (docs/specs/2026-10-06-user-settings-sync-design.md). GET
+// (docs/user-guide/accounts.md). GET
 // /api/account/settings hands it to the browser. Device-specific state
 // (panel and column sizes, collapsed panels, map positions) stays out on
 // purpose. A var so tests can extend it.

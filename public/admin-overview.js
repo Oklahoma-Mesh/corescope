@@ -1,4 +1,4 @@
-/* Overview tab of #/admin (docs/specs/2026-10-07-admin-dashboard-design.md):
+/* Overview tab of #/admin (docs/user-guide/accounts.md, The admin area):
  * "Needs attention", the Users card (GET /api/admin/stats) and the System
  * card (the public /api/health, /api/healthz, /api/mqtt/status and
  * /api/observers). Each source renders on its own, so one that fails shows

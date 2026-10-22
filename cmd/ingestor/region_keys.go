@@ -329,7 +329,7 @@ type scopeMatch struct {
 //
 // (The spec's tier-3 path-evidence tie-break sits between 2 and 3 and is
 // deliberately not built here; see
-// docs/specs/2026-09-07-auto-region-keys-design.md. The scopeReasonAmbiguous
+// docs/client-regions.md. The scopeReasonAmbiguous
 // counter is what measures whether it is worth building.)
 func (s *regionKeySnapshot) match(payloadType byte, payloadRaw []byte, code1 string) scopeMatch {
 	matched := matchingRegions(s.all, payloadType, payloadRaw, code1)

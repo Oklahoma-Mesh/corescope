@@ -11,7 +11,7 @@ import (
 	"github.com/meshcore-analyzer/pgconn"
 )
 
-// Approved hashtag channels (docs/specs/2026-10-07-channel-proposals-design.md).
+// Approved hashtag channels (docs/user-guide/accounts.md, Channel proposals).
 // The server owns the users schema; the ingestor only reads it, in read-only
 // sessions, with raw SQL, once per approvedChannelsRefresh, and never writes
 // it (AGENTS.md, read/write separation).

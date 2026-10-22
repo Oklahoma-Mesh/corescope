@@ -8,7 +8,7 @@ import (
 	"github.com/meshcore-analyzer/users"
 )
 
-// Node notification evaluator (docs/specs/2026-10-07-node-notifications-design.md).
+// Node notification evaluator (docs/user-guide/accounts.md, Node notifications).
 // evaluateNotifications is a pure function: everything it reads is in
 // notifyInput, the time included, so it is tested without a clock or a
 // database. The notifier (notify_service.go) gathers the input and acts on

@@ -1,4 +1,4 @@
-/* Channel proposals client (docs/specs/2026-10-07-channel-proposals-design.md).
+/* Channel proposals client (docs/user-guide/accounts.md, Channel proposals).
  * window.CSProposals: the hashtag name rules (mirror of Go
  * internal/channel.ValidateHashtagName; the server decides), the propose
  * control of the Add Channel dialog, the approved-channel merge of the

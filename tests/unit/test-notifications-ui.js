@@ -1,5 +1,5 @@
 /* Unit tests for public/notifications.js
- * (docs/specs/2026-10-07-node-notifications-design.md), loaded from disk into
+ * (docs/user-guide/accounts.md, Node notifications), loaded from disk into
  * a vm sandbox (pattern of test-channel-proposals-ui.js). */
 'use strict';
 const vm = require('vm');

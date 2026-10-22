@@ -16,7 +16,7 @@ import (
 )
 
 // Proposals and approved hashtag channels
-// (docs/specs/2026-10-07-channel-proposals-design.md). The routes exist only
+// (docs/user-guide/accounts.md, Channel proposals). The routes exist only
 // when userManagement.channelProposals.enabled (see registerAuthRoutes).
 
 const (

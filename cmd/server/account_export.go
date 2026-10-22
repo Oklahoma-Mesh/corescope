@@ -11,7 +11,7 @@ import (
 )
 
 // accountExport is GET /api/account/export: everything the account store holds about
-// the logged-in account (docs/specs/2026-10-08-account-export-and-users-backup-design.md).
+// the logged-in account (docs/user-guide/accounts.md, Your data).
 // Credentials are left out on purpose: the password hash, session, link and
 // unsubscribe tokens and companion link challenges; of a pending email
 // change only the new address is exported. Other accounts appear as ids only (activatedBy, audit).

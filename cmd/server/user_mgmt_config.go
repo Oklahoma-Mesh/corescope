@@ -36,7 +36,7 @@ type UserMailConfig struct {
 }
 
 // ChannelProposalsConfig is userManagement.channelProposals
-// (docs/specs/2026-10-07-channel-proposals-design.md). Off by default.
+// (docs/user-guide/accounts.md, Channel proposals). Off by default.
 type ChannelProposalsConfig struct {
 	Enabled       bool `json:"enabled"`
 	MaxPending    int  `json:"maxPending,omitempty"`
@@ -79,7 +79,7 @@ func resolveProposals(c *ChannelProposalsConfig) proposalSettings {
 }
 
 // NotificationsConfig is userManagement.notifications
-// (docs/specs/2026-10-07-node-notifications-design.md). Off by default.
+// (docs/user-guide/accounts.md, Node notifications). Off by default.
 type NotificationsConfig struct {
 	Enabled           bool `json:"enabled"`
 	IntervalMinutes   int  `json:"intervalMinutes,omitempty"`

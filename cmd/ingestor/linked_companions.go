@@ -11,7 +11,7 @@ import (
 	"github.com/meshcore-analyzer/dbconfig"
 )
 
-// Linked-only ingest (docs/specs/2026-10-08-companion-linking-design.md,
+// Linked-only ingest (docs/client-rx-coverage.md, Linked companions only,
 // "Linked-only ingest"). With clientRxCoverage.requireLinkedCompanion and
 // userManagement.enabled, every meshcore/client/<pubkey>/... message whose
 // pubkey no user linked is dropped before any client handler runs. The set

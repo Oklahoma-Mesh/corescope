@@ -4,7 +4,7 @@ import (
 	"time"
 )
 
-// Admin overview thresholds (docs/specs/2026-10-07-admin-dashboard-design.md).
+// Admin overview thresholds (docs/user-guide/accounts.md, The admin area).
 // Constants in this version; they belong in config later (AGENTS.md rule 8).
 const (
 	StuckPendingAfter = 24 * time.Hour // a pending account this old counts as stuck

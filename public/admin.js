@@ -1,5 +1,5 @@
 /* #/admin: the admin area of optional user management
- * (docs/specs/2026-10-07-admin-dashboard-design.md). A tab shell; each tab
+ * (docs/user-guide/accounts.md, The admin area). A tab shell; each tab
  * is a module with mount(container) and unmount():
  *   overview  window.CSAdminOverview (admin-overview.js)
  *   users     window.CSAdminUsers    (admin-users.js)

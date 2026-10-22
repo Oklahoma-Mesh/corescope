@@ -1,5 +1,5 @@
 /**
- * E2E: optional user management (docs/specs/2026-10-06-user-management-design.md).
+ * E2E: optional user management (docs/user-guide/accounts.md).
  *   BASE_URL      server with userManagement on + fake mailer (-tags e2etest build)
  *   BASE_URL_OFF  the regular fixture server (feature off)
  *
@@ -430,7 +430,7 @@ async function until(fn, label) {
     assert(body.profile && body.profile.email === 'proposer@e2e.test', 'export profile ' + JSON.stringify(body.profile));
   });
 
-  // Companion linking (docs/specs/2026-10-08-companion-linking-design.md).
+  // Companion linking (docs/client-rx-coverage.md, Linked companions only).
   const driver = await (await browser.newContext()).newPage();
   driver.setDefaultTimeout(8000);
   driver.on('pageerror', (e) => console.error('[pageerror driver]', e.message));

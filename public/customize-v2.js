@@ -1,6 +1,6 @@
 /* === CoreScope — customize-v2.js === */
 /* Event-driven customizer with single-key localStorage, delta-based overrides, and migration from v1.
-   Spec: docs/specs/customizer-rework.md | Issue: #502 */
+   Spec: docs/user-guide/customization.md | Issue: #502 */
 'use strict';
 
 (function () {

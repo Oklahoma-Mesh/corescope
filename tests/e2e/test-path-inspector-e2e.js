@@ -128,7 +128,7 @@ async function main() {
     });
     assert.equal(response.status(), 200, 'fixture inspector API must be ready');
     const data = await response.json();
-    assert.equal(data.candidates.length, 2, 'fixture must return two distinct candidates; apply path-inspector.sql before server startup');
+    assert.equal(data.candidates.length, 2, 'fixture must return two distinct candidates; build the database with scripts/e2e-db.sh (e2e-seed.sql)');
     assert.deepEqual(data.candidates.map(candidate => candidate.path.join(',')).sort(), [
       [key('f20601'), key('f20602', '1'), key('f20603')].join(','),
       [key('f20601'), key('f20602', '2'), key('f20603')].join(','),

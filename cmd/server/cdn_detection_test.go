@@ -71,8 +71,8 @@ func TestCDNDetection_LogsOnCFRayHeader(t *testing.T) {
 	if !strings.Contains(out, "detected request via CDN") {
 		t.Errorf("expected log to contain 'detected request via CDN', got: %q", out)
 	}
-	if !strings.Contains(out, "deployment-behind-cdn") {
-		t.Errorf("expected log to reference deployment-behind-cdn doc, got: %q", out)
+	if !strings.Contains(out, "docs/deployment.md, Behind a CDN") {
+		t.Errorf("expected log to reference the CDN section of docs/deployment.md, got: %q", out)
 	}
 }
 

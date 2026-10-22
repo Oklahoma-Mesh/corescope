@@ -1,5 +1,5 @@
 /* Unit tests for public/channel-proposals.js
- * (docs/specs/2026-10-07-channel-proposals-design.md), loaded from disk into
+ * (docs/user-guide/accounts.md, Channel proposals), loaded from disk into
  * a vm sandbox (pattern of test-admin-dashboard-ui.js). The validate cases
  * mirror internal/channel/hashtag_test.go. */
 'use strict';

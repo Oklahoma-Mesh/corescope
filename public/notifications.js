@@ -1,4 +1,4 @@
-/* Node notifications client (docs/specs/2026-10-07-node-notifications-design.md).
+/* Node notifications client (docs/user-guide/accounts.md, Node notifications).
  * window.CSNotify: the "Notify me" toggle on the node side pane and full
  * page, and the account page's Notifications section. Inert unless
  * /api/config/client advertises userManagement.notifications (roles.js sets

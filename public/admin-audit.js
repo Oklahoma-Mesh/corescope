@@ -1,4 +1,4 @@
-/* Audit tab of #/admin (docs/specs/2026-10-07-admin-dashboard-design.md):
+/* Audit tab of #/admin (docs/user-guide/accounts.md, The admin area):
  * the global audit log, newest first, with "Load more" (keyset paging on the
  * server's next id). Filters live in the hash:
  * #/admin?tab=audit&action=&user=&period= (invalid values are ignored).

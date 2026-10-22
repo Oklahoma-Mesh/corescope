@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Node notifications (docs/specs/2026-10-07-node-notifications-design.md):
+// Node notifications (docs/user-guide/accounts.md, Node notifications):
 // per-user preferences, the watch list, and the last state per (user, event,
 // subject) that the server's evaluator compares against.
 

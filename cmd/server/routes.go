@@ -157,7 +157,7 @@ type Server struct {
 	// rfParams.nodesUrl is configured.
 	rfParams *rfParamsCache
 
-	// Optional user management (docs/specs/2026-10-06-user-management-design.md).
+	// Optional user management (docs/user-guide/accounts.md).
 	// Nil unless userManagement.enabled; see initUserManagement.
 	auth *authService
 }
@@ -274,7 +274,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	// observed. See #1561: no-store alone isn't sufficient on
 	// Cloudflare zones with Cache Rules / Page Rules that ignore
 	// origin Cache-Control. Operator must add a Bypass Cache rule
-	// for /api/* — see docs/deployment-behind-cdn.md.
+	// for /api/* — see docs/deployment.md, Behind a CDN.
 	r.Use(cdnDetectionMiddleware)
 
 	// Optional user management: routes exist only when the feature is on.
@@ -4111,12 +4111,13 @@ func (s *Server) handlePruneGeoFilterStatus(w http.ResponseWriter, r *http.Reque
 	s.pruneStatusFromDB(w, id)
 }
 
-// handlePutConfigGeoFilter writes the geo_filter config to disk and updates the
-// in-memory pointer atomically. Empty/missing polygon clears the filter.
+// handlePutConfigGeoFilter saves the geo_filter as a setting in the database
+// (handoff, D27), which every server and the ingestor apply, and updates this
+// server's in-memory pointer. Empty/missing polygon clears the filter.
 //
 // Backstop validation: ≤1000 points, every point in [-90,90]/[-180,180], no
 // NaN/Inf; bufferKm finite, non-negative, ≤ 20000 km. Concurrent PUTs are
-// serialized via s.saveMu so they cannot race on the .tmp file.
+// serialized via s.saveMu.
 func (s *Server) handlePutConfigGeoFilter(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB cap
 
