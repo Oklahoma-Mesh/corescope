@@ -1,20 +1,17 @@
 # Postgres support: design and migration plan
 
-Status (2026-10-22): **16 of the analyzer database's 22 tables** have their
-writes and Postgres schema in `internal/store`, each with its
-SQLite-to-Postgres copy, rehearsed on a production backup copy: the core tables (`nodes`, `inactive_nodes`,
-`observers`, `transmissions`, `observations`), plus `observer_metrics`,
-`dropped_packets`, `tx_rewrite_feed`, the four `client_*` tables,
-`node_declared_regions`, `advert_route_evidence` (with its backfill row) and
-`neighbor_edges`. The server opens a Postgres database read-only
-(`OpenPostgres`), and a parity test runs its reads against a production copy
-in both databases: all 76 database reads and every deterministic
-in-memory-store read return identical results. Left in the analyzer
-database: `scope_match_totals`, the migration bookkeeping (`_migrations`,
-`_async_migrations`), a one-time backfill's two state tables, and the opt-in
-`observation_hops` (D19). `users.db` (about 14 tables) is a separate step.
-Next: the Postgres runtime (configuration, the ingestor on Postgres, startup
-checks). This document records the approach, the
+Status (2026-10-22): **both binaries run on Postgres.** All 21 tables of the
+analyzer database have their Postgres schema and SQLite-to-Postgres copy
+(`internal/store/migrate`), rehearsed on a production backup copy. Setting
+`db.postgres` (or `CORESCOPE_POSTGRES_DSN`) switches the server and the
+ingestor to Postgres (D22). Two parity tests run each side against a
+production copy in both databases: the server's 76 database reads and every
+deterministic in-memory-store read return identical results, and 20,000
+production observations replayed through the ingestor leave every table
+identical. Left: the opt-in `observation_hops` index (D19), `users.db`
+(about 14 tables, still a SQLite file next to the analyzer database), the
+data migration tool, and a dev deployment on CloudNativePG.
+This document records the approach, the
 decisions taken, what each slice found, and the plan for the rest. It is
 meant to be read before touching storage code.
 
@@ -84,6 +81,8 @@ harness in the nested module `store/conformance`.
 | D19 | The opt-in hop index (`observation_hops`, `retention.hopIndexDays`, kept current by SQLite triggers) moves in a slice of its own, after the core tables; until then the Postgres runtime refuses `hopIndexDays > 0` | It is off by default and absent from the production database, and its triggers need a PL/pgSQL rewrite with their own tests. Refusing the setting at startup keeps a Postgres instance from silently running without an index it was configured to have. |
 | D20 | The server's Postgres sessions are read-only: `OpenPostgres` adds `default_transaction_read_only=on` to the connection string | Enforces #1283 in the database instead of by convention: a server-side write fails at once rather than racing the ingestor. A dedicated read-only role (runtime phase) adds the same guarantee at the privilege level. |
 | D21 | Where a SQLite query's row order on ties came from the index its plan happened to read, the order is now written out (`observationTieOrder`: observer key, path, id), on both databases | Found by the parity test: the packet list's representative observation, the observation lists and the store's load order all depended on SQLite reading `idx_observations_dedup`. A different plan (or Postgres) changed which observer a packet row shows. Spelled out, the SQLite result stays what it was on the production copy and Postgres matches it (D18). |
+| D22 | Postgres is chosen by configuration: `db.postgres` (a connection string) in either binary's config, overridden by the `CORESCOPE_POSTGRES_DSN` environment variable; unset means the SQLite file at `dbPath` | One setting for both binaries (`internal/dbconfig`), and the environment variable keeps the password out of the config file (in Kubernetes it comes from CloudNativePG's generated Secret). Both binaries check the collation at startup (D15) and refuse a non-byte-wise one. |
+| D23 | On Postgres the ingestor runs none of the SQLite upkeep: no schema migrations or one-time backfills (D16), no `VACUUM`, `ANALYZE` or WAL checkpoints, and `retention.hopIndexDays > 0` is refused (D19). It creates any missing table from `migrate.PostgresSchema` at startup | Postgres runs autovacuum and autoanalyze itself; the migrations and backfills reshape SQLite history that a Postgres database never has. Each skipped method returns early on Postgres, so `main.go` keeps one startup sequence. |
 
 ## What the spike found
 
@@ -217,6 +216,37 @@ The server-reads slice added (each checked against a real Postgres 17):
   (topology, RF, hash sizes, channels) return equal values in a different
   order on every load, and topology's best-path lists can differ in content.
 
+The runtime slice added (each checked against a real Postgres 17):
+- **Ingest parity test** (`cmd/ingestor/postgres_ingest_parity_test.go`):
+  replays the newest observations of a production copy as MQTT packet
+  messages, with every observer's status every 1,000 packets, into a fresh
+  SQLite store and a fresh Postgres store side by side, then builds the
+  neighbour graph on both and compares every table. With 20,000
+  observations: 5,799 transmissions, 19,965 observations, nodes, observers,
+  metrics, advert evidence, neighbour edges and the scope tally identical.
+- Two kinds of column are compared loosely, both by design rather than by
+  database: packets are stamped with server time, not the envelope's
+  (#1370), so time columns are compared within two seconds; and the
+  observer key (`observers.idx`) is compared through the observer's id,
+  because the observer upsert consumes an identity value on Postgres even
+  when it updates an existing row. Keys stay stable per observer; they are
+  not dense, and nothing needs them to be (`BIGINT`).
+- The key backfill (#2107) is steady-state, not a migration: its `INSERT OR
+  REPLACE` became an upsert setting every column from `excluded` (the
+  defaulted `started_at` included), its `INSERT OR IGNORE` an `ON CONFLICT DO
+  NOTHING`, both one statement on the two databases.
+- The neighbour builder pages by `ORDER BY o.timestamp LIMIT ?`; it now
+  breaks ties on `o.id`, the order SQLite's timestamp index gave.
+- Server endpoints that only make sense for a SQLite file degrade cleanly:
+  the backup download returns 501 (back up with `pg_dump` or the cluster's
+  backups), and `/api/perf`'s database size comes from
+  `pg_database_size()` with no WAL or freelist figures.
+- The Dockerfile copies each internal module by name; `internal/pgconn` was
+  missing, which broke the image build after the server read slice.
+  `scripts/check-docker-stages.sh` rebuilds each Docker stage from the
+  Dockerfile's own `COPY` lines without Docker, so this is checked before
+  pushing.
+
 Smaller notes:
 - SQLite planner hints: a unary `+` (`GROUP BY +scope_name`,
   `WHERE +t.payload_type = ?`) stops SQLite using an index. Postgres accepts
@@ -312,6 +342,31 @@ The production schema lags the fork's: it runs a release, the fork follows
 upstream `master`, which adds tables (e.g. `tx_rewrite_feed`). Cutover order
 is therefore: back up the SQLite file, let the fork's ingestor migrate that
 copy to the fork's SQLite schema, then copy it into Postgres.
+
+**The tool** is `cmd/topostgres` (`/app/corescope-topostgres` in the image):
+
+    corescope-topostgres -sqlite /data/meshcore.db -postgres "$CORESCOPE_POSTGRES_DSN"
+
+It opens the SQLite file read-only and refuses to start unless the file is
+at this build's schema (`dbschema.AssertReady`), has no foreign-key
+violations and no unfinished async migration, and the Postgres database is
+byte-ordered (D15) and empty. It then creates the schema, runs every
+`migrate.Steps` copy, compares each table's row count on both sides and runs
+`ANALYZE`. On the production copy: 260,000 rows in 40 seconds, the
+observations taking 29 of them. The copy inserts row by row inside one
+transaction per step; a database with millions of observations would want
+pgx's `COPY` protocol instead, measured first.
+
+**Cutover, per deployment:**
+1. Run this build on SQLite until its migrations finish (the ingestor log
+   shows the async migrations done), then stop both binaries.
+2. Back up the SQLite file.
+3. Create the Postgres database (CloudNativePG: a `Cluster` with
+   `bootstrap.initdb`, which uses the C collation).
+4. Run `corescope-topostgres` against the stopped file.
+5. Set `CORESCOPE_POSTGRES_DSN` for both binaries and start them. The SQLite
+   file stays as the way back until the Postgres run has been watched for a
+   while.
 
 ## Polling (D7)
 
