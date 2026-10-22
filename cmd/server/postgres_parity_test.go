@@ -293,6 +293,10 @@ func TestPostgresParity(t *testing.T) {
 	}
 	compareParity(t, lite, lite2, pg, storeCases)
 
+	// The whole loaded store, transmission by transmission: what every
+	// in-memory computation (the neighbour graph, analytics) starts from.
+	compareStoreImages(t, ls, ps)
+
 	// Startup on the copy: the server's schema check passes, and the
 	// SQLite-only endpoints say so instead of failing.
 	if err := dbschema.AssertReadyDialect(pg.conn, pg.dialect); err != nil {
@@ -538,4 +542,49 @@ func TestPostgresParityClientNames(t *testing.T) {
 	}
 	t.Logf("lookupPrefixes: %s", a)
 	t.Logf("reported nodes: %s", ja)
+}
+
+// compareStoreImages walks both loaded stores in id order and reports the
+// first transmissions or observations whose loaded fields differ.
+func compareStoreImages(t *testing.T, a, b *PacketStore) {
+	t.Helper()
+	image := func(s *PacketStore) map[int]string {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		m := make(map[int]string, len(s.packets))
+		for _, tx := range s.packets {
+			line := fmt.Sprintf("%s|%s|%s|%v|%v|%s|%v|%d|%s|%s|%s|%v|%v|%s|%s|%s|%d|%d", tx.RawHex, tx.Hash, tx.FirstSeen,
+				deref(tx.RouteType), deref(tx.PayloadType), tx.DecodedJSON, deref(tx.ScopeName), tx.ObservationCount,
+				tx.ObserverID, tx.ObserverName, tx.ObserverIATA, deref(tx.SNR), deref(tx.RSSI), tx.PathJSON, tx.Direction,
+				tx.LatestSeen, tx.UniqueObserverCount, tx.AdvertRouteEvidence)
+			for _, o := range tx.Observations {
+				line += fmt.Sprintf("\n  %d|%s|%s|%s|%s|%v|%v|%v|%s|%s|%s", o.ID, o.ObserverID, o.ObserverName, o.ObserverIATA,
+					o.Direction, deref(o.SNR), deref(o.RSSI), deref(o.Score), o.PathJSON, o.RawHex, o.Timestamp)
+			}
+			m[tx.ID] = line
+		}
+		return m
+	}
+	ia, ib := image(a), image(b)
+	diffs := 0
+	for id, la := range ia {
+		if lb, ok := ib[id]; !ok || la != lb {
+			if diffs < 3 {
+				t.Errorf("store transmission %d differs:\nsqlite   %s\npostgres %s", id, la, lb)
+			}
+			diffs++
+		}
+	}
+	if len(ia) != len(ib) || diffs > 0 {
+		t.Errorf("loaded stores: %d vs %d transmissions, %d differ", len(ia), len(ib), diffs)
+		return
+	}
+	t.Logf("loaded stores identical: %d transmissions with their observations", len(ia))
+}
+
+func deref[T any](p *T) interface{} {
+	if p == nil {
+		return nil
+	}
+	return *p
 }
