@@ -75,13 +75,17 @@ await test('cache hit below 90% is flagged, 90% is not', async () => {
   assert.ok(!ctx.renderDatabaseSection({ ...pgDB, cacheHitRate: 0.9 }, NOW).includes('#ph-warning'));
 });
 
-await test('a table with more than 20% dead rows is flagged in its row', async () => {
-  const db = { ...pgDB, tables: [{ name: 'nodes', sizeMB: 1, liveRows: 70, deadRows: 30 }, { name: 'observers', sizeMB: 1, liveRows: 80, deadRows: 20 }] };
+await test('a table past autovacuum's trigger (50 + 20% of live rows dead) is flagged in its row', async () => {
+  const db = { ...pgDB, tables: [
+    { name: 'nodes', sizeMB: 1, liveRows: 1000, deadRows: 251 },
+    { name: 'observers', sizeMB: 1, liveRows: 1000, deadRows: 250 },
+    { name: 'ingestor_stats', sizeMB: 0.4, liveRows: 1, deadRows: 43 },
+  ] };
   const html = loadPerf().ctx.renderDatabaseSection(db, NOW);
-  const nodes = html.slice(html.indexOf('<code>nodes</code>'), html.indexOf('<code>observers</code>'));
-  const observers = html.slice(html.indexOf('<code>observers</code>'));
-  assert.ok(nodes.includes('#ph-warning'), '30% dead is flagged');
-  assert.ok(!observers.includes('#ph-warning'), 'exactly 20% is not');
+  const row = name => { const i = html.indexOf('<code>' + name + '</code>'); return html.slice(i, html.indexOf('</tr>', i)); };
+  assert.ok(row('nodes').includes('#ph-warning'), '251 dead of 1000 is past 50 + 200');
+  assert.ok(!row('observers').includes('#ph-warning'), 'exactly at the trigger is not');
+  assert.ok(!row('ingestor_stats').includes('#ph-warning'), 'a one-row table with 43 dead rows is normal churn');
 });
 
 await test('deadlocks are coloured, table names are escaped', async () => {

@@ -89,11 +89,13 @@ async function resetPerfStats(win, fetchFn, alertFn) {
   return true;
 }
 
-// Postgres block of /api/perf (server.database). Thresholds: cache hit
-// below 90% and dead rows above 20% of a table (autovacuum's default scale
-// factor, so autovacuum is behind) are flagged.
+// Postgres block of /api/perf (server.database). Flagged: cache hit below
+// 90%, and a table past autovacuum's own trigger (50 dead rows plus 20% of
+// the live ones, the defaults), i.e. autovacuum is behind. A small, busy
+// table is always somewhat dead between runs and is not flagged for that.
 var PG_CACHE_HIT_WARN = 0.9;
-var PG_DEAD_RATIO_WARN = 0.2;
+var PG_DEAD_BASE = 50;
+var PG_DEAD_SCALE = 0.2;
 
 function perfEsc(s) {
   return String(s).replace(/[&<>"']/g, function (c) {
@@ -139,9 +141,9 @@ function renderDatabaseSection(db, nowMs) {
     for (var i = 0; i < tables.length; i++) {
       var t = tables[i];
       var live = Number(t.liveRows) || 0, dead = Number(t.deadRows) || 0;
-      var ratio = live + dead > 0 ? dead / (live + dead) : 0;
+      var behind = dead > PG_DEAD_BASE + PG_DEAD_SCALE * live;
       html += '<tr><td><code>' + perfEsc(t.name) + '</code></td><td>' + (Number(t.sizeMB) || 0).toFixed(1) + 'MB</td><td>' + live.toLocaleString() +
-        '</td><td>' + dead.toLocaleString() + (ratio > PG_DEAD_RATIO_WARN ? warn : '') + '</td><td>' + perfAgo(t.lastVacuum, nowMs) +
+        '</td><td>' + dead.toLocaleString() + (behind ? warn : '') + '</td><td>' + perfAgo(t.lastVacuum, nowMs) +
         '</td><td>' + perfAgo(t.lastAnalyze, nowMs) + '</td></tr>';
     }
     html += '</tbody></table>';
