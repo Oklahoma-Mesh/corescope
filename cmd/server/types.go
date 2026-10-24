@@ -339,11 +339,17 @@ type GoRuntimeStats struct {
 	NumGC        uint32  `json:"numGC"`
 	PauseTotalMs float64 `json:"pauseTotalMs"`
 	LastPauseMs  float64 `json:"lastPauseMs"`
-	HeapAllocMB  float64 `json:"heapAllocMB"`
-	HeapSysMB    float64 `json:"heapSysMB"`
-	HeapInuseMB  float64 `json:"heapInuseMB"`
-	HeapIdleMB   float64 `json:"heapIdleMB"`
-	NumCPU       int     `json:"numCPU"`
+	// Pauses in the last WindowSec (gc_window.go). CoveredSec is below
+	// WindowSec when more collections ran than the runtime keeps.
+	WindowSec        float64 `json:"windowSec"`
+	WindowPauseMs    float64 `json:"windowPauseMs"`
+	WindowNumGC      int     `json:"windowNumGC"`
+	WindowCoveredSec float64 `json:"windowCoveredSec"`
+	HeapAllocMB      float64 `json:"heapAllocMB"`
+	HeapSysMB        float64 `json:"heapSysMB"`
+	HeapInuseMB      float64 `json:"heapInuseMB"`
+	HeapIdleMB       float64 `json:"heapIdleMB"`
+	NumCPU           int     `json:"numCPU"`
 }
 
 // ─── Packets ───────────────────────────────────────────────────────────────────

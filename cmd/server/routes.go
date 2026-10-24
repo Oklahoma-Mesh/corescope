@@ -1092,16 +1092,21 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		MemoryBreakdownNote: breakdownNote,
 		GoRuntime: func() *GoRuntimeStats {
 			ms := s.getMemStats()
+			winPause, winCount, winCovered := gcPauseWindow(&ms, time.Now(), gcPauseWindowLen)
 			return &GoRuntimeStats{
-				Goroutines:   runtime.NumGoroutine(),
-				NumGC:        ms.NumGC,
-				PauseTotalMs: float64(ms.PauseTotalNs) / 1e6,
-				LastPauseMs:  float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6,
-				HeapAllocMB:  float64(ms.HeapAlloc) / 1024 / 1024,
-				HeapSysMB:    float64(ms.HeapSys) / 1024 / 1024,
-				HeapInuseMB:  float64(ms.HeapInuse) / 1024 / 1024,
-				HeapIdleMB:   float64(ms.HeapIdle) / 1024 / 1024,
-				NumCPU:       runtime.NumCPU(),
+				Goroutines:       runtime.NumGoroutine(),
+				NumGC:            ms.NumGC,
+				PauseTotalMs:     float64(ms.PauseTotalNs) / 1e6,
+				LastPauseMs:      float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6,
+				WindowSec:        gcPauseWindowLen.Seconds(),
+				WindowPauseMs:    float64(winPause) / 1e6,
+				WindowNumGC:      winCount,
+				WindowCoveredSec: winCovered.Seconds(),
+				HeapAllocMB:      float64(ms.HeapAlloc) / 1024 / 1024,
+				HeapSysMB:        float64(ms.HeapSys) / 1024 / 1024,
+				HeapInuseMB:      float64(ms.HeapInuse) / 1024 / 1024,
+				HeapIdleMB:       float64(ms.HeapIdle) / 1024 / 1024,
+				NumCPU:           runtime.NumCPU(),
 			}
 		}(),
 	})

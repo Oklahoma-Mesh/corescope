@@ -71,6 +71,7 @@ const nodeHealth = {
 
 const goRuntime = {
   goroutines: 17, numGC: 31, pauseTotalMs: 2.1, lastPauseMs: 0.03,
+  windowSec: 3600, windowPauseMs: 1.4, windowNumGC: 12, windowCoveredSec: 3600,
   heapAllocMB: 473, heapSysMB: 1035, heapInuseMB: 663, heapIdleMB: 371, numCPU: 2
 };
 
@@ -136,7 +137,7 @@ test('Go engine shows all goRuntime fields', async () => {
   const html = sb.getHtml();
   assert.ok(html.includes('Goroutines'), 'should show Goroutines');
   assert.ok(html.includes('GC Collections'), 'should show GC Collections');
-  assert.ok(html.includes('GC Pause Total'), 'should show GC Pause Total');
+  assert.ok(html.includes('GC Pause (1h)'), 'should show the windowed GC pause');
   assert.ok(html.includes('Last GC Pause'), 'should show Last GC Pause');
   assert.ok(html.includes('Heap Alloc'), 'should show Heap Alloc');
   assert.ok(html.includes('Heap Sys'), 'should show Heap Sys');
@@ -153,7 +154,7 @@ test('Go engine shows goRuntime values', async () => {
   const html = sb.getHtml();
   assert.ok(html.includes('17'), 'goroutines value');
   assert.ok(html.includes('31'), 'numGC value');
-  assert.ok(html.includes('2.1ms'), 'pauseTotalMs value');
+  assert.ok(html.includes('1.4ms'), 'windowPauseMs value');
   assert.ok(html.includes('0.03ms'), 'lastPauseMs value');
   assert.ok(html.includes('473.0MB'), 'heapAllocMB value');
   assert.ok(html.includes('1035.0MB'), 'heapSysMB value');
@@ -183,10 +184,11 @@ test('Go engine still shows WS Clients', async () => {
 });
 
 // --- GC color threshold tests ---
-// The colour judges the last pause, so it belongs on that card; the total only
-// grows with uptime and carries no colour.
+// The colour judges the last pause, so it belongs on that card; the window
+// sum carries no colour.
 function cardFor(html, label) {
-  const m = html.match(new RegExp('<div class="perf-card"><div class="perf-num"( style="[^"]*")?>[^<]*</div><div class="perf-label">' + label + '</div></div>'));
+  const lit = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = html.match(new RegExp('<div class="perf-card"( title="[^"]*")?><div class="perf-num"( style="[^"]*")?>[^<]*</div><div class="perf-label">' + lit + '</div></div>'));
   assert.ok(m, 'card ' + label + ' present');
   return m[0];
 }
@@ -221,12 +223,29 @@ test('Go GC pause red when lastPauseMs > 5', async () => {
   assert.ok(cardFor(html, 'Last GC Pause').includes('var(--status-red)'), 'should use red for high GC pause');
 });
 
-test('Go GC pause total carries no colour', async () => {
+test('Go GC pause window carries no colour', async () => {
   const sb = loadPerf();
   stubFetch(sb, { ...basePerf, goRuntime: { ...goRuntime, lastPauseMs: 10 } }, goHealth);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
-  assert.ok(!cardFor(sb.getHtml(), 'GC Pause Total').includes('style='), 'total card uncoloured');
+  assert.ok(!cardFor(sb.getHtml(), 'GC Pause (1h)').includes('style='), 'window card uncoloured');
+});
+
+// --- renderGCPauseCard (direct helper) ---
+
+test('renderGCPauseCard: full window, total since start in the tooltip', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderGCPauseCard({ ...goRuntime });
+  assert.ok(card.includes('>GC Pause (1h)<'), 'label names the window');
+  assert.ok(card.includes('>1.4ms<'), 'window sum shown');
+  assert.ok(card.includes('title="12 collections in this window; 2.1ms since the server started"'), 'tooltip');
+});
+
+test('renderGCPauseCard: a window the runtime could not fully cover says how far it reaches', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderGCPauseCard({ ...goRuntime, windowNumGC: 256, windowPauseMs: 0.5, windowCoveredSec: 2550 });
+  assert.ok(card.includes('>GC Pause (last 43m)<'), 'label shows the covered span');
+  assert.ok(card.includes('>0.50ms<'), 'sub-ms sum keeps two decimals');
 });
 
 // --- Fallback: engine=go but no goRuntime falls back to Node UI ---

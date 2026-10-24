@@ -154,6 +154,24 @@ function renderDatabaseSection(db, nowMs) {
   return html;
 }
 
+// perfMs formats a duration in ms; pauses are often well under 1 ms, so those
+// get two decimals rather than reading 0.0.
+function perfMs(v) {
+  v = +v || 0;
+  return v.toFixed(v < 1 ? 2 : 1) + 'ms';
+}
+
+// renderGCPauseCard shows GC pause time over the server's recent window
+// (windowSec, an hour). When more collections ran than the runtime keeps, the
+// sum reaches back only windowCoveredSec, and the label says so.
+function renderGCPauseCard(gr) {
+  var sec = (gr.windowCoveredSec < gr.windowSec ? gr.windowCoveredSec : gr.windowSec) || 0;
+  var span = sec >= 3600 && sec % 3600 === 0 ? (sec / 3600) + 'h' : Math.max(1, Math.round(sec / 60)) + 'm';
+  var label = gr.windowCoveredSec < gr.windowSec ? 'GC Pause (last ' + span + ')' : 'GC Pause (' + span + ')';
+  var title = gr.windowNumGC + ' collections in this window; ' + perfMs(gr.pauseTotalMs) + ' since the server started';
+  return '<div class="perf-card" title="' + perfEsc(title) + '"><div class="perf-num">' + perfMs(gr.windowPauseMs) + '</div><div class="perf-label">' + perfEsc(label) + '</div></div>';
+}
+
 function renderVersionCard(health) {
   if (!health || (!health.version && !health.commit)) return '';
   var ver = health.version && health.version !== 'unknown' ? health.version : null;
@@ -205,15 +223,14 @@ function renderVersionCard(health) {
         const isGo = health.engine === 'go';
         if (isGo && server.goRuntime) {
           const gr = server.goRuntime;
-          // The colour judges one pause; the total only grows with uptime, so it has none.
-          // Pauses are usually well under 1 ms: two decimals keep them from reading 0.0.
+          // The colour judges one pause; the window sum has none.
           const lastPause = +gr.lastPauseMs;
           const gcColor = lastPause > 5 ? 'var(--status-red)' : lastPause > 1 ? 'var(--status-yellow)' : 'var(--status-green)';
           html += `<h3><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-wrench"/></svg> Go Runtime</h3><div style="display:flex;gap:16px;flex-wrap:wrap;margin:8px 0;">
             <div class="perf-card"><div class="perf-num">${gr.goroutines}</div><div class="perf-label">Goroutines</div></div>
             <div class="perf-card"><div class="perf-num">${gr.numGC}</div><div class="perf-label">GC Collections</div></div>
-            <div class="perf-card"><div class="perf-num">${(+gr.pauseTotalMs).toFixed(1)}ms</div><div class="perf-label">GC Pause Total</div></div>
-            <div class="perf-card"><div class="perf-num" style="color:${gcColor}">${lastPause.toFixed(lastPause < 1 ? 2 : 1)}ms</div><div class="perf-label">Last GC Pause</div></div>
+            ${renderGCPauseCard(gr)}
+            <div class="perf-card"><div class="perf-num" style="color:${gcColor}">${perfMs(lastPause)}</div><div class="perf-label">Last GC Pause</div></div>
             <div class="perf-card"><div class="perf-num">${(+gr.heapAllocMB).toFixed(1)}MB</div><div class="perf-label">Heap Alloc</div></div>
             <div class="perf-card"><div class="perf-num">${(+gr.heapSysMB).toFixed(1)}MB</div><div class="perf-label">Heap Sys</div></div>
             <div class="perf-card"><div class="perf-num">${(+gr.heapInuseMB).toFixed(1)}MB</div><div class="perf-label">Heap Inuse</div></div>
