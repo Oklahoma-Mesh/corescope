@@ -78,5 +78,16 @@ assert.strictEqual((R.searchItemsHtml(fixture.nodes, '', 1).match(/search-result
   assert.strictEqual(a.nodes.length, 2);
   assert.strictEqual(b, a);
   assert.strictEqual(fetched, 1, 'cached within the TTL');
+
+  // load on a 404 (clientRxCoverage off): an empty list, and the body is read.
+  // An unread body leaves the request open, so the page never goes idle.
+  let drained = 0;
+  const off = { window: {}, escapeHtml: sandbox.escapeHtml, Date,
+    fetch: () => Promise.resolve({ ok: false, status: 404, json: () => Promise.reject(new Error('not JSON')), text: () => { drained++; return Promise.resolve('404 page not found'); } }) };
+  vm.createContext(off);
+  vm.runInContext(code, off);
+  const empty = await off.window.ReportedNodes.load();
+  assert.strictEqual(empty.nodes.length, 0);
+  assert.strictEqual(drained, 1, '404 body read');
   console.log('reported-nodes OK');
 })().catch((e) => { console.error(e); process.exit(1); });

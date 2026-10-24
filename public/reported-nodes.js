@@ -11,11 +11,13 @@
   var cache = null;           // { at, promise }
 
   // load returns { nodes, method }; an older server without the route, or a
-  // failed request, yields an empty list so callers never break on it.
+  // failed request, yields an empty list so callers never break on it. The
+  // body of an error reply is read too: left unread, the request stays open
+  // (the 404 when clientRxCoverage is off kept the page from going idle).
   function load() {
     if (cache && Date.now() - cache.at < TTL_MS) return cache.promise;
     var p = fetch('/api/nodes/reported')
-      .then(function (r) { return r.ok ? r.json() : { nodes: [] }; })
+      .then(function (r) { return r.ok ? r.json() : r.text().then(function () { return { nodes: [] }; }); })
       .then(function (j) { return { nodes: (j && j.nodes) || [], method: (j && j.method) || null }; })
       .catch(function () { return { nodes: [], method: null }; });
     cache = { at: Date.now(), promise: p };
