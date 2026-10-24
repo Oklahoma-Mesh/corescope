@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/meshcore-analyzer/pgconn"
 )
 
 // Review (#2261): every load path must feed certainHeard. A nil prefix map
@@ -22,13 +24,14 @@ const lpRelay = "4f2a" + "555555555555555555555555555555555555555555555555555555
 // case).
 func lpFixture(t *testing.T, withResolved, hopInFirstObs bool) (*DB, *sql.DB, string) {
 	t.Helper()
-	path := createTestDBWithResolvedPath(t, 1, []string{lpRelay})
-	w, err := sql.Open("sqlite3", path+"?_journal_mode=WAL")
+	dsn := createTestDBWithResolvedPath(t, 1, []string{lpRelay})
+	w, err := pgconn.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { w.Close() })
-	at := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	atTime := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	at := atTime.Format(time.RFC3339)
 	raw := "1541" + lpRelay[:4] + "00" // GRP_TXT, flood, path byte: 2-byte hashes x1
 	pathJSON, resolved := `["`+strings.ToUpper(lpRelay[:4])+`"]`, interface{}(`["`+lpRelay+`"]`)
 	if !withResolved {
@@ -41,21 +44,18 @@ func lpFixture(t *testing.T, withResolved, hopInFirstObs bool) (*DB, *sql.DB, st
 		sql  string
 		args []interface{}
 	}{
-		{`ALTER TABLE transmissions ADD COLUMN from_pubkey TEXT`, nil},
-		{`UPDATE transmissions SET raw_hex=?, route_type=1, payload_type=5, first_seen=?`, []interface{}{raw, at}},
-		{`UPDATE observations SET raw_hex=?, timestamp=?, path_json=?, resolved_path=?`, []interface{}{raw, at, pathJSON, resolved}},
+		// Postgres keeps observation timestamps as epoch seconds, and the
+		// ingestor keeps last_seen (loadChunk's window) at the newest one.
+		{`UPDATE transmissions SET raw_hex=?, route_type=1, payload_type=5, first_seen=?, last_seen=?`, []interface{}{raw, at, atTime.Unix()}},
+		{`UPDATE observations SET raw_hex=?, timestamp=?, path_json=?, resolved_path=?`, []interface{}{raw, atTime.Unix(), pathJSON, resolved}},
 		{`INSERT INTO nodes (public_key, name, role) VALUES (?, 'Relay', 'repeater')`, []interface{}{lpRelay}},
+		{`INSERT INTO observers (idx, id, name) VALUES (2, 'obs2', 'Obs2')`, nil},
 	} {
 		if _, err := w.Exec(q.sql, q.args...); err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
 	}
-	db, err := OpenDB(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.conn.Close() })
-	return db, w, at
+	return openTestDBAt(t, dsn), w, at
 }
 
 func TestCertainHeardFedByEveryLoadPath(t *testing.T) {
@@ -90,8 +90,9 @@ func TestCertainHeardFedByEveryLoadPath(t *testing.T) {
 			t.Fatal("setup: the first observation carries no hop")
 		}
 		maxObs := db.GetMaxObservationID()
-		if _, err := w.Exec(`INSERT INTO observations (id, transmission_id, observer_id, observer_name, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path)
-			VALUES (2, 1, 'obs2', 'Obs2', 'RX', -9, -79, 5, ?, ?, '', NULL)`, `["`+strings.ToUpper(lpRelay[:4])+`"]`, at); err != nil {
+		atTime, _ := time.Parse(time.RFC3339, at)
+		if _, err := w.Exec(`INSERT INTO observations (transmission_id, observer_idx, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path)
+			VALUES (1, 2, 'RX', -9, -79, 5, ?, ?, NULL, NULL)`, `["`+strings.ToUpper(lpRelay[:4])+`"]`, atTime.Unix()); err != nil {
 			t.Fatal(err)
 		}
 		s.IngestNewObservations(maxObs, 100)
