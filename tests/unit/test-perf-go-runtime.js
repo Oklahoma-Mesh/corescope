@@ -4,11 +4,11 @@ const vm = require('vm');
 const fs = require('fs');
 const assert = require('assert');
 
+// Tests are queued and awaited in order: most are async, and a rejected
+// promise is only a failure if something waits for it.
 let passed = 0, failed = 0;
-function test(name, fn) {
-  try { fn(); passed++; console.log(`  ✅ ${name}`); }
-  catch (e) { failed++; console.log(`  ❌ ${name}: ${e.message}`); }
-}
+const queue = [];
+function test(name, fn) { queue.push([name, fn]); }
 
 // Minimal sandbox to run perf.js in a browser-like context
 function makeSandbox() {
@@ -155,10 +155,10 @@ test('Go engine shows goRuntime values', async () => {
   assert.ok(html.includes('31'), 'numGC value');
   assert.ok(html.includes('2.1ms'), 'pauseTotalMs value');
   assert.ok(html.includes('0.03ms'), 'lastPauseMs value');
-  assert.ok(html.includes('473MB'), 'heapAllocMB value');
-  assert.ok(html.includes('1035MB'), 'heapSysMB value');
-  assert.ok(html.includes('663MB'), 'heapInuseMB value');
-  assert.ok(html.includes('371MB'), 'heapIdleMB value');
+  assert.ok(html.includes('473.0MB'), 'heapAllocMB value');
+  assert.ok(html.includes('1035.0MB'), 'heapSysMB value');
+  assert.ok(html.includes('663.0MB'), 'heapInuseMB value');
+  assert.ok(html.includes('371.0MB'), 'heapIdleMB value');
 });
 
 test('Go engine does NOT show Event Loop labels', async () => {
@@ -183,6 +183,13 @@ test('Go engine still shows WS Clients', async () => {
 });
 
 // --- GC color threshold tests ---
+// The colour judges the last pause, so it belongs on that card; the total only
+// grows with uptime and carries no colour.
+function cardFor(html, label) {
+  const m = html.match(new RegExp('<div class="perf-card"><div class="perf-num"( style="[^"]*")?>[^<]*</div><div class="perf-label">' + label + '</div></div>'));
+  assert.ok(m, 'card ' + label + ' present');
+  return m[0];
+}
 
 test('Go GC pause green when lastPauseMs <= 1', async () => {
   const sb = loadPerf();
@@ -191,7 +198,7 @@ test('Go GC pause green when lastPauseMs <= 1', async () => {
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
-  assert.ok(html.includes('var(--status-green)'), 'should use green for low GC pause');
+  assert.ok(cardFor(html, 'Last GC Pause').includes('var(--status-green)'), 'should use green for low GC pause');
 });
 
 test('Go GC pause yellow when lastPauseMs > 1 and <= 5', async () => {
@@ -201,7 +208,7 @@ test('Go GC pause yellow when lastPauseMs > 1 and <= 5', async () => {
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
-  assert.ok(html.includes('var(--status-yellow)'), 'should use yellow for moderate GC pause');
+  assert.ok(cardFor(html, 'Last GC Pause').includes('var(--status-yellow)'), 'should use yellow for moderate GC pause');
 });
 
 test('Go GC pause red when lastPauseMs > 5', async () => {
@@ -211,7 +218,15 @@ test('Go GC pause red when lastPauseMs > 5', async () => {
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
-  assert.ok(html.includes('var(--status-red)'), 'should use red for high GC pause');
+  assert.ok(cardFor(html, 'Last GC Pause').includes('var(--status-red)'), 'should use red for high GC pause');
+});
+
+test('Go GC pause total carries no colour', async () => {
+  const sb = loadPerf();
+  stubFetch(sb, { ...basePerf, goRuntime: { ...goRuntime, lastPauseMs: 10 } }, goHealth);
+  await sb.pages.perf.init({ set innerHTML(v) {} });
+  await new Promise(r => setTimeout(r, 50));
+  assert.ok(!cardFor(sb.getHtml(), 'GC Pause Total').includes('style='), 'total card uncoloured');
 });
 
 // --- Fallback: engine=go but no goRuntime falls back to Node UI ---
@@ -254,7 +269,7 @@ test('Missing engine field shows Node UI', async () => {
 test('Version card shows version tag when health.version is set', async () => {
   const sb = loadPerf();
   const health = { ...goHealth, version: '3.8.2', commit: 'unknown' };
-  stubFetch(sb, basePerf, health);
+  stubFetch(sb, { ...basePerf, goRuntime }, health);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
@@ -265,7 +280,7 @@ test('Version card shows version tag when health.version is set', async () => {
 test('Version card shows commit hash when version is unknown', async () => {
   const sb = loadPerf();
   const health = { ...goHealth, version: 'unknown', commit: 'abc1234def' };
-  stubFetch(sb, basePerf, health);
+  stubFetch(sb, { ...basePerf, goRuntime }, health);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
@@ -276,7 +291,7 @@ test('Version card shows commit hash when version is unknown', async () => {
 test('Version card shows both version and commit when both are known', async () => {
   const sb = loadPerf();
   const health = { ...goHealth, version: 'v3.8.2', commit: 'deadbeef1234' };
-  stubFetch(sb, basePerf, health);
+  stubFetch(sb, { ...basePerf, goRuntime }, health);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
@@ -287,7 +302,7 @@ test('Version card shows both version and commit when both are known', async () 
 test('Version card is absent when health has no version or commit', async () => {
   const sb = loadPerf();
   const health = { ...goHealth }; // no version/commit fields
-  stubFetch(sb, basePerf, health);
+  stubFetch(sb, { ...basePerf, goRuntime }, health);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
@@ -297,7 +312,7 @@ test('Version card is absent when health has no version or commit', async () => 
 test('Version card is absent when both version and commit are "unknown"', async () => {
   const sb = loadPerf();
   const health = { ...goHealth, version: 'unknown', commit: 'unknown' };
-  stubFetch(sb, basePerf, health);
+  stubFetch(sb, { ...basePerf, goRuntime }, health);
   await sb.pages.perf.init({ set innerHTML(v) {} });
   await new Promise(r => setTimeout(r, 50));
   const html = sb.getHtml();
@@ -331,5 +346,11 @@ test('renderVersionCard: uses perf-num--small class (no inline style)', () => {
   assert.ok(!card.includes('font-size'), 'should not use inline font-size style');
 });
 
-console.log(`\n${passed} passed, ${failed} failed\n`);
-process.exit(failed ? 1 : 0);
+(async () => {
+  for (const [name, fn] of queue) {
+    try { await fn(); passed++; console.log(`  ✅ ${name}`); }
+    catch (e) { failed++; console.log(`  ❌ ${name}: ${e.message}`); }
+  }
+  console.log(`\n${passed} passed, ${failed} failed\n`);
+  process.exit(failed ? 1 : 0);
+})();
