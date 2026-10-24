@@ -89,6 +89,7 @@ harness in the nested module `store/conformance`.
 | D25 | The perf page reports Postgres from Postgres: `/api/perf` carries a `database` block (size, shared-buffer hit rate, connections, commits, rollbacks, deadlocks, temp spill, and the largest tables with live and dead rows and their last vacuum and analyze) instead of the `sqlite` one, and `/api/perf/sqlite` is 404 on Postgres. The analyzer backup download (`/api/backup`), the `users.db` download and the scheduled `users.db` snapshots are removed | The SQLite cards showed permanent zeros on Postgres, which read as healthy. Every figure comes from `pg_stat_database` and `pg_stat_user_tables`, catalogue reads of microseconds. Backups belong to the database (CloudNativePG, `pg_dump`); a download through the server would stage the whole database in the pod. |
 | D26 | The hop index (D19) runs on Postgres with the same tables, coverage mark and triggers: one PL/pgSQL function serves the three triggers, and `observation_hops_tokens()` stands in for `json_each` (distinct upper-cased strings of a JSON array). It needs Postgres 16 (`IS JSON`) | The ingestor's backfill and trim and the server's reader stay as they are, so the index invariant and its tests carry over unchanged. `upper()` is ASCII-only like SQLite's because the collation is C (D15). The cast of `path_json` follows the `CASE`: the planner folds a literal into the inlined function, and a cast inside the branch fails on invalid JSON. |
 | D27 | What the binaries handed each other through files (geo-prune requests and results, the multi-byte capability snapshot, the ingestor's stats in `/tmp`) and the geo_filter the server wrote back into `config.json` are tables on Postgres (`store/handoff`: `prune_requests`, `mbcap_snapshot`, `ingestor_stats`, `settings`). The server writes them through a writer of its own with exactly three methods; the ingestor and every server re-read the saved geo_filter (60 s, 30 s) | No shared volume is left, so the server can run as several pods and the config can be a read-only mount. The analyzer sessions stay read-only (D20), and `TestHandoffWriterIsNarrow` pins the writer's methods, so measurement data stays out of the server's reach (#1283). A saved geo_filter now reaches ingest without a restart. |
+| D28 | New packets reach the live feed on commit: statement-level triggers on `transmissions` and `observations` call `pg_notify('corescope_packets', '')` (in `txstore.PostgresDDL`, so the ingestor adds them to an existing database at startup), and the server keeps one read-only connection listening and wakes the poller on each notification. The poll tick (`-poll-ms`) stays as the fallback; the listener reconnects with backoff (1 s to 30 s) | The tick was the whole delay between commit and broadcast (the ingestor commits each packet at once): on average half a second, up to a full one. The triggers need no ingestor code and fire for every writer; Postgres folds repeat notifications within a transaction into one, and the single writer (D7) means NOTIFY's commit-time lock is never contended. LISTEN is allowed in a read-only session, so the server stays read-only (D20). Correctness still rests on the ID watermark (D7): a lost notification only means the next tick reads the row. |
 
 ## What the spike found
 
@@ -473,8 +474,9 @@ restart, not by replicas) and keep the ID watermark unchanged.
 If several ingestors ever write at once, the watermark query must only accept
 rows whose inserting transaction is older than every transaction still in
 flight (the `xmin` / `pg_snapshot_xmin(pg_current_snapshot())` guard), or the
-ingestor must write a commit-ordered outbox. `LISTEN/NOTIFY` can cut poll
-latency either way but is not needed for correctness.
+ingestor must write a commit-ordered outbox. `LISTEN/NOTIFY` cuts the poll
+latency (D28) but is not needed for correctness: the watermark still decides
+what is new, and the tick still runs.
 
 ## rowid (D8)
 

@@ -49,7 +49,6 @@ replace github.com/meshcore-analyzer/channel => ../../internal/channel
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
-	github.com/jackc/pgx/v5 v5.11.0 // indirect
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	golang.org/x/crypto v0.31.0 // indirect
 	golang.org/x/sys v0.28.0 // indirect
@@ -62,6 +61,9 @@ require github.com/meshcore-analyzer/store v0.0.0
 
 replace github.com/meshcore-analyzer/store => ../../internal/store
 
-require github.com/meshcore-analyzer/pgconn v0.0.0
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+	github.com/meshcore-analyzer/pgconn v0.0.0
+)
 
 replace github.com/meshcore-analyzer/pgconn => ../../internal/pgconn

@@ -84,7 +84,9 @@ TLS termination and the MQTT broker are the deployment's job.
 
 Server flags: `-config-dir` (directory holding config.json), `-port`
 (overrides `port` in the config), `-public` (static files), `-poll-ms`
-(database poll interval for the WebSocket broadcast, default 1000).
+(fallback poll interval for the WebSocket broadcast, default 1000: new
+packets are normally read as soon as they are committed, through a Postgres
+`LISTEN` on `corescope_packets`).
 Ingestor flags: `-config` (default `config.json`), `-init-db` (create the
 tables and exit).
 

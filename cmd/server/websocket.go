@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -288,16 +289,20 @@ func (c *Client) writePump(pingInterval time.Duration) {
 }
 
 // Poller watches for new transmissions in the database and broadcasts them.
+// It reads on every tick, and on every wakeup from the packet listener
+// (packet_notify.go) when notifyDSN is set.
 type Poller struct {
-	db       *DB
-	hub      *Hub
-	store    *PacketStore // optional: if set, new transmissions are ingested into memory
-	interval time.Duration
-	stop     chan struct{}
+	db        *DB
+	hub       *Hub
+	store     *PacketStore // optional: if set, new transmissions are ingested into memory
+	interval  time.Duration
+	notifyDSN string        // optional: listen for committed packets (read-only DSN)
+	wake      chan struct{} // one pending wakeup; see poke
+	stop      chan struct{}
 }
 
 func NewPoller(db *DB, hub *Hub, interval time.Duration) *Poller {
-	return &Poller{db: db, hub: hub, interval: interval, stop: make(chan struct{})}
+	return &Poller{db: db, hub: hub, interval: interval, wake: make(chan struct{}, 1), stop: make(chan struct{})}
 }
 
 func (p *Poller) Start() {
@@ -316,75 +321,89 @@ func (p *Poller) Start() {
 	}
 	log.Printf("[poller] starting from transmission ID %d, obs ID %d, interval %v", lastID, lastObsID, p.interval)
 
+	if p.notifyDSN != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go listenForPackets(ctx, p.notifyDSN, p.wake)
+	}
+
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			if p.store != nil {
-				// Ingest new transmissions into in-memory store and broadcast
-				newTxs, newMax := p.store.IngestNewFromDB(lastID, 100)
-				if newMax > lastID {
-					lastID = newMax
-				}
-				// Ingest new observations for existing transmissions (fixes #174)
-				nextObsID := lastObsID
-				if err := p.db.conn.QueryRow(`
-					SELECT COALESCE(MAX(id), ?) FROM (
-						SELECT id FROM observations
-						WHERE id > ?
-						ORDER BY id ASC
-						LIMIT 500
-					)`, lastObsID, lastObsID).Scan(&nextObsID); err != nil {
-					nextObsID = lastObsID
-				}
-				newObs := p.store.IngestNewObservations(lastObsID, 500)
-				if nextObsID > lastObsID {
-					lastObsID = nextObsID
-				}
-				if len(newTxs) > 0 {
-					log.Printf("[broadcast] sending %d packets to %d clients (lastID now %d)", len(newTxs), p.hub.ClientCount(), lastID)
-				}
-				for _, tx := range newTxs {
-					p.hub.Broadcast(WSMessage{
-						Type: "packet",
-						Data: tx,
-					})
-				}
-				for _, obs := range newObs {
-					p.hub.Broadcast(WSMessage{
-						Type: "packet",
-						Data: obs,
-					})
-				}
-			} else {
-				// Fallback: direct DB query (used when store is nil, e.g. tests)
-				newTxs, err := p.db.GetNewTransmissionsSince(lastID, 100)
-				if err != nil {
-					log.Printf("[poller] error: %v", err)
-					continue
-				}
-				for _, tx := range newTxs {
-					id, _ := tx["id"].(int)
-					if id > lastID {
-						lastID = id
-					}
-					// Copy packet fields for the nested packet (avoids circular ref)
-					pkt := make(map[string]interface{}, len(tx))
-					for k, v := range tx {
-						pkt[k] = v
-					}
-					tx["packet"] = pkt
-					p.hub.Broadcast(WSMessage{
-						Type: "packet",
-						Data: tx,
-					})
-				}
-			}
+			p.poll(&lastID, &lastObsID)
+		case <-p.wake:
+			p.poll(&lastID, &lastObsID)
 		case <-p.stop:
 			return
 		}
+	}
+}
+
+// poll reads what is new since lastID / lastObsID, broadcasts it and
+// advances both.
+func (p *Poller) poll(lastID, lastObsID *int) {
+	if p.store != nil {
+		// Ingest new transmissions into in-memory store and broadcast
+		newTxs, newMax := p.store.IngestNewFromDB(*lastID, 100)
+		if newMax > *lastID {
+			*lastID = newMax
+		}
+		// Ingest new observations for existing transmissions (fixes #174)
+		nextObsID := *lastObsID
+		if err := p.db.conn.QueryRow(`
+			SELECT COALESCE(MAX(id), ?) FROM (
+				SELECT id FROM observations
+				WHERE id > ?
+				ORDER BY id ASC
+				LIMIT 500
+			)`, *lastObsID, *lastObsID).Scan(&nextObsID); err != nil {
+			nextObsID = *lastObsID
+		}
+		newObs := p.store.IngestNewObservations(*lastObsID, 500)
+		if nextObsID > *lastObsID {
+			*lastObsID = nextObsID
+		}
+		if len(newTxs) > 0 {
+			log.Printf("[broadcast] sending %d packets to %d clients (lastID now %d)", len(newTxs), p.hub.ClientCount(), *lastID)
+		}
+		for _, tx := range newTxs {
+			p.hub.Broadcast(WSMessage{
+				Type: "packet",
+				Data: tx,
+			})
+		}
+		for _, obs := range newObs {
+			p.hub.Broadcast(WSMessage{
+				Type: "packet",
+				Data: obs,
+			})
+		}
+		return
+	}
+	// Fallback: direct DB query (used when store is nil, e.g. tests)
+	newTxs, err := p.db.GetNewTransmissionsSince(*lastID, 100)
+	if err != nil {
+		log.Printf("[poller] error: %v", err)
+		return
+	}
+	for _, tx := range newTxs {
+		id, _ := tx["id"].(int)
+		if id > *lastID {
+			*lastID = id
+		}
+		// Copy packet fields for the nested packet (avoids circular ref)
+		pkt := make(map[string]interface{}, len(tx))
+		for k, v := range tx {
+			pkt[k] = v
+		}
+		tx["packet"] = pkt
+		p.hub.Broadcast(WSMessage{
+			Type: "packet",
+			Data: tx,
+		})
 	}
 }
 

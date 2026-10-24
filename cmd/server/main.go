@@ -398,8 +398,13 @@ func main() {
 	}
 
 	// Start the database poller for WebSocket broadcast
+	// The tick is a fallback: new packets are read as soon as the ingestor
+	// commits them (packet_notify.go).
 	poller := NewPoller(database, hub, time.Duration(pollMs)*time.Millisecond)
 	poller.store = store
+	if poller.notifyDSN, err = pgReadOnlyDSN(dsn); err != nil {
+		log.Fatalf("[notify] %v", err)
+	}
 	go poller.Start()
 
 	// Start periodic eviction
