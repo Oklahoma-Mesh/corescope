@@ -44,7 +44,7 @@ func TestRfSamplesNoiseAndTrack(t *testing.T) {
 		r := clientrx.NewReader(b.db)
 		box := clientrx.BBox{MinLat: 0, MinLon: 0, MaxLat: 10, MaxLon: 10}
 
-		noise, err := r.NoiseRows("", box)
+		noise, err := r.NoiseRows(clientrx.Filter{BBox: box})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,8 +52,21 @@ func TestRfSamplesNoiseAndTrack(t *testing.T) {
 		if !reflect.DeepEqual(sortNoise(noise), wantNoise) {
 			t.Fatalf("NoiseRows: %+v", noise)
 		}
-		if late, _ := r.NoiseRows("2026-10-20T10:30:00.000Z", box); len(late) != 1 || late[0].NoiseFloor != -100 {
+		if late, _ := r.NoiseRows(clientrx.Filter{BBox: box, Since: "2026-10-20T10:30:00.000Z"}); len(late) != 1 || late[0].NoiseFloor != -100 {
 			t.Fatalf("NoiseRows since: %+v", late)
+		}
+		// Companion filters (#2326): one companion, a set, and an empty set.
+		if one, _ := r.NoiseRows(clientrx.Filter{BBox: box, Rx: "aa"}); len(one) != 2 {
+			t.Fatalf("NoiseRows rx=aa: %+v", one)
+		}
+		if none, _ := r.NoiseRows(clientrx.Filter{BBox: box, Rx: "bb"}); len(none) != 0 {
+			t.Fatalf("NoiseRows rx=bb (no reading in the bbox): %+v", none)
+		}
+		if in, _ := r.NoiseRows(clientrx.Filter{BBox: box, RxIn: []string{"bb", "aa"}}); len(in) != 2 {
+			t.Fatalf("NoiseRows rxIn: %+v", in)
+		}
+		if empty, err := r.NoiseRows(clientrx.Filter{BBox: box, RxIn: []string{}}); err != nil || empty == nil || len(empty) != 0 {
+			t.Fatalf("NoiseRows empty rxIn: %+v, %v", empty, err)
 		}
 
 		track, err := r.TrackPoints("", "", box)

@@ -149,3 +149,16 @@ func useTestIngestorStats(t testing.TB) func(doc string) {
 		ingestorStatsDB.mu.Unlock()
 	}
 }
+
+// syncTxLastSeen sets each transmission's last_seen to its newest
+// observation, as the ingestor keeps it (#1690). The hot-window loaders
+// filter on it, so a fixture that inserts rows directly calls this before
+// such a load.
+func syncTxLastSeen(t testing.TB, db *DB) {
+	t.Helper()
+	if _, err := db.conn.Exec(`UPDATE transmissions t SET last_seen = o.newest
+		FROM (SELECT transmission_id, MAX("timestamp") AS newest FROM observations GROUP BY transmission_id) o
+		WHERE o.transmission_id = t.id`); err != nil {
+		t.Fatal(err)
+	}
+}

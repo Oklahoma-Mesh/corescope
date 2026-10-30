@@ -93,6 +93,16 @@ var analyzerSteps = []step{
 	{"neighbor_edges", []table{
 		{name: "neighbor_edges", cols: "node_a, node_b, count, last_seen", kinds: "ssis", order: "node_a, node_b"},
 	}},
+	// Absent from a source older than upstream v3.16; the ingestor then seeds
+	// observer_radios from observers.radio on its first start.
+	{"observer radio history + neighbor reports", []table{
+		{name: "observer_radios", cols: "id, observer_id, radio_id, radio, first_seen, last_seen",
+			kinds: "isssss", order: "id", identity: "id", optional: true},
+		{name: "observation_radios", cols: "observation_id, radio_id", kinds: "is", order: "observation_id", optional: true},
+		{name: "observer_neighbor_reports",
+			cols:  "observer_id, received_at, reported_at, neighbor_count, queried_neighbors, self_scopes, self_default_scope, neighbors_json",
+			kinds: "sssiisss", order: "observer_id", optional: true},
+	}},
 	{"client_node_names", []table{
 		{name: "client_node_names", cols: "id, target, rx_pubkey, observed_at, ingested_at, name, lat, lon, pos_acc_m, repeater_clock",
 			kinds: "isssssfffi", order: "id", identity: "id", optional: true},

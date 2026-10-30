@@ -87,6 +87,14 @@ CREATE TABLE key_backfill_state (kind TEXT PRIMARY KEY CHECK(kind IN ('channel',
 CREATE TABLE key_backfill_done (kind TEXT NOT NULL, key_fp TEXT NOT NULL,
 	done_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), PRIMARY KEY(kind, key_fp)) WITHOUT ROWID;
 CREATE TABLE _migrations (name TEXT PRIMARY KEY);
+CREATE TABLE observer_radios (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, observer_id TEXT NOT NULL, radio_id TEXT NOT NULL DEFAULT '',
+	radio TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+CREATE INDEX idx_observer_radios_obs ON observer_radios(observer_id, radio_id, first_seen);
+CREATE TABLE observation_radios (observation_id INTEGER PRIMARY KEY, radio_id TEXT NOT NULL);
+CREATE TABLE observer_neighbor_reports (
+	observer_id TEXT PRIMARY KEY, received_at TEXT NOT NULL, reported_at TEXT, neighbor_count INTEGER NOT NULL,
+	queried_neighbors INTEGER, self_scopes TEXT, self_default_scope TEXT, neighbors_json TEXT NOT NULL);
 CREATE TABLE _async_migrations (name TEXT PRIMARY KEY, status TEXT NOT NULL,
 	started_at TEXT NOT NULL DEFAULT (datetime('now')), ended_at TEXT, error TEXT);
 `
@@ -158,7 +166,15 @@ INSERT INTO client_node_names (target, rx_pubkey, observed_at, ingested_at, name
 INSERT INTO scope_match_totals VALUES (1, 1790000000, 10, 2, 3, 4, 1792000000);
 INSERT INTO key_backfill_state VALUES ('channel', 'fp', 10, 20, 5, 1791000000);
 INSERT INTO key_backfill_done VALUES ('channel', 'k1', 1791000001), ('region', 'k2', 1791000002);
-INSERT INTO _migrations VALUES ('a_v1'), ('b_v1');
+INSERT INTO _migrations VALUES ('a_v1'), ('b_v1'), ('observer_radios_seed_v1');
+INSERT INTO observer_radios (id, observer_id, radio_id, radio, first_seen, last_seen) VALUES
+	(1, 'A', '', '910.525,62.5,7,5', '2026-10-01T00:00:00Z', '2026-10-20T00:00:00Z'),
+	(4, 'A', '', '910.525,250,11,5', '2026-10-20T00:05:00Z', '2026-10-22T10:00:00Z'),
+	(5, 'D', 'r2', '869.618,62.5,8,8', '2026-10-22T09:00:00Z', '2026-10-22T11:00:00Z');
+INSERT INTO observation_radios VALUES (1, 'r2'), (5, 'r1');
+INSERT INTO observer_neighbor_reports VALUES
+	('A', '2026-10-22T10:00:00Z', '2026-10-22T09:59:58.5+00:00', 2, 3, '#a,#b', '#a', '[{"pubkey":"aa","snr":6.25}]'),
+	('D', '2026-10-22T11:00:00Z', NULL, 0, NULL, NULL, NULL, '[]');
 INSERT INTO _async_migrations VALUES ('x_v1', 'done', '2026-10-01 00:00:00', '2026-10-01 00:05:00', NULL);
 `
 
@@ -233,4 +249,27 @@ INSERT INTO notification_watches VALUES (1, 'abcd', 1790000000);
 INSERT INTO notification_state VALUES (1, 'offline', 'abcd', 'down', 1790000000);
 INSERT INTO companion_links VALUES ('ffee', 1, 'pocket', 1790000000);
 INSERT INTO link_challenges VALUES ('ch', 1, 'ffee', 1790090000);
+`
+
+// usersLoginSQLiteDDL takes usersSQLiteDDL to schema version 8: upstream's v7
+// and v8 migrations (observer MQTT logins).
+const usersLoginSQLiteDDL = `
+UPDATE schema_version SET version = 8;
+CREATE TABLE mqtt_logins (
+	user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, username TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL, password_enc TEXT NOT NULL, created_at INTEGER NOT NULL,
+	revoked_at INTEGER, last_auth_at INTEGER);
+CREATE TABLE observer_bindings (
+	pubkey TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	bound_at INTEGER NOT NULL, bound_by TEXT NOT NULL CHECK (bound_by IN ('auto','admin')));
+CREATE INDEX observer_bindings_user ON observer_bindings(user_id);
+ALTER TABLE observer_bindings ADD COLUMN confirmed_at INTEGER;
+`
+
+// usersLoginRows fills usersLoginSQLiteDDL's tables, over usersRows' accounts.
+const usersLoginRows = `
+INSERT INTO mqtt_logins VALUES (1, 'obs_one', 'hash1', 'enc1', 1790000000, NULL, 1791000000),
+	(3, 'obs_two', 'hash2', 'enc2', 1790000001, 1790500000, NULL);
+INSERT INTO observer_bindings VALUES ('AA01', 1, 1790000000, 'auto', 1790000000),
+	('BB02', NULL, 1790000005, 'admin', NULL);
 `

@@ -404,6 +404,37 @@ a table (`client_node_names`, #2238) and its queries:
   and compares prefix lookups and the reported-nodes list across the two
   databases.
 
+*v3.16.0 (2026-10-30, 48 upstream commits, 47 conflicts):* most conflicts were
+files the fork deleted (upstream docs, compose files, `manage.sh`), which stay
+deleted. What needed porting:
+- Three analyzer tables, now in `observerstore.PostgresDDL`:
+  `observer_radios` and `observation_radios` (the radio setting each packet
+  was heard on, #1869) and `observer_neighbor_reports` (each observer's
+  latest `/neighbors` report, #2270). Upstream's queries are portable apart
+  from `INSERT OR REPLACE` (an `ON CONFLICT ... DO UPDATE`) and its
+  `sqlite_master` probes (`dbschema.TableExistsSQL`). The one-time seed of
+  `observer_radios` from `observers.radio` runs in the ingestor's `OpenStore`,
+  recorded in `_migrations` as upstream does.
+- `txstore.InsertObservation` returns the observation's id (`RETURNING id`,
+  for a new and a repeated observation alike), which `observation_radios` is
+  keyed on.
+- Two account tables for personal observer MQTT logins (`mqtt_logins`,
+  `observer_bindings`). The account schema now has upgrade steps: version
+  numbers follow upstream's `users.db` migrations, a new database is created
+  at 6 and upgraded like an existing one, and the server takes v6 to v8 in one
+  transaction. The feature is off (`userManagement.observerLogins`); it needs
+  a broker that calls CoreScope's auth hooks, which ours does not.
+- `cmd/topostgres` copies all five tables (optional on the analyzer side, a
+  `users.db` at version 6 or 8).
+- Upstream's startup reorder (#2328, packet retention after the ingest gate)
+  applies here too: the gate waits on the startup backfills instead of
+  SQLite's async migrations.
+- The RF noise layer's companion filters (#2326) use `clientrx.Filter`, now
+  shared with the coverage layer.
+- Not taken: the `users.db` backup block (removed in M1), `/api/perf/sqlite`,
+  and the tests of SQLite-only paths (optional scope columns, a database
+  without `observations.raw_hex`, `manage.sh`).
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies

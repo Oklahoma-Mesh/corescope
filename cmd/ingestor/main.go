@@ -28,6 +28,15 @@ import (
 	"github.com/meshcore-analyzer/dbconfig"
 )
 
+// finishIngestStartup keeps the startup backfills ahead of ingestion, but lets
+// buffered writes run between packet-retention batches (#2325).
+// The sweep stays synchronous: this introduces no background shutdown owner.
+func finishIngestStartup(store *Store, ready func(), prunePackets func() (int64, error)) (int64, error) {
+	store.WaitForBackfills()
+	ready()
+	return prunePackets()
+}
+
 func main() {
 	// pprof profiling — off by default, enable with ENABLE_PPROF=true
 	if os.Getenv("ENABLE_PPROF") == "true" {
@@ -325,14 +334,8 @@ func main() {
 
 	// Packet (transmissions) retention: previously lived in cmd/server,
 	// moved to ingestor in #1283 so only one process writes. 0 = disabled.
+	// The initial sweep runs after the ingestion gate opens below.
 	packetDays := cfg.PacketDaysOrZero()
-	if packetDays > 0 {
-		if n, err := store.PruneOldPackets(packetDays); err != nil {
-			log.Printf("[prune] error: %v", err)
-		} else if n > 0 {
-			log.Printf("[prune] startup pruned %d transmissions older than %d days", n, packetDays)
-		}
-	}
 
 	// Keep observation_hops bounded to its window (no-op when the index is off).
 	if n, err := store.TrimObservationHops(); err != nil {
@@ -399,10 +402,24 @@ func main() {
 		}
 	}
 
-	// Gate open: the startup backfills above have finished. Now drain
-	// everything the subscription buffered during startup.
-	store.WaitForBackfills()
-	ingestBuffer.Ready()
+	// Gate open once the startup backfills above have finished: drain
+	// everything the subscription buffered during startup. Packet retention
+	// runs after it; the sweep is chunked, so buffered MQTT work writes
+	// between its batches (#2325).
+	if n, err := finishIngestStartup(store, func() {
+		ingestBuffer.Ready()
+		if d := ingestBuffer.Dropped(); d > 0 {
+			log.Printf("[ingest-buffer] write path ready; draining backlog (dropped %d during startup — consider raising ingestBufferSize)", d)
+		} else {
+			log.Printf("[ingest-buffer] write path ready; draining backlog (0 dropped)")
+		}
+	}, func() (int64, error) {
+		return store.PruneOldPackets(packetDays)
+	}); err != nil {
+		log.Printf("[prune] error: %v", err)
+	} else if n > 0 {
+		log.Printf("[prune] startup pruned %d transmissions older than %d days", n, packetDays)
+	}
 	// #2107: re-decide unresolved GRP_TXT and scope rows whenever the key set
 	// grows. Starts after the write path is ready; it yields the writer
 	// between bounded batches.
@@ -412,11 +429,6 @@ func main() {
 	// After the gate: ingest is live, the backfill yields to it between chunks.
 	// No-op when the index is off or already covers its window.
 	store.ScheduleObservationHopsBackfill()
-	if d := ingestBuffer.Dropped(); d > 0 {
-		log.Printf("[ingest-buffer] write path ready; draining backlog (dropped %d during startup — consider raising ingestBufferSize)", d)
-	} else {
-		log.Printf("[ingest-buffer] write path ready; draining backlog (0 dropped)")
-	}
 
 	// Daily ticker for node retention
 	retentionTicker := time.NewTicker(1 * time.Hour)
@@ -920,6 +932,11 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 	// does not apply.
 	if len(parts) >= 4 && parts[3] == "neighbors" {
 		handleNeighborsReport(store, tag, parts[2], msg)
+		// #2270/#2271: keep the report itself for the observer pages. A
+		// retained replay must not pose as a fresh report.
+		if err := store.UpsertNeighborReport(clampObserverField(parts[2], maxObserverIDLen), msg, m.Retained(), time.Now()); err != nil {
+			log.Printf("MQTT [%s] neighbors report store error: %v", tag, err)
+		}
 		return
 	}
 
@@ -955,6 +972,9 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 		// (which can be stale/skewed even when well-formed). See #1465.
 		if err := store.UpsertObserverAt(observerID, name, iata, meta, ""); err != nil {
 			log.Printf("MQTT [%s] observer status error: %v", tag, err)
+		}
+		if err := store.RecordObserverRadios(observerID, extractRadioReports(msg), time.Now()); err != nil {
+			log.Printf("MQTT [%s] observer radio history error: %v", tag, err)
 		}
 		// Insert metrics sample from status message
 		if meta != nil {
@@ -1083,6 +1103,9 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 		}
 		if v, ok := msg["origin"].(string); ok {
 			mqttMsg.Origin = v
+		}
+		if v, ok := msg["rx_radio_id"].(string); ok {
+			mqttMsg.RxRadioID = clampObserverField(strings.TrimSpace(v), maxRadioIDLen)
 		}
 
 		// For ADVERT packets with known coordinates, enforce geo_filter before

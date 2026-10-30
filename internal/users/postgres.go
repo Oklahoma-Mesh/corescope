@@ -10,9 +10,46 @@ import (
 	"github.com/meshcore-analyzer/pgconn"
 )
 
-// postgresSchemaVersion is the schema version postgresDDL creates. A schema
-// change raises it and needs an upgrade path for existing databases.
-const postgresSchemaVersion = 6
+// postgresSchemaVersion is the schema version this binary works with. The
+// numbers follow upstream's SQLite migrations, so a users.db copied by
+// cmd/topostgres keeps its version.
+const postgresSchemaVersion = 8
+
+// postgresBaseVersion is the version postgresDDL creates; postgresUpgrades
+// take a database from there to postgresSchemaVersion. A new database takes
+// the same steps as an existing one.
+const postgresBaseVersion = 6
+
+// postgresUpgrades[v] takes a database at version v to v+1.
+var postgresUpgrades = map[int]string{
+	// v7: personal MQTT logins for observers, and the observer pubkeys bound
+	// to their owners (first claim wins; NULL user_id = orphaned).
+	6: `
+CREATE TABLE mqtt_logins (
+	user_id       BIGINT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+	username      TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	password_enc  TEXT NOT NULL,
+	created_at    BIGINT NOT NULL,
+	revoked_at    BIGINT,
+	last_auth_at  BIGINT
+);
+CREATE TABLE observer_bindings (
+	pubkey   TEXT PRIMARY KEY,
+	user_id  BIGINT REFERENCES users (id) ON DELETE SET NULL,
+	bound_at BIGINT NOT NULL,
+	bound_by TEXT NOT NULL CHECK (bound_by IN ('auto', 'admin'))
+);
+CREATE INDEX observer_bindings_user ON observer_bindings (user_id);
+`,
+	// v8: confirmed_at is set once the owner's own personal login has
+	// published under the bound pubkey; 'auto' bindings are born from that
+	// login, so they count as confirmed at bound_at.
+	7: `
+ALTER TABLE observer_bindings ADD COLUMN confirmed_at BIGINT;
+UPDATE observer_bindings SET confirmed_at = bound_at WHERE bound_by = 'auto';
+`,
+}
 
 // PostgresSchema is the schema OpenPostgres keeps the account tables in by
 // default, apart from the analyzer's tables in the same database.
@@ -59,37 +96,52 @@ func OpenPostgres(dsn, schema string) (*Store, error) {
 	return s, nil
 }
 
-// createPostgres creates the tables at postgresSchemaVersion on a new
-// database and checks the version of an existing one.
+// createPostgres creates the tables on a new database, brings an older one
+// up to postgresSchemaVersion, and refuses a newer one. All in one
+// transaction: a failed upgrade leaves the database as it was.
 func (s *Store) createPostgres() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
 		return fmt.Errorf("users: schema_version: %w", err)
-	}
-	v, err := s.SchemaVersion()
-	if err == nil {
-		if v != postgresSchemaVersion {
-			return fmt.Errorf("users: database schema version %d, this binary expects %d", v, postgresSchemaVersion)
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("users: read schema_version: %w", err)
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(postgresDDL); err != nil {
-		return fmt.Errorf("users: create tables: %w", err)
+	// Two servers starting together must not both upgrade.
+	if _, err := tx.Exec(`LOCK TABLE schema_version IN EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("users: lock schema_version: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO schema_version (version) VALUES (?)`, postgresSchemaVersion); err != nil {
+	var v int
+	err = tx.QueryRow(`SELECT version FROM schema_version`).Scan(&v)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.Exec(postgresDDL); err != nil {
+			return fmt.Errorf("users: create tables: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_version (version) VALUES (?)`, postgresBaseVersion); err != nil {
+			return err
+		}
+		v = postgresBaseVersion
+	case err != nil:
+		return fmt.Errorf("users: read schema_version: %w", err)
+	case v > postgresSchemaVersion || v < postgresBaseVersion:
+		return fmt.Errorf("users: database schema version %d, this binary expects %d", v, postgresSchemaVersion)
+	case v == postgresSchemaVersion:
+		return nil
+	}
+	for ; v < postgresSchemaVersion; v++ {
+		if _, err := tx.Exec(postgresUpgrades[v]); err != nil {
+			return fmt.Errorf("users: upgrade schema %d to %d: %w", v, v+1, err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE schema_version SET version = ?`, v); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// postgresDDL is the account schema at postgresSchemaVersion. Ids are
+// postgresDDL is the account schema at postgresBaseVersion. Ids are
 // identity columns, times BIGINT Unix seconds. mail_events.idx keeps events
 // of the same second in arrival order.
 const postgresDDL = `

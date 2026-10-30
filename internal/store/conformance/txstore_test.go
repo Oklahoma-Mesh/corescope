@@ -98,17 +98,22 @@ func TestObservationUpsert(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := sp("rx")
-		put := func(o txstore.Obs) {
+		put := func(o txstore.Obs) int64 {
 			t.Helper()
 			o.TxID = id
-			if err := w.InsertObservation(o); err != nil {
+			obsID, err := w.InsertObservation(o)
+			if err != nil {
 				t.Fatal(err)
 			}
+			return obsID
 		}
 		// Observer 1, path ["a1"]: the repeat fills snr and score, replaces
-		// rssi, and keeps raw_hex and resolved_path it does not carry.
-		put(txstore.Obs{ObserverIdx: i64p(1), Direction: in, RSSI: fp(-90), PathJSON: `["a1"]`, Timestamp: 10, RawHex: "ff", ResolvedPath: `["k1"]`})
-		put(txstore.Obs{ObserverIdx: i64p(1), SNR: fp(7.25), RSSI: fp(-80), Score: fp(3), PathJSON: `["a1"]`, Timestamp: 20})
+		// rssi, and keeps raw_hex and resolved_path it does not carry. Both
+		// return the one row's id (#1869 keys observation_radios on it).
+		first := put(txstore.Obs{ObserverIdx: i64p(1), Direction: in, RSSI: fp(-90), PathJSON: `["a1"]`, Timestamp: 10, RawHex: "ff", ResolvedPath: `["k1"]`})
+		if again := put(txstore.Obs{ObserverIdx: i64p(1), SNR: fp(7.25), RSSI: fp(-80), Score: fp(3), PathJSON: `["a1"]`, Timestamp: 20}); first == 0 || again != first {
+			t.Errorf("repeat observation returned id %d, first %d", again, first)
+		}
 		// Same observer, another path: a new row. Empty path is a path too.
 		put(txstore.Obs{ObserverIdx: i64p(1), PathJSON: `["b2"]`, Timestamp: 30})
 		put(txstore.Obs{ObserverIdx: i64p(1), PathJSON: ``, Timestamp: 40})

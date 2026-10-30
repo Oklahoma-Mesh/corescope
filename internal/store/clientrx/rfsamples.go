@@ -73,14 +73,19 @@ type RfWindowRow struct {
 	PrevUptime, PrevRx, PrevTx, PrevRecv, PrevRecvErrs *int64
 }
 
-// NoiseRows returns samples with a noise_floor reading inside the bbox, at or
-// after since when it is set.
-func (r *Reader) NoiseRows(since string, b BBox) ([]NoiseRow, error) {
+// NoiseRows returns samples with a noise_floor reading inside f's bbox, from
+// f's companions (Rx, RxIn) and at or after f.Since when those are set.
+// HeardKeys does not apply: a sample has no heard node.
+func (r *Reader) NoiseRows(f Filter) ([]NoiseRow, error) {
+	if f.RxIn != nil && len(f.RxIn) == 0 {
+		return []NoiseRow{}, nil
+	}
 	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?", "noise_floor IS NOT NULL"}
-	args := []interface{}{b.MinLat, b.MaxLat, b.MinLon, b.MaxLon}
-	if since != "" {
+	args := []interface{}{f.BBox.MinLat, f.BBox.MaxLat, f.BBox.MinLon, f.BBox.MaxLon}
+	where, args = f.rxWhere(where, args)
+	if f.Since != "" {
 		where = append(where, "sampled_at >= ?")
-		args = append(args, since)
+		args = append(args, f.Since)
 	}
 	rows, err := r.db.Query(`
 		SELECT lat, lon, noise_floor, stationary

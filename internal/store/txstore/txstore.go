@@ -75,7 +75,8 @@ func NewWriter(db *sql.DB) (*Writer, error) {
 			rssi          = COALESCE(excluded.rssi,          observations.rssi),
 			score         = COALESCE(excluded.score,         observations.score),
 			raw_hex       = COALESCE(excluded.raw_hex,       observations.raw_hex),
-			resolved_path = COALESCE(excluded.resolved_path, observations.resolved_path)`)
+			resolved_path = COALESCE(excluded.resolved_path, observations.resolved_path)
+		RETURNING id`)
 	if err != nil {
 		w.Close()
 		return nil, err
@@ -128,10 +129,11 @@ func (w *Writer) BumpLastSeen(id, epoch int64) error {
 // observer and path updates the stored row: snr, rssi, score, raw_hex and
 // resolved_path take the repeat's values where it has them and keep the
 // stored ones where it does not. Rows with a NULL observer never collide.
-func (w *Writer) InsertObservation(o Obs) error {
-	_, err := w.insertObs.Exec(o.TxID, o.ObserverIdx, o.Direction, o.SNR, o.RSSI, o.Score,
-		o.PathJSON, o.Timestamp, nullIfEmpty(o.RawHex), nullIfEmpty(o.ResolvedPath))
-	return err
+func (w *Writer) InsertObservation(o Obs) (int64, error) {
+	var id int64
+	err := w.insertObs.QueryRow(o.TxID, o.ObserverIdx, o.Direction, o.SNR, o.RSSI, o.Score,
+		o.PathJSON, o.Timestamp, nullIfEmpty(o.RawHex), nullIfEmpty(o.ResolvedPath)).Scan(&id)
+	return id, err
 }
 
 func nullIfEmpty(s string) interface{} {

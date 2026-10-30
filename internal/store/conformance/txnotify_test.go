@@ -54,7 +54,8 @@ func TestTxInsertsNotify(t *testing.T) {
 			return err
 		})
 		expect("observation", func() error {
-			return w.InsertObservation(txstore.Obs{TxID: id, PathJSON: "[]", Timestamp: 1_800_000_000})
+			_, err := w.InsertObservation(txstore.Obs{TxID: id, PathJSON: "[]", Timestamp: 1_800_000_000})
+			return err
 		})
 	})
 }

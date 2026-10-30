@@ -79,6 +79,22 @@ type Filter struct {
 	Since     string
 }
 
+// rxWhere adds f's companion conditions (Rx, RxIn) on rx_pubkey. Callers
+// return early on an empty non-nil RxIn.
+func (f Filter) rxWhere(where []string, args []interface{}) ([]string, []interface{}) {
+	if f.Rx != "" {
+		where = append(where, "rx_pubkey = ?")
+		args = append(args, f.Rx)
+	}
+	if len(f.RxIn) > 0 {
+		where = append(where, "rx_pubkey IN ("+placeholders(len(f.RxIn))+")")
+		for _, pk := range f.RxIn {
+			args = append(args, pk)
+		}
+	}
+	return where, args
+}
+
 // Coverage returns the receptions matching f. heard_key is matched with a
 // sargable IN-list so the (heard_key, …) composite index is used (#5).
 func (r *Reader) Coverage(f Filter) ([]CoverageRow, error) {
@@ -93,16 +109,7 @@ func (r *Reader) Coverage(f Filter) ([]CoverageRow, error) {
 			args = append(args, k)
 		}
 	}
-	if f.Rx != "" {
-		where = append(where, "rx_pubkey = ?")
-		args = append(args, f.Rx)
-	}
-	if len(f.RxIn) > 0 {
-		where = append(where, "rx_pubkey IN ("+placeholders(len(f.RxIn))+")")
-		for _, pk := range f.RxIn {
-			args = append(args, pk)
-		}
-	}
+	where, args = f.rxWhere(where, args)
 	if f.Since != "" {
 		where = append(where, "rx_at >= ?")
 		args = append(args, f.Since)

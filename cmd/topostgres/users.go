@@ -8,9 +8,21 @@ import (
 	"github.com/meshcore-analyzer/users"
 )
 
-// usersSchemaVersion is the users.db schema version the copy reads: the
-// version the Postgres account tables start at.
-const usersSchemaVersion = 6
+// The users.db schema versions the copy reads: upstream's v6, and v8 with the
+// observer MQTT login tables (v7 never runs alone: a server opening it
+// migrates straight on to v8). The Postgres store numbers its versions the
+// same way and upgrades itself to the latest.
+const (
+	usersSchemaVersion      = 6
+	usersLoginSchemaVersion = 8
+)
+
+// usersLoginSteps copies the tables v8 adds, after the accounts they refer to.
+var usersLoginSteps = []step{{"observer logins", []table{
+	{name: "mqtt_logins", cols: "user_id, username, password_hash, password_enc, created_at, revoked_at, last_auth_at",
+		kinds: "isssiii", order: "user_id"},
+	{name: "observer_bindings", cols: "pubkey, user_id, bound_at, bound_by, confirmed_at", kinds: "siisi", order: "pubkey"},
+}}}
 
 // usersSteps copies every account table in foreign-key order. mail_events
 // selects SQLite's rowid into idx.
@@ -51,10 +63,16 @@ func copyUsers(path, dsn, schema string, logf func(string, ...interface{})) erro
 	if err := src.QueryRow(`SELECT version FROM schema_version`).Scan(&v); err != nil {
 		return fmt.Errorf("users: source schema version: %w", err)
 	}
-	if v != usersSchemaVersion {
-		return fmt.Errorf("users: source schema version %d, want %d: open it with the last SQLite build first", v, usersSchemaVersion)
+	steps := usersSteps
+	switch v {
+	case usersSchemaVersion:
+	case usersLoginSchemaVersion:
+		steps = append(append([]step{}, usersSteps...), usersLoginSteps...)
+	default:
+		return fmt.Errorf("users: source schema version %d, want %d or %d: open it with the last SQLite build first",
+			v, usersSchemaVersion, usersLoginSchemaVersion)
 	}
-	if err := checkSourceTables(src, usersSteps); err != nil {
+	if err := checkSourceTables(src, steps); err != nil {
 		return fmt.Errorf("users: %w", err)
 	}
 	// Opening the store creates the schema and its tables.
@@ -72,10 +90,10 @@ func copyUsers(path, dsn, schema string, logf func(string, ...interface{})) erro
 		return err
 	}
 	defer dst.Close()
-	if err := checkTargetEmpty(dst, usersSteps); err != nil {
+	if err := checkTargetEmpty(dst, steps); err != nil {
 		return fmt.Errorf("users: %w", err)
 	}
-	return copySteps(src, dst, usersSteps, func(format string, args ...interface{}) {
+	return copySteps(src, dst, steps, func(format string, args ...interface{}) {
 		logf("users."+format, args...)
 	})
 }

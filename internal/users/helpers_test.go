@@ -59,3 +59,39 @@ func openTestPostgres(t *testing.T, schema string) (*Store, error) {
 	t.Helper()
 	return OpenPostgres(testDSN(t), schema)
 }
+
+// buildPostgresAt creates a throwaway schema holding the account tables at
+// schema version v (postgresBaseVersion or later), runs extra in it, and
+// returns its name: an older database for OpenPostgres to upgrade.
+func buildPostgresAt(t *testing.T, v int, extra ...string) string {
+	t.Helper()
+	schema := testSchema(t)
+	admin, err := pgconn.Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := pgconn.WithParam(testDSN(t), "search_path", schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := pgconn.Open(scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stmts := []string{postgresDDL, `CREATE TABLE schema_version (version INTEGER NOT NULL)`,
+		fmt.Sprintf(`INSERT INTO schema_version (version) VALUES (%d)`, v)}
+	for from := postgresBaseVersion; from < v; from++ {
+		stmts = append(stmts, postgresUpgrades[from])
+	}
+	for _, s := range append(stmts, extra...) {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("build v%d schema: %v", v, err)
+		}
+	}
+	return schema
+}

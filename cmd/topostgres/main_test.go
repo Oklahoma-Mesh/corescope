@@ -278,6 +278,30 @@ func TestCopyUsers(t *testing.T) {
 	}
 }
 
+// TestCopyUsersWithObserverLogins copies a users.db at schema version 8,
+// which adds the observer MQTT login tables, and refuses one at 7.
+func TestCopyUsersWithObserverLogins(t *testing.T) {
+	path := writeSQLite(t, usersSQLiteDDL+usersRows+usersLoginSQLiteDDL+usersLoginRows)
+	dsn, admin := openPostgres(t)
+	schema := fmt.Sprintf("topg_users_%d", rand.Int63())
+	t.Cleanup(func() { admin.Exec("DROP SCHEMA " + schema + " CASCADE") })
+	if err := copyUsers(path, dsn, schema, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := pgconn.WithParam(dsn, "search_path", schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := mustOpenPostgres(t, scoped)
+	steps := append(append([]step{}, usersSteps...), usersLoginSteps...)
+	compareCopies(t, mustOpenSQLite(t, path), dst, steps)
+	checkSequences(t, dst, steps)
+	v7 := writeSQLite(t, usersSQLiteDDL+usersRows+usersLoginSQLiteDDL+`UPDATE schema_version SET version = 7;`)
+	if err := copyUsers(v7, dsn, schema, t.Logf); err == nil || !strings.Contains(err.Error(), "version 7") {
+		t.Fatalf("a users.db at version 7: %v", err)
+	}
+}
+
 // TestCopyRealDatabase copies a real analyzer database (CORESCOPE_REHEARSAL_DB,
 // a copy of production at the last SQLite build's schema) into a throwaway
 // schema of CORESCOPE_TEST_PG_DSN, compares every table row for row, and
