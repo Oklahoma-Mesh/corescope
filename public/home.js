@@ -49,16 +49,27 @@
   function isExperienced() { return localStorage.getItem(PREF_KEY) === 'experienced'; }
   function setLevel(level) { localStorage.setItem(PREF_KEY, level); }
 
+  // guideMode decides the onboarding: the "how familiar are you" chooser, the
+  // getting-started guides, and the link that shows or hides them. With
+  // home.alwaysShowGuides the chooser is skipped and the guides always show,
+  // whatever level the visitor picked before; otherwise the stored level
+  // decides, and no level yet means the chooser.
+  function guideMode(homeCfg, storedLevel) {
+    if (homeCfg && homeCfg.alwaysShowGuides === true) return { chooser: false, guides: true, levelToggle: false };
+    if (!storedLevel) return { chooser: true, guides: false, levelToggle: false };
+    return { chooser: false, guides: storedLevel !== 'experienced', levelToggle: true };
+  }
+
+  function currentGuideMode() {
+    return guideMode(window.SITE_CONFIG?.home || null, localStorage.getItem(PREF_KEY));
+  }
+
   function init(container) {
-    if (!localStorage.getItem(PREF_KEY)) {
-      showChooser(container);
-    } else {
-      renderHome(container);
-    }
     _themeRefreshHandler = function() {
-      if (!localStorage.getItem(PREF_KEY)) showChooser(container);
+      if (currentGuideMode().chooser) showChooser(container);
       else renderHome(container);
     };
+    _themeRefreshHandler();
     window.addEventListener('theme-refresh', _themeRefreshHandler);
   }
 
@@ -86,6 +97,7 @@
 
   function renderHome(container) {
     const exp = isExperienced();
+    const mode = currentGuideMode();
     const myNodes = getMyNodes();
     const hasNodes = myNodes.length > 0;
     const homeCfg = window.SITE_CONFIG?.home || null;
@@ -131,7 +143,7 @@
 
       <div class="home-stats" id="homeStats"></div>
 
-      ${exp ? '' : `
+      ${!mode.guides ? '' : `
       <section class="home-checklist">
         <h2><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-rocket"/></svg> Getting on the mesh${homeCfg?.steps ? '' : ' — SF Bay Area'}</h2>
         ${checklist(homeCfg)}
@@ -146,10 +158,11 @@
           <a href="#/nodes" class="home-footer-link"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-broadcast"/></svg> All Nodes</a>
           <a href="#/channels" class="home-footer-link"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-chats"/></svg> Channels</a>`}
         </div>
+        ${!mode.levelToggle ? '' : `
         <div class="home-level-toggle">
           <small>${exp ? 'Want setup guides? ' : 'Already know MeshCore? '}
           <a href="#" id="toggleLevel" style="color:var(--link-color)">${exp ? 'Show new user tips' : 'Hide guides'}</a></small>
-        </div>
+        </div>`}
       </section>
     `;
 
@@ -591,5 +604,5 @@
     return html;
   }
 
-  registerPage('home', { init, destroy });
+  registerPage('home', { init, destroy, guideMode });
 })();

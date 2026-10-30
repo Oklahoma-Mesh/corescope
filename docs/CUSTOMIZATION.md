@@ -159,6 +159,8 @@ Affects packet badges, feed dots, map markers, and chart colors.
 }
 ```
 
+`"alwaysShowGuides": true` in `home` skips the "How familiar are you with MeshCore?" chooser on a visitor's first visit and always shows the getting-started section (`steps` and `checklist`, collapsed), whatever the visitor picked earlier; the "Hide guides" link goes away. Off by default: the chooser decides, and its answer is remembered in the browser.
+
 Step descriptions and checklist answers support Markdown (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`).
 
 ## User vs Admin Themes

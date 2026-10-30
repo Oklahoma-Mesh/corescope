@@ -104,6 +104,7 @@ node tests/unit/test-issue-1496-reset-all-complete.js
 node tests/unit/test-issue-1509-detect-preset.js
 node tests/unit/test-issue-1509-nav-active-bg.js
 node tests/unit/test-issue-1518-home-url.js
+node tests/unit/test-home-guide-mode.js
 node tests/unit/test-issue-1532-live-fullscreen.js
 node tests/unit/test-issue-1562-observers-summary.js
 node tests/unit/test-issue-748-node-analytics-coverage.js

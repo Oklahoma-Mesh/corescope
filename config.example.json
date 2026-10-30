@@ -120,6 +120,7 @@
   "home": {
     "heroTitle": "CoreScope",
     "heroSubtitle": "Find your nodes to start monitoring them.",
+    "alwaysShowGuides": false,
     "steps": [
       {
         "emoji": "\ud83d\udce1",
