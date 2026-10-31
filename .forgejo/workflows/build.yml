@@ -4,12 +4,15 @@
 #  - Pull requests: image build only (the Dockerfile compiles server, ingestor, decrypt). Nothing is pushed.
 #  - Push to main: same, then push git.witgaming.net/tyler/corescope:main-<sha7>-<UTC ts>;
 #    Flux deploys it to corescope-dev.tulsa-mesh.com (kubes apps/tulsa-mesh/corescope-dev.yaml).
+#  - Push to prod: same, tagged prod-<sha7>-<UTC ts>; Flux deploys it to corescope.tulsa-mesh.com
+#    (kubes apps/tulsa-mesh/tulsa-mesh.yaml). Promotion is `git merge main` on prod after the change
+#    has run on dev: nothing reaches prod without having been a main build first.
 # The Go test suites run on the dev box before every push to main (they need Postgres).
 name: build
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, prod]
 
 jobs:
   build:
@@ -25,12 +28,12 @@ jobs:
             --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -t corescope:ci .
 
-      - name: Push image (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Push image (main and prod only)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/prod')
         env:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
-          TAG="main-${GITHUB_SHA::7}-$(date -u +%Y%m%d%H%M%S)"
+          TAG="${GITHUB_REF_NAME}-${GITHUB_SHA::7}-$(date -u +%Y%m%d%H%M%S)"
           echo "$REGISTRY_TOKEN" | docker login git.witgaming.net -u tyler --password-stdin
           docker tag corescope:ci "git.witgaming.net/tyler/corescope:$TAG"
           docker push "git.witgaming.net/tyler/corescope:$TAG"
