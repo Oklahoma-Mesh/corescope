@@ -435,6 +435,14 @@ deleted. What needed porting:
   and the tests of SQLite-only paths (optional scope columns, a database
   without `observations.raw_hex`, `manage.sh`).
 
+*v3.16.0+5 (2026-11-02, upstream `d1bf4ca0`, 5 commits):* neighbour-report
+visibility filtering (#2357), `/api/healthz` in the OpenAPI spec (#2358) and
+the Dockerfile's `BUILDPLATFORM` without a default (#2359) merge as is. The two
+new tests are ported: the readiness one publishes its stats through
+`useTestIngestorStats` (a table here, not a file), and the visibility one
+inserts into `inactive_nodes` instead of creating it (it is in the schema).
+Not taken: the SQLite backup and restore docs (#2353) and `DEPLOY.md`.
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies
