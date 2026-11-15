@@ -3856,6 +3856,7 @@
       </dl>
       <div class="detail-actions">
         <button class="copy-link-btn" data-packet-hash="${pkt.hash || ''}" data-packet-id="${pkt.id}" title="Copy link to this packet"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-link"/></svg> Copy Link</button>
+        <button class="copy-link-btn copy-short-link-btn" style="display:none" title="Copy a short link to this packet"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-share-network"/></svg> Copy short link</button>
         ${pathHops.length ? `<button class="detail-map-link" id="viewRouteBtn"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-map-trifold"/></svg> View route on map</button>` : ''}
         ${pkt.hash ? `<a href="#/traces/${pkt.hash}" class="detail-map-link" style="text-decoration:none"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-magnifying-glass"/></svg> Trace</a>` : ''}
         <button class="replay-live-btn" title="Replay this packet on the live map"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-play"/></svg> Replay</button>
@@ -3924,10 +3925,20 @@
     // Wire up copy link button
     const copyLinkBtn = panel.querySelector('.copy-link-btn');
     if (copyLinkBtn) {
-      copyLinkBtn.addEventListener('click', () => {
-        const pktHash = copyLinkBtn.dataset.packetHash;
+      // The route both copy buttons link to: #/packets/<hash or id>?obs=<id>.
+      const packetRoute = () => {
         const obsParam = selectedObservationId ? `?obs=${selectedObservationId}` : '';
-        const url = pktHash ? `${location.origin}/#/packets/${pktHash}${obsParam}` : `${location.origin}/#/packets/${copyLinkBtn.dataset.packetId}${obsParam}`;
+        return `#/packets/${copyLinkBtn.dataset.packetHash || copyLinkBtn.dataset.packetId}${obsParam}`;
+      };
+      // Short links (short-link.js): the button stays hidden unless the
+      // server has them enabled.
+      const copyShortBtn = panel.querySelector('.copy-short-link-btn');
+      if (copyShortBtn && window.ShortLink) {
+        window.ShortLink.ready().then((on) => { if (on) copyShortBtn.style.display = ''; });
+        copyShortBtn.addEventListener('click', () => window.ShortLink.copy(packetRoute(), copyShortBtn));
+      }
+      copyLinkBtn.addEventListener('click', () => {
+        const url = `${location.origin}/${packetRoute()}`;
         window.copyToClipboard(url, () => {
           copyLinkBtn.innerHTML = '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-check-circle"/></svg> Copied!';
           setTimeout(() => { copyLinkBtn.innerHTML = '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-link"/></svg> Copy Link'; }, 1500);
