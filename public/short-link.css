@@ -1,0 +1,22 @@
+/* Optional short links (short-link.js): the Share control in the top nav and
+   the box that shows a link the browser would not copy. */
+.short-link-share[hidden] { display: none; }
+.short-link-share-phone { display: none; }
+.short-link-share[aria-busy="true"] { opacity: .6; cursor: progress; }
+
+/* At <=768px bottom-nav.css hides .nav-right, so the control moves to the
+   right end of the top bar. */
+@media (max-width: 768px) {
+  .short-link-share-phone:not([hidden]) { display: inline-flex; min-height: 44px; min-width: 44px; padding: 6px 10px; flex-shrink: 0; }
+}
+
+.short-link-manual { position: fixed; left: 50%; bottom: calc(24px + var(--bottom-nav-reserve, 0px)); transform: translateX(-50%); z-index: 2000;
+  width: min(420px, calc(100vw - 24px)); box-sizing: border-box; display: grid; gap: 6px; padding: 12px;
+  background: var(--card-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; font-size: var(--fs-sm); }
+.short-link-manual[hidden] { display: none; }
+.short-link-manual-row { display: flex; gap: 6px; }
+.short-link-manual-row input { flex: 1; min-width: 0; min-height: 44px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--input-bg); color: var(--text); font: inherit; box-sizing: border-box; }
+.short-link-manual-close { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: 1px solid var(--border); border-radius: 6px; color: var(--text); cursor: pointer; }
+.short-link-manual-close:hover { background: var(--row-hover); }

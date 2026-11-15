@@ -12,6 +12,7 @@ works the same way.
 - [The image](#the-image)
 - [Database](#database)
 - [Configuration](#configuration)
+- [Short links](#short-links)
 - [Kubernetes example](#kubernetes-example)
 - [MQTT](#mqtt)
 - [TLS / HTTPS](#tls--https)
@@ -136,7 +137,8 @@ need; every key is optional and has a default. The main groups:
   is stored in the database and overrides the config one; see
   [user-guide/geofilter.md](user-guide/geofilter.md))
 - `map.tiles`: tile providers
-- `userManagement`, `clientRxCoverage`: optional features
+- `userManagement`, `clientRxCoverage`, `shortLinks`: optional features (for
+  `shortLinks` see [Short links](#short-links))
 - `apiKey`: protects the admin endpoints
 
 The full reference is [user-guide/configuration.md](user-guide/configuration.md).
@@ -153,6 +155,7 @@ The full reference is [user-guide/configuration.md](user-guide/configuration.md)
 | `CORS_ALLOWED_ORIGINS` | server | Allowed cross-origin callers |
 | `CORESCOPE_VERSION` | server | Version string reported by the server (overrides the build's) |
 | `CORESCOPE_BREVO_API_KEY`, `CORESCOPE_POSTAL_API_KEY`, `CORESCOPE_BREVO_WEBHOOK_SECRET`, `CORESCOPE_POSTAL_WEBHOOK_SECRET` | server | Mail provider secrets for user management |
+| `CORESCOPE_SHORTLINKS_API_KEY`, `CORESCOPE_SHORTLINKS_BASE_URL` | server | Kutt API key and this site's public address for [short links](#short-links) (win over `shortLinks.apiKey` and `shortLinks.baseUrl`) |
 | `ENABLE_PPROF`, `PPROF_PORT` | server, ingestor | Go profiler endpoint |
 
 ### Map tile providers
@@ -201,6 +204,70 @@ Notes:
   key at all, and `osm`/`stamen` accept their own tokens.
 
 ---
+
+## Short links
+
+Optional and off by default. With `shortLinks.enabled`, CoreScope hands out
+short URLs to its own views through a self-hosted
+[Kutt](https://github.com/thedevs-network/kutt) instance, so a link such as
+`https://corescope.example.org/#/nodes/<64 hex characters>` can be passed on
+as `https://short.example/AbC123`.
+
+```json
+"shortLinks": {
+  "enabled": true,
+  "apiUrl": "http://kutt.kutt:3000",
+  "apiKey": "",
+  "baseUrl": "https://corescope.example.org",
+  "expireIn": "30 days"
+}
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `false` | Turns the feature on |
+| `apiUrl` | (required) | Where the server reaches Kutt, `http` or `https`. An in-cluster address is fine: only the server calls it (`POST <apiUrl>/api/v2/links`) |
+| `apiKey` | (required) | A Kutt API key (Kutt, Settings, API). `CORESCOPE_SHORTLINKS_API_KEY` wins over the config value; keep the key there rather than in the file |
+| `baseUrl` | `userManagement.publicBaseUrl` | The public address of this CoreScope, the start of every link's target. `CORESCOPE_SHORTLINKS_BASE_URL` wins over the config value, for deployments that share one config file but not one hostname |
+| `expireIn` | `"30 days"` | Lifetime of a link, in Kutt's duration syntax (`"8h"`, `"2 weeks"`) |
+
+The server refuses to start when the block is enabled without `apiUrl`, an
+API key or a base URL, or with a value that is not valid.
+
+What users get:
+
+- a **Share** control in the top bar that copies a short link to the current
+  view, including its filters, tab or map position (everything in the URL
+  after `#`)
+- **Copy short URL** on the node detail page copies a short link to the node
+  (without the feature it copies the 8-character prefix URL)
+- **Copy short link** next to **Copy Link** in the packet detail pane
+
+What to know:
+
+- **Only this site's own views can be shortened.** The browser sends the hash
+  route (`#/nodes/...`), never a URL; the server prepends `baseUrl`. The
+  route must belong to one of the public pages (home, packets, map, live,
+  channels, nodes, tools and traces, observers, analytics, compare, scope
+  audit, coverage, perf, audio lab). Account, login and admin pages are
+  refused, and so is anything with whitespace or over 1024 characters.
+- **Links expire** `expireIn` after they were created. Asking again for the
+  same view returns the existing link with its original expiry, not a fresh
+  one. An expired link stops working; nothing in CoreScope depends on it.
+- **Limits:** 10 links per minute per client address and 300 per hour in
+  total, counted per server process (per pod). The per-client limit needs the
+  real client address, so list your ingress in `webSocket.trustedProxies` or
+  `userManagement.trustedProxies`; without that only the hourly limit applies
+  and the server logs it once.
+- The domain of the short links is whatever the Kutt instance is set up to
+  serve; CoreScope returns the link Kutt answers with.
+- When Kutt is down or refuses the request the user sees "the link shortener
+  is unavailable" and the server log has a `[shortlinks]` line with the
+  status and the start of Kutt's answer. The API key is never logged.
+
+`GET /api/config/client` carries `"shortLinks": {"enabled": true}` only when
+the feature is on, and `POST /api/shortlinks` exists only then
+([api-spec.md](api-spec.md#short-links-optional)).
 
 ## Kubernetes example
 

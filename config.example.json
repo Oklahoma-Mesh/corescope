@@ -448,6 +448,14 @@
     }
   },
   "_comment_analytics": "Issue #1240 + #1256 + #1265. Each analytics endpoint (topology, rf, distance, channels, hashCollisions, hashSizes, roles, observersClockSkew, nodesClockSkew) is recomputed in the background on the configured interval and served from an atomic-pointer cache. Reads never block on compute. Default 300s (5 min) per endpoint reflects the operator principle: serving slightly stale data quickly beats real-time data slowly. Lower values = fresher data at higher CPU cost. Only the default query (no region/window) is precomputed; region- and window-filtered requests fall back to the legacy on-request compute + 60s TTL cache.",
+  "shortLinks": {
+    "enabled": false,
+    "apiUrl": "http://kutt.example.internal:3000",
+    "apiKey": "",
+    "baseUrl": "https://corescope.example.org",
+    "expireIn": "30 days"
+  },
+  "_comment_shortLinks": "Optional short links (off by default; docs/deployment.md, Short links). When enabled, the node and packet detail views get a copy-short-link button and the top bar a Share control that copies a short URL to the current view. The server creates the link by calling a self-hosted Kutt instance (POST <apiUrl>/api/v2/links with the X-API-KEY header); the browser never talks to Kutt. apiUrl is the address the server reaches Kutt at (http is fine inside a cluster). apiKey is a Kutt API key; CORESCOPE_SHORTLINKS_API_KEY wins over it. baseUrl is the public address of this CoreScope and the start of every link's target; CORESCOPE_SHORTLINKS_BASE_URL wins over it, and when both are empty userManagement.publicBaseUrl is used. Only this site's own views can be shortened: the client sends a hash route such as #/nodes/<pubkey>, the server prepends baseUrl, and routes outside the public pages (account, admin) are refused. Links expire after expireIn (Kutt duration syntax such as \"30 days\" or \"8h\", default 30 days); asking again for the same view returns the existing link with its original expiry. Limits: 10 links per minute per client address and 300 per hour per server process. Startup fails if enabled without apiUrl, an API key or a base URL.",
   "userManagement": {
     "enabled": false,
     "adminEmails": ["operator@example.org"],
