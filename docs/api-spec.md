@@ -12,6 +12,7 @@
 
 - [Conventions](#conventions)
 - [User management (optional)](#user-management-optional)
+- [Short links (optional)](#short-links-optional)
 - [GET /api/stats](#get-apistats)
 - [GET /api/health](#get-apihealth)
 - [GET /api/perf](#get-apiperf)
@@ -157,6 +158,25 @@ Error codes you can get on the routes above:
 | `503` | `"mail could not be sent, try again later"` |
 
 With user management on, every endpoint that needs `X-API-Key` also accepts an admin session (plus the CSRF header for unsafe methods). A request that sends `X-API-Key` is judged on the key alone. `GET /api/config/client` gains `"userManagement": {"enabled": true}` only when the feature is on; that block also carries `"companionLinking": true` on servers with the device-token and companion routes, which CoreDrive RX checks before it shows its login (an older server answers those paths with the SPA page).
+
+---
+
+## Short links (optional)
+
+`POST /api/shortlinks` is registered only when `shortLinks.enabled` is true (see [deployment.md](deployment.md#short-links)). No authentication.
+
+Request body (JSON, at most 4 KiB): `{"route": "#/nodes/<pubkey>"}`. `route` is a hash route of this site, never a full URL: it must start with `#/`, be at most 1024 bytes, contain no whitespace, control characters or backslash, have no `.` or `..` path segment, and its first path segment must be one of `home`, `packets`, `packet`, `map`, `live`, `channels`, `nodes`, `tools`, `traces`, `observers`, `analytics`, `roles`, `compare`, `scope-audit`, `rx-coverage`, `perf`, `audio-lab`. The server shortens `<shortLinks.baseUrl>/<route>`.
+
+Response `200`: `{"url": "https://short.example/AbC123", "expiresAt": "2026-12-14T10:00:00.000Z"}`. `expiresAt` is the expiry the shortener reports, or `null`. The same route returns the same link until it expires.
+
+| Code | Meaning |
+|---|---|
+| `400` | Body is not JSON, or the route is refused |
+| `413` | Body over 4 KiB |
+| `429` | Rate limit (10 per minute per client address, 300 per hour in total); see `Retry-After` |
+| `502` | `"the link shortener is unavailable, try again later"` |
+
+`GET /api/config/client` gains `"shortLinks": {"enabled": true}` only when the feature is on.
 
 ---
 
