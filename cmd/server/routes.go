@@ -160,6 +160,9 @@ type Server struct {
 	// Optional user management (docs/user-guide/accounts.md).
 	// Nil unless userManagement.enabled; see initUserManagement.
 	auth *authService
+
+	// Optional short links (shortlinks.go). Nil unless shortLinks.enabled.
+	shortLinks *shortLinkService
 }
 
 // PerfStats tracks request performance.
@@ -280,6 +283,10 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	// Optional user management: routes exist only when the feature is on.
 	if s.auth != nil {
 		s.registerAuthRoutes(r)
+	}
+	// Optional short links: same rule.
+	if s.shortLinks != nil {
+		r.HandleFunc("/api/shortlinks", s.shortLinks.handleCreate).Methods("POST")
 	}
 
 	// Config endpoints
@@ -561,6 +568,7 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		ClientRxRequireLinkedCompanion: s.auth != nil && s.cfg.ClientRxRequireLinkedCompanionSet(),
 		PathTrust:                      &pathTrust,
 		UserManagement:                 s.clientUserManagement(),
+		ShortLinks:                     s.clientShortLinks(),
 	})
 }
 

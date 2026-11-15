@@ -194,6 +194,10 @@ type Config struct {
 	// see UserManagementEnabled.
 	UserManagement *UserManagementConfig `json:"userManagement,omitempty"`
 
+	// ShortLinks gates the optional Kutt short links (shortlinks.go).
+	// Absent/nil means off.
+	ShortLinks *ShortLinksConfig `json:"shortLinks,omitempty"`
+
 	// HashChannels and ChannelKeys are the ingestor's channel configuration,
 	// read here for the names only: a channel proposal for a configured name
 	// is refused (see configuredChannelNames). ChannelKeys drops the key

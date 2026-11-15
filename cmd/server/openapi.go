@@ -43,6 +43,7 @@ func routeDescriptions() map[string]routeMeta {
 		// Config
 		"GET /api/config/cache":              {Summary: "Get cache configuration", Tag: "config"},
 		"GET /api/config/client":             {Summary: "Get client configuration", Tag: "config"},
+		"POST /api/shortlinks":               {Summary: "Create a short link to one of this site's views", Description: "Only registered when shortLinks.enabled. Body {route}: a hash route of this site such as #/nodes/<pubkey> (at most 1024 characters, no whitespace, first path segment one of the shareable pages); the server builds the target from shortLinks.baseUrl, so foreign URLs cannot be shortened. 200 {url, expiresAt}: the short URL from the configured Kutt instance and its expiry (null if none). The same route returns the same link until it expires. 400 for a refused route, 429 with Retry-After over the limit (10 per minute per client, 300 per hour in total), 502 when the shortener fails.", Tag: "config"},
 		"GET /api/config/regions":            {Summary: "Get configured regions", Tag: "config"},
 		"GET /api/config/region-quick-picks": {Summary: "Get region quick picks", Description: "Named groups of region (IATA) codes from config regionQuickPicks, offered as one-tap choices by the region filter. Always a list; empty when none are configured.", Tag: "config"},
 		"GET /api/config/theme":              {Summary: "Get theme configuration", Description: "Returns color maps, CSS variables, and theme defaults.", Tag: "config"},
