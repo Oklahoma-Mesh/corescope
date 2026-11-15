@@ -183,6 +183,30 @@ Lower values = fresher data but more server load.
 
 The server speaks plain HTTP. Terminate TLS in front of it (a Kubernetes Ingress or a reverse proxy); see [deployment](../deployment.md).
 
+## Short links
+
+```json
+"shortLinks": {
+  "enabled": true,
+  "apiUrl": "http://kutt.kutt:3000",
+  "apiKey": "",
+  "baseUrl": "https://corescope.example.org",
+  "expireIn": "30 days"
+}
+```
+
+Optional, off by default. Adds a Share control and copy-short-link buttons that create short URLs through a self-hosted Kutt instance.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `shortLinks.enabled` | `false` | Turns the feature on |
+| `shortLinks.apiUrl` | (required) | Address the server reaches Kutt at (`http` or `https`) |
+| `shortLinks.apiKey` | (required) | Kutt API key; the `CORESCOPE_SHORTLINKS_API_KEY` environment variable overrides it |
+| `shortLinks.baseUrl` | `userManagement.publicBaseUrl` | Public address of this CoreScope; the `CORESCOPE_SHORTLINKS_BASE_URL` environment variable overrides it |
+| `shortLinks.expireIn` | `"30 days"` | How long a link lives (`"8h"`, `"2 weeks"`) |
+
+Only this site's own public views can be shortened, and links expire after `expireIn`. See [deployment](../deployment.md#short-links).
+
 ## Geographic filtering
 
 ```json

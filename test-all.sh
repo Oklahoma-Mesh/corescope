@@ -47,6 +47,7 @@ node tests/unit/test-compare-overlap.js
 node tests/unit/test-confidence-indicator.js
 node tests/unit/test-coverage-gate.js
 node tests/unit/test-customizer-v2.js
+node tests/unit/test-dockerfile-buildplatform.js
 node tests/unit/test-drag-manager.js
 node tests/unit/test-e2e-coverage.js
 node tests/unit/test-direct-rf-heard-by.js
@@ -218,6 +219,7 @@ node tests/unit/test-rx-coverage-noise.js
 node tests/unit/test-rx-coverage-viewport.js
 node tests/unit/test-scope-audit-styles-linked.js
 node tests/unit/test-settings-sync.js
+node tests/unit/test-short-link.js
 node tests/unit/test-slideover-1056-rowsel-strict.js
 node tests/unit/test-top-routes-overlay.js
 node tests/unit/test-traces.js

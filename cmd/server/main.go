@@ -377,6 +377,10 @@ func main() {
 	if err := srv.initUserManagement(); err != nil {
 		log.Fatalf("[users] %v", err)
 	}
+	// Optional short links (off by default), same rule.
+	if err := srv.initShortLinks(); err != nil {
+		log.Fatalf("[shortlinks] %v", err)
+	}
 	router := mux.NewRouter()
 	srv.RegisterRoutes(router)
 

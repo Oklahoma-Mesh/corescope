@@ -978,8 +978,18 @@
       // Copy short URL — issue #772. Uses an 8-char pubkey prefix; the
       // backend resolves it to the canonical pubkey when unambiguous.
       const shortUrl = location.origin + '/#/nodes/' + n.public_key.slice(0, 8);
+      window.ShortLink?.ready().then((on) => {
+        const btn = document.getElementById('copyShortUrlBtn');
+        if (on && btn) btn.title = 'Copy a short link to this node';
+      });
       document.getElementById('copyShortUrlBtn')?.addEventListener('click', () => {
         const btn = document.getElementById('copyShortUrlBtn');
+        // With short links on (short-link.js) the button copies a real short
+        // link to the full pubkey instead of the prefix URL.
+        if (window.ShortLink && window.ShortLink.enabled()) {
+          window.ShortLink.copy('#/nodes/' + encodeURIComponent(n.public_key), btn);
+          return;
+        }
         window.copyToClipboard(shortUrl, () => {
           btn.innerHTML = '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-check-circle"/></svg> Copied!';
           setTimeout(() => btn.innerHTML = '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-broadcast"/></svg> Copy short URL', 2000);

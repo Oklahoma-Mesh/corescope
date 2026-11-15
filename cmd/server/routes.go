@@ -160,6 +160,9 @@ type Server struct {
 	// Optional user management (docs/user-guide/accounts.md).
 	// Nil unless userManagement.enabled; see initUserManagement.
 	auth *authService
+
+	// Optional short links (shortlinks.go). Nil unless shortLinks.enabled.
+	shortLinks *shortLinkService
 }
 
 // PerfStats tracks request performance.
@@ -280,6 +283,10 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	// Optional user management: routes exist only when the feature is on.
 	if s.auth != nil {
 		s.registerAuthRoutes(r)
+	}
+	// Optional short links: same rule.
+	if s.shortLinks != nil {
+		r.HandleFunc("/api/shortlinks", s.shortLinks.handleCreate).Methods("POST")
 	}
 
 	// Config endpoints
@@ -561,6 +568,7 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		ClientRxRequireLinkedCompanion: s.auth != nil && s.cfg.ClientRxRequireLinkedCompanionSet(),
 		PathTrust:                      &pathTrust,
 		UserManagement:                 s.clientUserManagement(),
+		ShortLinks:                     s.clientShortLinks(),
 	})
 }
 
@@ -3185,6 +3193,16 @@ func (s *Server) handleObserverDetail(w http.ResponseWriter, r *http.Request) {
 			CanRelay:        obs.CanRelay,
 		}
 		if rep, err := s.db.GetObserverNeighborReport(obs.ID); err == nil && rep != nil {
+			// Names are already batch-loaded. Filter the displayed identities,
+			// keeping the observer's reported totals and other metadata intact.
+			visible := rep.Neighbors[:0]
+			for _, n := range rep.Neighbors {
+				if s.cfg.IsBlacklisted(n.Pubkey) || (n.Name != nil && s.cfg.IsNameHidden(*n.Name)) {
+					continue
+				}
+				visible = append(visible, n)
+			}
+			rep.Neighbors = visible
 			at, count := rep.ReceivedAt, rep.NeighborCount
 			resp.NeighborsReportAt, resp.NeighborsCount, resp.NeighborReport = &at, &count, rep
 		}
