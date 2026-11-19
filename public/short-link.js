@@ -52,7 +52,7 @@
   var cacheSize = 0;
 
   function request(route) {
-    return fetch('/api/shortlinks', {
+    return CSApi.fetch('/api/shortlinks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ route: route })

@@ -1,6 +1,7 @@
 /* Tests for the perf page's Postgres block (renderDatabaseSection) */
 'use strict';
 const vm = require('vm');
+const { loadApiBase } = require('./api-base-sandbox');
 const fs = require('fs');
 const assert = require('assert');
 
@@ -30,7 +31,8 @@ function loadPerf(fetchMap) {
   };
   ctx.window.document = ctx.document;
   ctx.globalThis = ctx;
-  vm.runInNewContext(fs.readFileSync('public/perf.js', 'utf8'), ctx);
+  loadApiBase(ctx);
+  vm.runInContext(fs.readFileSync('public/perf.js', 'utf8'), ctx);
   return { ctx, pages, getHtml: () => capturedHtml };
 }
 

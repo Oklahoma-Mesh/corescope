@@ -129,6 +129,9 @@ function load(opts) {
   ctx.window = ctx;
   ctx.MeshConfigReady = opts.configFails ? Promise.reject(new Error('offline'))
     : Promise.resolve().then(() => { ctx.MC_SHORT_LINKS = opts.flag === undefined ? true : opts.flag; });
+  // CSApi (api-base.js) is the only code that builds API URLs; load it first.
+  vm.runInNewContext(src('public/deployment.js'), ctx, { filename: 'deployment.js' });
+  vm.runInNewContext(src('public/api-base.js'), ctx, { filename: 'api-base.js' });
   vm.runInNewContext(src('public/short-link.js'), ctx, { filename: 'short-link.js' });
   const button = (html, compact) => {
     const b = doc.body.appendChild(doc.createElement('button'));
@@ -165,7 +168,7 @@ test('PAGES has the public views and none of the account, admin or login routes'
   // Every other page the router knows is covered by a first path segment
   // in the list (packet-detail is #/packet/..., node-analytics #/nodes/...).
   const special = { 'tools-landing': 'tools', 'packet-detail': 'packet', 'node-analytics': 'nodes', 'node-reach': 'nodes',
-    'observer-detail': 'observers', 'path-inspector': 'tools' };
+    'observer-detail': 'observers', 'path-inspector': 'tools', planner: 'tools' };
   const registered = new Set();
   for (const f of fs.readdirSync(path.join(ROOT, 'public')).filter((f) => f.endsWith('.js'))) {
     for (const m of src('public/' + f).matchAll(/registerPage\('([a-z-]+)'/g)) registered.add(m[1]);

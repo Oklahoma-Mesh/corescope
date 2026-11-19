@@ -752,8 +752,7 @@
   // already built (decouples observer fetch from row render).
   let _rebuildObserverMenu = null;
   let regionMap = {};
-  const TYPE_NAMES = SHORT_BY_ID;
-  function typeName(t) { return TYPE_NAMES[t] ?? `Type ${t}`; }
+  function typeName(t) { return window.PayloadLabels.api.displayName(t); }
   const isMobile = window.innerWidth <= 1024;
   const PACKET_LIMIT = isMobile ? 1000 : 50000;
   const DEFAULT_TIME_WINDOW = 15;
@@ -1292,14 +1291,10 @@
   if (typeof window !== 'undefined') window._packetsMatchesChannelForTest = packetMatchesChannel;
 
   function renderTimestampCell(isoString) {
-    if (typeof formatTimestampWithTooltip !== 'function' || typeof getTimestampMode !== 'function') {
+    if (typeof renderTimestampHtml !== 'function') {
       return escapeHtml(typeof timeAgo === 'function' ? timeAgo(isoString) : '—');
     }
-    const f = formatTimestampWithTooltip(isoString, getTimestampMode());
-    const warn = f.isFuture
-      ? ' <span class="timestamp-future-icon" title="Timestamp is in the future — node clock may be skewed"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg></span>'
-      : '';
-    return `<span class="timestamp-text" title="${escapeHtml(f.tooltip)}">${escapeHtml(f.text)}</span>${warn}`;
+    return renderTimestampHtml(isoString);
   }
 
   async function init(app, routeParam) {
@@ -1810,6 +1805,7 @@
           <button class="btn-icon" data-action="pkt-byop" title="Bring Your Own Packet" aria-label="Bring Your Own Packet - paste raw packet hex for analysis" aria-haspopup="dialog"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-package"/></svg> BYOP</button>
         </div>
       </div>
+      <p id="packetObserverContext" class="text-muted" style="font-size:var(--fs-sm);margin-bottom:var(--space-md)">Packets shown are based on observer reports received by this instance. Counts reflect a partial view of network traffic, not network-wide totals or device firmware counters.</p>
       <div class="filter-group pkt-filter-expr" style="flex:1;margin-bottom:8px;position:relative">
         <input type="text" id="packetFilterInput" class="packet-filter-input"
           placeholder='Filter: type == Advert && snr > 5 · payload.name contains "Gilroy"'
@@ -1890,7 +1886,7 @@
         </div>
       </div>
       <div class="path-symbols-legend-wrapper">${(window.HopDisplay && HopDisplay.renderPathSymbolsLegend) ? HopDisplay.renderPathSymbolsLegend() : ''}</div>
-      <div class="table-fluid-wrap"><table class="data-table${showFullNames ? ' pkt-full-names' : ''}" id="pktTable">
+      <div class="table-fluid-wrap"><table class="data-table${showFullNames ? ' pkt-full-names' : ''}" id="pktTable" aria-describedby="packetObserverContext">
         <thead><tr>
           <th scope="col" class="col-expand" data-priority="1"></th><th scope="col" class="col-region" data-sort-key="region" data-priority="3">Region</th><th scope="col" class="col-time" data-sort-key="time" data-type="date" data-priority="1">Time</th><th scope="col" class="col-hash" data-sort-key="hash" data-priority="3">Hash</th><th scope="col" class="col-size" data-sort-key="size" data-type="numeric" data-priority="4">Size</th>
           <th scope="col" class="col-hashsize" data-sort-key="hb" data-type="numeric" data-priority="5">HB</th>
@@ -2276,11 +2272,7 @@
         if (toFetch.length > 0) {
           const hashes = toFetch.map(p => p.hash);
           try {
-            const resp = await fetch('/api/packets/observations', {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({hashes})
-            });
+            const resp = await CSApi.postJSON('/api/packets/observations', {hashes});
             if (resp.ok) {
               const data = await resp.json();
               const results = data.results || {};
@@ -2408,7 +2400,7 @@
         return;
       }
       try {
-        const resp = await fetch('/api/nodes/search?q=' + encodeURIComponent(q));
+        const resp = await CSApi.fetch('/api/nodes/search?q=' + encodeURIComponent(q));
         const data = await resp.json();
         if (seq !== nodeSearchSeq) return;
         const nodes = data.nodes || [];
@@ -4308,10 +4300,7 @@
       if (!/^[0-9a-fA-F]+$/.test(hex)) { result.innerHTML = '<p class="byop-err" role="alert">Invalid hex — only 0-9 and A-F allowed</p>'; return; }
       result.innerHTML = '<p class="text-muted">Decoding...</p>';
       try {
-        const res = await fetch('/api/decode', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hex })
-        });
+        const res = await CSApi.postJSON('/api/decode', { hex });
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         result.innerHTML = renderDecodedPacket(data.decoded, hex);

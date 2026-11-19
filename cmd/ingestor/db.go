@@ -165,6 +165,22 @@ func OpenStore(dsn string, sampleIntervalSec int) (*Store, error) {
 	if err := s.LoadScopeMatchTotals(); err != nil {
 		log.Printf("[regions] restoring scope-match tally: %v", err)
 	}
+
+	// #1856: rewrite content hashes written before #787 (full header byte)
+	// to the payload-type-bits formula, merging rows that then collide. Only
+	// rows present at boot can be stale — this process writes current hashes
+	// — so the range is fixed here, before ingest starts.
+	var hashMigrateMaxID int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM transmissions`).Scan(&hashMigrateMaxID); err != nil {
+		log.Printf("[migration/async] %s not scheduled (retried next boot): read max id: %v", contentHashMigrationName, err)
+	} else if err := s.RunAsyncMigration(context.Background(), contentHashMigrationName,
+		func(ctx context.Context, _ *sql.DB) error {
+			_, _, err := s.migrateContentHashes(ctx, contentHashMigrationBatch, contentHashMigrationWriteBatch, hashMigrateMaxID)
+			return err
+		}); err != nil {
+		log.Printf("[migration/async] scheduling %s failed: %v", contentHashMigrationName, err)
+	}
+
 	return s, nil
 }
 

@@ -1,6 +1,7 @@
 /* Tests for perf.js Go runtime vs Node event loop rendering (fixes #153) */
 'use strict';
 const vm = require('vm');
+const { loadApiBase } = require('./api-base-sandbox');
 const fs = require('fs');
 const assert = require('assert');
 
@@ -43,7 +44,8 @@ function makeSandbox() {
 function loadPerf() {
   const sb = makeSandbox();
   const code = fs.readFileSync('public/perf.js', 'utf8');
-  vm.runInNewContext(code, sb.ctx);
+  loadApiBase(sb.ctx);
+  vm.runInContext(code, sb.ctx);
   return sb;
 }
 
