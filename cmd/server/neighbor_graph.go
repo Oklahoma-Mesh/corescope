@@ -163,7 +163,16 @@ type NeighborGraph struct {
 	// checks during upsertEdge. Populated by the builder; empty for graphs
 	// constructed via NewNeighborGraph directly (geo filter inert).
 	nodeGeo map[string]nodeGeoInfo
+
+	// geoFarLogged holds the pairs whose rejection this graph has already
+	// logged, so a rebuild logs each pair once instead of once per
+	// observation. Guarded like edges; capped at maxGeoFarLoggedPairs.
+	geoFarLogged map[edgeKey]struct{}
 }
+
+// maxGeoFarLoggedPairs caps how many distinct rejected pairs one graph build
+// logs. Rejections past the cap are still counted in RejectedEdgesGeoFar.
+const maxGeoFarLoggedPairs = 256
 
 // nodeGeoInfo is the minimal geo slice cached on the graph for upsertEdge.
 type nodeGeoInfo struct {
@@ -845,10 +854,34 @@ func (g *NeighborGraph) shouldRejectGeoFar(a, b string) bool {
 	if d <= g.maxEdgeKm {
 		return false
 	}
+	g.logGeoFarOnce(a, b, d)
+	return true
+}
+
+// logGeoFarOnce logs a rejected pair the first time this graph sees it. One
+// node with a wrong position is rejected again on every observation that
+// involves it, and the graph is rebuilt from the whole packet store every few
+// minutes; logging each rejection wrote millions of identical lines a day.
+// Callers hold the same exclusion as for g.edges.
+func (g *NeighborGraph) logGeoFarOnce(a, b string, distKm float64) {
+	key := makeEdgeKey(a, b)
+	if _, seen := g.geoFarLogged[key]; seen {
+		return
+	}
+	if len(g.geoFarLogged) >= maxGeoFarLoggedPairs {
+		return
+	}
+	if g.geoFarLogged == nil {
+		g.geoFarLogged = make(map[edgeKey]struct{})
+	}
+	g.geoFarLogged[key] = struct{}{}
 	// PII-truncated INFO log (8-char prefix max).
 	log.Printf("[neighbor-graph] reject geo-far edge %s↔%s distance=%.0fkm threshold=%.0fkm",
-		piiTruncPubkey(a), piiTruncPubkey(b), d, g.maxEdgeKm)
-	return true
+		piiTruncPubkey(a), piiTruncPubkey(b), distKm, g.maxEdgeKm)
+	if len(g.geoFarLogged) == maxGeoFarLoggedPairs {
+		log.Printf("[neighbor-graph] %d geo-far pairs logged for this build; further pairs are counted but not logged",
+			maxGeoFarLoggedPairs)
+	}
 }
 
 // piiTruncPubkey returns at most the first 8 hex chars of a pubkey for log

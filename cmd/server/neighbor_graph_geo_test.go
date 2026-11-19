@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"log"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -112,5 +117,73 @@ func TestBuildNeighborGraph_RejectedCounterIncrements(t *testing.T) {
 	got := atomic.LoadUint64(&g.RejectedEdgesGeoFar)
 	if got < 2 {
 		t.Fatalf("RejectedEdgesGeoFar = %d, want >= 2", got)
+	}
+}
+
+// TestBuildNeighborGraph_GeoFarLoggedOncePerPair: one node with a wrong
+// position is rejected on every observation that involves it. A build must
+// log each rejected pair once, while the counter still counts every
+// rejection. Regression test for the prod log flood (7.7M lines a day from
+// one observer advertising a position 9 500 km away).
+func TestBuildNeighborGraph_GeoFarLoggedOncePerPair(t *testing.T) {
+	nodes := []nodeInfo{
+		{Role: "repeater", PublicKey: "aaaa1111", Name: "A_SF", Lat: 37.77, Lon: -122.41, HasGPS: true},
+		{Role: "repeater", PublicKey: "cccc3333", Name: "C_SF", Lat: 37.80, Lon: -122.40, HasGPS: true},
+		{Role: "repeater", PublicKey: "bbbb2222", Name: "B_BE", Lat: 52.52, Lon: 13.40, HasGPS: true},
+		{Role: "repeater", PublicKey: "obs00001", Name: "Observer", Lat: 37.77, Lon: -122.41, HasGPS: true},
+	}
+	// 50 adverts from A and 50 from C, each heard through B (Berlin):
+	// the rejections fall on three distinct pairs: A↔B, C↔B and the
+	// observer↔B edge (B is the last hop before the observer).
+	const perPair = 50
+	var txs []*StoreTx
+	for i := 0; i < perPair; i++ {
+		txs = append(txs,
+			ngMakeTx(2*i+1, 4, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+				ngMakeObs("obs00001", `["bbbb"]`, nowStr, nil),
+			}),
+			ngMakeTx(2*i+2, 4, ngFromNodeJSON("cccc3333"), []*StoreObs{
+				ngMakeObs("obs00001", `["bbbb"]`, nowStr, nil),
+			}),
+		)
+	}
+	store := ngTestStore(nodes, txs)
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	g := BuildFromStore(store)
+	log.SetOutput(os.Stderr)
+
+	if got := atomic.LoadUint64(&g.RejectedEdgesGeoFar); got < 2*perPair {
+		t.Fatalf("RejectedEdgesGeoFar = %d, want >= %d (every rejection is still counted)", got, 2*perPair)
+	}
+	if got := strings.Count(buf.String(), "reject geo-far edge"); got != 3 {
+		t.Fatalf("logged %d geo-far lines for 3 distinct pairs, want 3:\n%s", got, buf.String())
+	}
+}
+
+// TestLogGeoFarOnce_CapsDistinctPairs: the per-build set of logged pairs is
+// bounded, and reaching the cap is announced once.
+func TestLogGeoFarOnce_CapsDistinctPairs(t *testing.T) {
+	g := NewNeighborGraph()
+	g.maxEdgeKm = 500
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	for i := 0; i < maxGeoFarLoggedPairs+100; i++ {
+		g.logGeoFarOnce("aaaa1111", fmt.Sprintf("%08x", i), 9000)
+	}
+	log.SetOutput(os.Stderr)
+
+	if got := len(g.geoFarLogged); got != maxGeoFarLoggedPairs {
+		t.Fatalf("geoFarLogged holds %d pairs, want cap %d", got, maxGeoFarLoggedPairs)
+	}
+	if got := strings.Count(buf.String(), "reject geo-far edge"); got != maxGeoFarLoggedPairs {
+		t.Fatalf("logged %d pair lines, want %d", got, maxGeoFarLoggedPairs)
+	}
+	if got := strings.Count(buf.String(), "further pairs are counted but not logged"); got != 1 {
+		t.Fatalf("cap notice logged %d times, want 1", got)
 	}
 }
