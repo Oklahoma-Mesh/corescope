@@ -13,7 +13,7 @@ import (
 // postgresSchemaVersion is the schema version this binary works with. The
 // numbers follow upstream's SQLite migrations, so a users.db copied by
 // cmd/topostgres keeps its version.
-const postgresSchemaVersion = 8
+const postgresSchemaVersion = 9
 
 // postgresBaseVersion is the version postgresDDL creates; postgresUpgrades
 // take a database from there to postgresSchemaVersion. A new database takes
@@ -48,6 +48,26 @@ CREATE INDEX observer_bindings_user ON observer_bindings (user_id);
 	7: `
 ALTER TABLE observer_bindings ADD COLUMN confirmed_at BIGINT;
 UPDATE observer_bindings SET confirmed_at = bound_at WHERE bound_by = 'auto';
+`,
+	// v9: repeater claims and community-maintained repeater details.
+	8: `
+CREATE TABLE repeater_claims (
+	pubkey     TEXT NOT NULL,
+	user_id    BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	claimed_at BIGINT NOT NULL,
+	PRIMARY KEY (pubkey, user_id)
+);
+CREATE INDEX repeater_claims_user ON repeater_claims (user_id);
+CREATE TABLE repeater_info (
+	pubkey     TEXT PRIMARY KEY,
+	height_m   DOUBLE PRECISION,
+	gain_dbi   DOUBLE PRECISION NOT NULL DEFAULT 0,
+	status     TEXT CHECK (status IN ('active', 'maintenance', 'decommissioned')),
+	power      TEXT CHECK (power IN ('mains', 'battery', 'solar')),
+	notes      TEXT NOT NULL DEFAULT '',
+	updated_at BIGINT NOT NULL,
+	updated_by BIGINT REFERENCES users (id) ON DELETE SET NULL
+);
 `,
 }
 

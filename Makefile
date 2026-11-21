@@ -11,6 +11,7 @@
 #   make crossbuild               # linux/amd64 + linux/arm64 into dist/
 #   make test / vet / fmt-check   # across all modules (tests need CORESCOPE_TEST_PG_DSN)
 #   make docker-build             # multi-arch image via buildx
+#   make web API_BASE=… AUTH=…    # the UI alone, for a static host, into dist/web
 
 GO                ?= $(shell command -v go)
 GIT_VERSION       ?= $(shell git describe --tags --match "v*" 2>/dev/null || echo unknown)
@@ -43,12 +44,12 @@ DOCKER_IMAGE      ?= corescope
 DOCKER_TAG        ?= $(GIT_VERSION)
 DOCKER_PLATFORMS  ?= linux/amd64,linux/arm64
 
-.PHONY: all build crossbuild test vet fmt-check tidy clean docker-build docker-push help
+.PHONY: all build crossbuild test vet fmt-check tidy clean web docker-build docker-push help
 
 all: build
 
 help:
-	@echo "targets: build crossbuild test vet fmt-check tidy clean docker-build docker-push"
+	@echo "targets: build crossbuild test vet fmt-check tidy clean web docker-build docker-push"
 	@echo "         build-{$(shell echo $(CMDS) | tr ' ' ',')}"
 
 # -- builds --------------------------------------------------------------------
@@ -94,6 +95,15 @@ tidy:
 
 clean:
 	rm -rf $(DIST)
+
+# -- static frontend ------------------------------------------------------------
+#
+# web packages public/ into dist/web for a static host or a CDN. It reads
+# API_BASE, AUTH, CHANNEL, CLASSIC_URL and COMMIT; see scripts/static/build.sh.
+# The Go binaries share dist/, which is why the UI gets a folder of its own.
+web:
+	bash scripts/static/build.sh
+
 
 # -- docker --------------------------------------------------------------------
 

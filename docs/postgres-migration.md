@@ -443,6 +443,39 @@ new tests are ported: the readiness one publishes its stats through
 inserts into `inactive_nodes` instead of creating it (it is in the schema).
 Not taken: the SQLite backup and restore docs (#2353) and `DEPLOY.md`.
 
+*v3.18.0+15 (2026-11-18, upstream `b2c8693c`, 47 commits, 32 conflicts):* the
+planner, line-of-sight, terrain, CORS and static-frontend work brings no SQL
+and merges as is. What needed porting:
+- Two account tables for repeater claims and community details
+  (`repeater_claims`, `repeater_info`, #2415): schema version 9, one more
+  upgrade step in `internal/users/postgres.go`. Upstream's queries are portable
+  apart from one `INSERT OR IGNORE` (an `ON CONFLICT DO NOTHING`).
+- The content-hash migration moved from the server to the ingestor (#2409).
+  It is a data correction, not a schema change, so it runs here too: the
+  ingestor schedules it at startup over the rows present at boot and records
+  it in `_async_migrations`, through a small Postgres version of upstream's
+  `RunAsyncMigration` (`cmd/ingestor/async_migration.go`). It is the only
+  async migration on Postgres; the SQLite ones upstream schedules beside it
+  stay out (D16). The server reads the row for `/api/stats`
+  `hashMigrationComplete`.
+- The poller keeps the fork's shape (one `poll` method, run on the ticker and
+  on a `LISTEN/NOTIFY` wakeup, D28) and takes upstream's fixes inside it
+  (#2408): it starts from the high-water marks taken before the startup load,
+  and a failed read keeps its cursor.
+- The eviction rewrite (#2327) removes `resolvedPubkeysForEvictionBatch` and
+  its test, here as upstream.
+- `RepeaterKnown` reads `inactive_nodes` without probing for it (it is in the
+  schema).
+- New tests are ported to the Postgres helpers: the startup-gap tests seed
+  through `openTestDBWithWriter` (observers by `idx`, not `rowid`), the
+  hash-migration tests through `newTestStore` and `RETURNING id`.
+- The frontend now builds every API URL through `CSApi` (#2383), so
+  `short-link.js` does too.
+- Not taken: the cgo and musl build changes (#2410; the binaries are pure Go),
+  `docker-compose.split.yml` and `make dev-split` (they run the SQLite
+  `migrate` binary), and `cmd/topostgres` still reads a `users.db` at version
+  6 or 8 only.
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies
