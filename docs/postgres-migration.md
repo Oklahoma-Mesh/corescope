@@ -384,6 +384,13 @@ scheduled. The fork's `main` follows upstream `master`; merge upstream in
 when a fix or feature is wanted, then rerun the full suites and the
 conformance and rehearsal tests before pushing.
 
+Every sync also rewrites `UPSTREAM_VERSION` at the repository root to the
+merged upstream commit, as `git describe --tags --match 'v*'` names it with
+the count joined by a plus sign (`v3.19.0-44-g144937cd` becomes `v3.19.0+44`:
+upstream release v3.19.0 plus 44 commits). The build stamps the server with
+that and the fork's own commit, so the site reports
+`v3.19.0+44-fork.<fork commit>`.
+
 *First sync (2026-10-22, 8 upstream commits, 4 conflicts):* every upstream
 change that brings SQL needs the same review a slice gets. This one brought
 a table (`client_node_names`, #2238) and its queries:

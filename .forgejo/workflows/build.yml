@@ -20,10 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The version names the upstream point the fork is built on (UPSTREAM_VERSION:
+      # "<upstream tag>+<commits after it>", rewritten by every upstream sync), then the fork commit.
       - name: Build image
         run: |
           DOCKER_BUILDKIT=1 docker build --pull \
-            --build-arg APP_VERSION="fork-${GITHUB_SHA::7}" \
+            --build-arg APP_VERSION="$(tr -d '[:space:]' < UPSTREAM_VERSION)-fork.${GITHUB_SHA::7}" \
             --build-arg GIT_COMMIT="${GITHUB_SHA}" \
             --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -t corescope:ci .

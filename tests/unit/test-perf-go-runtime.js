@@ -350,6 +350,14 @@ test('renderVersionCard: shows the version tag and short commit as plain text', 
   assert.ok(!card.includes('href='), "no links: the fork's tags and commits are not upstream");
 });
 
+test('renderVersionCard: does not repeat a commit the version already names', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderVersionCard({ version: 'v3.19.0+44-fork.f80dc30', commit: 'f80dc303aaaa' });
+  assert.ok(card.includes('v3.19.0+44-fork.f80dc30'), 'version shown whole');
+  assert.strictEqual(card.split('f80dc30').length - 1, 1, 'commit shown once');
+  assert.ok(!card.includes(' · '), 'no separator left behind');
+});
+
 test('renderVersionCard: returns empty string for null health', () => {
   const sb = loadPerf();
   assert.strictEqual(sb.ctx.renderVersionCard(null), '');

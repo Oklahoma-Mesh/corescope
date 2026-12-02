@@ -181,7 +181,8 @@ function renderVersionCard(health) {
   var parts = [];
   // Plain text: this fork's tags and commits are not in the upstream repository.
   if (vTag) parts.push(perfEsc(vTag));
-  if (sha) parts.push(perfEsc(sha.slice(0, 7)));
+  // The fork's version already ends in its commit (v3.19.0+44-fork.f80dc30).
+  if (sha && !(vTag && vTag.indexOf(sha.slice(0, 7)) !== -1)) parts.push(perfEsc(sha.slice(0, 7)));
   return '<div class="perf-card"><div class="perf-num perf-num--small">' + parts.join(' · ') + '</div><div class="perf-label">Version</div></div>';
 }
 
