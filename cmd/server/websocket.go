@@ -175,6 +175,9 @@ func (h *Hub) Close() {
 
 // Broadcast sends a message to all connected clients.
 func (h *Hub) Broadcast(msg interface{}) {
+	if h.ClientCount() == 0 {
+		return
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		log.Printf("[ws] marshal error: %v", err)
@@ -362,7 +365,7 @@ func (p *Poller) poll(lastID, lastObsID *int, txFail, obsFail *pollFailure) {
 		refreshRadioHistory(p.db.conn, false)
 		// Ingest new transmissions into in-memory store and broadcast
 		// On error newMax is lastID: the same rows are read next time.
-		newTxs, newMax, err := p.store.ingestNewFromDB(*lastID, 100)
+		newTxs, newMax, err := p.store.ingestNewFromDB(*lastID, 100, p.hub.ClientCount)
 		txFail.note(err, *lastID)
 		if newMax > *lastID {
 			*lastID = newMax
@@ -383,7 +386,7 @@ func (p *Poller) poll(lastID, lastObsID *int, txFail, obsFail *pollFailure) {
 			)`, *lastObsID, *lastObsID).Scan(&nextObsID); err != nil {
 			nextObsID = *lastObsID
 		}
-		newObs, err := p.store.ingestNewObservations(*lastObsID, 500)
+		newObs, err := p.store.ingestNewObservations(*lastObsID, 500, p.hub.ClientCount)
 		obsFail.note(err, *lastObsID)
 		// A failed read saw none of these rows: keep the cursor.
 		if err == nil && nextObsID > *lastObsID {
@@ -412,10 +415,14 @@ func (p *Poller) poll(lastID, lastObsID *int, txFail, obsFail *pollFailure) {
 		log.Printf("[poller] error: %v", err)
 		return
 	}
+	prepareFrames := len(newTxs) > 0 && p.hub.ClientCount() > 0
 	for _, tx := range newTxs {
 		id, _ := tx["id"].(int)
 		if id > *lastID {
 			*lastID = id
+		}
+		if !prepareFrames {
+			continue
 		}
 		// Copy packet fields for the nested packet (avoids circular ref)
 		pkt := make(map[string]interface{}, len(tx))

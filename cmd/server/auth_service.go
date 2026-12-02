@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -27,6 +28,12 @@ type authService struct {
 	settingsPut *rateLimiter // PUT /api/account/settings, per user
 	companion   *rateLimiter // companion challenge + link, per IP and per user
 	repeater    *rateLimiter // repeater edit, claim and unclaim, per user
+	mailTest    *rateLimiter // admin test mail, per admin
+	pushover    *rateLimiter // Pushover key checks and test messages, per user
+
+	// pushoverSubs holds the one-time tokens of "Connect Pushover" round
+	// trips in progress (notify_pushover_handlers.go).
+	pushoverSubs pushoverSubscriptions
 
 	// approved is the snapshot of approved hashtag channel names, filled at
 	// construction and reloaded from the store after every proposal decision.
@@ -37,7 +44,10 @@ type authService struct {
 
 	// notify evaluates node notifications; nil unless
 	// userManagement.notifications.enabled.
-	notify *notifier
+	notify          *notifier
+	enrolledRelay   atomic.Pointer[notifySettings]
+	relayDelivery   relayDeliveryState
+	relayEnrollment relayEnrollmentFlow
 
 	// obsIdx answers the broker hooks; nil unless observerLogins.enabled
 	// (or when its load failed, see newAuthService).
@@ -65,6 +75,8 @@ func newAuthService(set *userMgmtSettings, st *users.Store, m mailer.Mailer) *au
 		settingsPut: newRateLimiter(60, time.Hour),
 		companion:   newRateLimiter(60, time.Hour),
 		repeater:    newRateLimiter(120, time.Hour),
+		mailTest:    newRateLimiter(3, 10*time.Minute),
+		pushover:    newRateLimiter(10, time.Hour),
 		stop:        make(chan struct{}),
 		now:         time.Now,
 	}
@@ -119,11 +131,22 @@ func (s *Server) initUserManagement() error {
 		m = &mailer.Fake{}
 	case "postal":
 		m = mailer.NewPostal(set.postalBaseURL, set.postalAPIKey, set.fromEmail, set.fromName)
+	case "smtp":
+		m = mailer.NewSMTP(set.smtp)
 	default:
 		m = mailer.NewBrevo(set.brevoAPIKey, set.fromEmail, set.fromName)
 	}
 	s.auth = newAuthService(set, st, m)
+	s.auth.restoreAndPrunePushState(s.cfg.UserManagement.Notifications)
+	s.auth.restoreRelayLifecycle()
 	s.auth.logStartup()
+	if sm, ok := m.(*mailer.SMTP); ok {
+		s.auth.wg.Add(1)
+		go func() {
+			defer s.auth.wg.Done()
+			s.checkSMTPAtStartup(sm)
+		}()
+	}
 	s.auth.wg.Add(1)
 	go func() {
 		defer s.auth.wg.Done()
@@ -136,6 +159,7 @@ func (s *Server) initUserManagement() error {
 			defer s.auth.wg.Done()
 			s.auth.notify.loop(s.auth.stop, set.notify.interval)
 		}()
+		s.auth.notify.workers(s.auth.stop, &s.auth.wg)
 		log.Printf("[notify] node notifications enabled: every %s, at most %d mails per user and %d in total per 24 hours",
 			set.notify.interval, set.notify.perUserPerDay, set.notify.maxMailsPerDay)
 	}
@@ -155,6 +179,34 @@ func (s *Server) closeUserManagement() {
 			log.Printf("[users] close: %v", err)
 		}
 	})
+}
+
+// deliveryStatus reports whether the provider can tell what became of a mail
+// after it was accepted. Plain SMTP cannot.
+func (a *authService) deliveryStatus() bool {
+	return a.set.provider != "smtp"
+}
+
+// checkSMTPAtStartup connects and authenticates without sending anything, and
+// logs the outcome. A failure does not stop the server. The check is cancelled
+// when user management shuts down.
+func (s *Server) checkSMTPAtStartup(m *mailer.SMTP) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if s.auth != nil {
+		go func() {
+			select {
+			case <-s.auth.stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	if err := m.Check(ctx); err != nil {
+		log.Printf("[mail] SMTP check failed: %v", err)
+		return
+	}
+	log.Printf("[mail] SMTP ready: %s", m.Describe())
 }
 
 func (a *authService) logStartup() {

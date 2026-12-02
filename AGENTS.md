@@ -338,16 +338,17 @@ Tests that need live mesh data can read a public CoreScope instance (upstream's 
 
 These aren't optional. Every change must follow these principles.
 
-### DRY — Don't Repeat Yourself
-If the same logic exists in two places, it MUST be extracted into a shared function. We had **5 separate implementations** of hash prefix disambiguation across the codebase — that's a maintenance nightmare and a bug factory. One implementation, imported everywhere.
+### Reuse
+- **Search before writing.** `grep -rn` in `public/`, `cmd/` and `internal/` for an existing implementation first. The codebase once had 5 separate implementations of hash prefix disambiguation, a maintenance nightmare and a bug factory.
+- **One implementation, imported everywhere.** Logic needed in two places goes into a shared module: frontend `roles.js` and `hop-resolver.js`, Go code in `internal/`. If no shared module exists yet, create one. Never copy-paste between files.
+- **Parameterize, don't fork.** If two callers need slightly different behavior, add a parameter or an options object to the shared function, not `if (caller === 'live')` branches inside it.
+- **Every file follows the same patterns.** No file is someone else's problem. A page that drifts from the shared modules (`live.js` with its own reimplementation of everything) gets brought back in line.
 
 **Before writing new code, search the codebase for existing implementations.** `grep -rn 'functionName\|pattern' public/ cmd/ internal/` takes 2 seconds and prevents duplication.
 
-### SOLID Principles
-- **Single Responsibility**: Each function does ONE thing. A 200-line function that fetches, transforms, renders, and caches is wrong. Split it.
-- **Open/Closed**: Add behavior by extending, not modifying. Use callbacks, options objects, or configuration — not `if (caller === 'live')` branches inside shared code.
-- **Dependency Injection**: Functions should accept their dependencies as parameters, not reach into globals. `resolveHops(hops, nodeList)` — not `resolveHops(hops)` where it secretly reads `window.allNodes`. This makes functions testable in isolation.
-- **Interface Segregation**: Don't force callers to depend on things they don't need. If a function returns 20 fields but the caller uses 3, consider a simpler return shape or let the caller pick.
+### Tests
+- **Test first.** Red (failing test), green (make it pass), refactor. Every bug fix starts with a test that reproduces the bug, so it stays fixed.
+- **Test the real code, not copies.** Require the actual module. If it is not importable (IIFE, browser-only), refactor it so it is, or use `vm.createContext` as `tests/unit/test-frontend-helpers.js` does.
 
 ### Code Reuse
 - **Shared helpers go in shared files.** Frontend: `roles.js`, `hop-resolver.js`. Backend: `internal/*` packages shared by the binaries (e.g. `internal/packetpath`, `internal/channel`, `internal/store/*`).

@@ -128,6 +128,7 @@ type Server struct {
 	// to prevent thundering-herd SQL stampedes. Issue #1481 P0-3 +
 	// #1483 follow-up (singleflight + monotonic time).
 	observersCacheV2 observersCacheField
+	comparisons      observerComparisonCache
 
 	// Cached default-shape /api/analytics/neighbor-graph response,
 	// recomputed every 5 min in a background goroutine. Issue #1481 P0-1.
@@ -149,6 +150,9 @@ type Server struct {
 	// state. Initialised lazily on first use; see node_reach.go.
 	reach reachState
 
+	// Reach and reference comparisons scan the same four-reader SQLite pool.
+	coldScans coldScanLimiter
+
 	// Known-channels catalogue cache (issue #1323). Nil until configured;
 	// when nil the /api/known-channels endpoint returns an empty snapshot.
 	knownChannels *knownChannelsCache
@@ -160,6 +164,8 @@ type Server struct {
 	elevation *elevationService
 	// planner serves /api/planner/*; nil unless planner.enabled.
 	planner *plannerService
+	// ducting serves /api/ducting; nil unless ducting.enabled.
+	ducting *ductingService
 
 	// Optional user management (docs/user-guide/accounts.md).
 	// Nil unless userManagement.enabled; see initUserManagement.
@@ -342,6 +348,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 
 	// Node endpoints — fixed routes BEFORE parameterized
 	r.HandleFunc("/api/nodes/search", s.handleNodeSearch).Methods("GET")
+	r.HandleFunc("/api/nodes/neighbor-rank", s.handleNeighborRank).Methods("GET")
 	r.HandleFunc("/api/nodes/bulk-health", s.handleBulkHealth).Methods("GET")
 	r.HandleFunc("/api/nodes/network-status", s.handleNetworkStatus).Methods("GET")
 	r.HandleFunc("/api/nodes/{pubkey}/health", s.handleNodeHealth).Methods("GET")
@@ -373,6 +380,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/api/nodes", s.handleNodes).Methods("GET")
 
 	// Analytics endpoints
+	r.HandleFunc("/api/analytics/observer-comparison", s.handleObserverComparison).Methods("GET")
 	r.HandleFunc("/api/analytics/roles", s.handleAnalyticsRoles).Methods("GET")
 	r.HandleFunc("/api/analytics/rf", s.handleAnalyticsRF).Methods("GET")
 	r.HandleFunc("/api/analytics/topology", s.handleAnalyticsTopology).Methods("GET")
@@ -398,6 +406,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/api/planner/relay", s.handlePlannerRelay).Methods("GET")
 	r.HandleFunc("/api/planner/viewshed", s.handlePlannerViewshed).Methods("GET")
 	r.HandleFunc("/api/planner/coverage", s.handlePlannerCoverage).Methods("GET")
+	r.HandleFunc("/api/ducting", s.handleDucting).Methods("GET")
 	r.HandleFunc("/api/observers/metrics/summary", s.handleMetricsSummary).Methods("GET")
 	r.HandleFunc("/api/observers/{id}/metrics", s.handleObserverMetrics).Methods("GET")
 	r.HandleFunc("/api/observers/{id}/analytics", s.handleObserverAnalytics).Methods("GET")
@@ -581,6 +590,7 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		ShortLinks:                     s.clientShortLinks(),
 		LOS:                            s.cfg.LOS.clientConfig(),
 		Planner:                        s.cfg.Planner.clientConfig(s.cfg.LOS),
+		Ducting:                        s.cfg.Ducting.clientConfig(),
 	})
 }
 
@@ -588,7 +598,7 @@ func (s *Server) clientUserManagement() *ClientUserManagement {
 	if s.auth == nil {
 		return nil
 	}
-	return &ClientUserManagement{Enabled: true, ChannelProposals: s.auth.set.proposals.enabled, Notifications: s.auth.notify != nil, CompanionLinking: true, ObserverLogins: s.auth.set.observerLogins.enabled}
+	return &ClientUserManagement{Enabled: true, ChannelProposals: s.auth.set.proposals.enabled, Notifications: s.auth.notify != nil, CompanionLinking: true, ObserverLogins: s.auth.set.observerLogins.enabled, RepeaterTokens: true}
 }
 
 func (s *Server) handleConfigAreas(w http.ResponseWriter, r *http.Request) {
@@ -2423,6 +2433,12 @@ func (s *Server) handleNodeAnalytics(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 404, "Not found")
 			return
 		}
+		if s.cfg.ClientRxCoverageEnabled() {
+			// SQL, after GetNodeAnalytics has released s.mu (#2146).
+			_, pm := s.store.getCachedNodesAndPM()
+			lat, lon := nodePosition(result.Node)
+			result.MobileReceptions = s.mobileReceptionsSummary(pubkey, result.TimeRange.From, lat, lon, pm)
+		}
 		writeJSON(w, result)
 		return
 	}
@@ -2562,7 +2578,6 @@ func (s *Server) handleAnalyticsTopology(w http.ResponseWriter, r *http.Request)
 		HopDistribution:  []TopologyHopDist{},
 		TopRepeaters:     []TopRepeater{},
 		TopPairs:         []TopPair{},
-		HopsVsSnr:        []HopsVsSnr{},
 		Observers:        []ObserverRef{},
 		PerObserverReach: map[string]*ObserverReach{},
 		MultiObsNodes:    []MultiObsNode{},

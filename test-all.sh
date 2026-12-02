@@ -125,7 +125,9 @@ node tests/unit/test-home-guide-mode.js
 node tests/unit/test-issue-1532-live-fullscreen.js
 node tests/unit/test-issue-1562-observers-summary.js
 node tests/unit/test-issue-748-node-analytics-coverage.js
+node tests/unit/test-node-analytics-timeline-gaps.js
 node tests/unit/test-node-analytics-certain-timeline.js
+node tests/unit/test-node-analytics-heard-by.js
 node tests/unit/test-issue-661-observer-airtime.js
 node tests/unit/test-issue-1268-rf-params.js
 node tests/unit/test-issue-1563-aggregate-and-inflight.js
@@ -197,6 +199,7 @@ node tests/unit/test-nav-stats-throttle.js
 node tests/unit/test-node-hop-analytics.js
 node tests/unit/test-node-reach-coverage-debounce.js
 node tests/unit/test-node-reach-coverage.js
+node tests/unit/test-neighbor-rank.js
 node tests/unit/test-nodes-export-wiring.js
 node tests/unit/test-nav-drawer-version-footer.js
 node tests/unit/test-nodes-export.js
@@ -251,5 +254,16 @@ node tests/unit/test-observer-neighbors.js
 node tests/unit/test-warmup-banner.js
 node tests/unit/test-ws-stale-watchdog-1074.js
 node tests/unit/test-xss-escape-sinks.js
+node tests/unit/test-secondary-map-tile-builder.js
+node tests/unit/test-map-layer-builder.js
+node tests/unit/test-map-custom-providers.js
+node tests/unit/test-map-harness-png.js
+node tests/unit/test-map-hillshade.js
+node tests/unit/test-map-vector.js
+node tests/unit/test-map-overlays-vector.js
+node tests/unit/test-map-tile-pin.js
+node tests/unit/test-map-ducting.js
+node tests/unit/test-issue-2444-secondary-map-tile-sync.js
+node tests/unit/test-issue-2461-stale-detail-load.js
 
 echo "All standalone frontend suites passed"
