@@ -634,6 +634,31 @@ func main() {
 	}
 }
 
+const (
+	noStoreCacheControl   = "no-cache, no-store, must-revalidate"
+	immutableCacheControl = "public, max-age=31536000, immutable"
+)
+
+// staticCacheControl returns the Cache-Control value for a static file with
+// extension ext requested with query parameter v, or "" to leave the header
+// to the file server. A script or stylesheet requested with this start's
+// cache-bust value may be kept for good: the pages change that value on every
+// restart, so a new build is fetched under a new URL. Without it, or with
+// another start's value, the URL does not identify the content, so nothing
+// may be stored. HTML is never stored: it carries the cache-bust value.
+func staticCacheControl(ext, v, bust string) string {
+	switch ext {
+	case ".js", ".css":
+		if v != "" && v == bust {
+			return immutableCacheControl
+		}
+		return noStoreCacheControl
+	case ".html":
+		return noStoreCacheControl
+	}
+	return ""
+}
+
 // spaHandler serves static files, falling back to index.html for SPA routes.
 // It reads index.html once at creation time and replaces the __BUST__ placeholder
 // with a Unix timestamp so browsers fetch fresh JS/CSS after each server restart.
@@ -667,7 +692,7 @@ func spaHandler(root string, fs http.Handler, siteURL string) http.Handler {
 	// any shared cache.
 	servePage := func(w http.ResponseWriter, r *http.Request, body []byte) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Cache-Control", noStoreCacheControl)
 		if siteURL == "" {
 			body = withSiteURL(body, r)
 		}
@@ -702,9 +727,8 @@ func spaHandler(root string, fs http.Handler, siteURL string) http.Handler {
 			servePage(w, r, indexHTML)
 			return
 		}
-		// Disable caching for JS/CSS/HTML
-		if filepath.Ext(path) == ".js" || filepath.Ext(path) == ".css" || filepath.Ext(path) == ".html" {
-			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		if cc := staticCacheControl(filepath.Ext(path), r.URL.Query().Get("v"), bustValue); cc != "" {
+			w.Header().Set("Cache-Control", cc)
 		}
 		fs.ServeHTTP(w, r)
 	})
