@@ -1,16 +1,17 @@
 # CI for the Oklahoma Mesh fork of CoreScope (Postgres only).
 #  - Pull requests: the Go suites against Postgres, the frontend unit suites, and an image build.
 #    Nothing is pushed.
-#  - Push to main: the same, then ghcr.io/<owner>/<repo>:main-<sha7>-<UTC ts>. The dev site follows main.
-#  - Push to prod: the same, tagged prod-<sha7>-<UTC ts>. The production site follows prod. Promotion is
-#    merging main into prod after the change has run on dev.
+# Branches: work happens on feature branches and merges into `dev` by pull request; `dev` merges into
+# `main` once the change has run on the dev site.
+#  - Push to dev:  the same, then ghcr.io/<owner>/<repo>:dev-<sha7>-<UTC ts>. The dev site follows dev.
+#  - Push to main: the same, tagged main-<sha7>-<UTC ts>. The production site follows main.
 # The image is only pushed when both test jobs pass.
 name: build
 on:
   pull_request:
   workflow_dispatch:
   push:
-    branches: [main, prod]
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -83,7 +84,7 @@ jobs:
             --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -t corescope:ci .
 
-      - name: Push image (main and prod only)
+      - name: Push image (dev and main only)
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}

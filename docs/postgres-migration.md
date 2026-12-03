@@ -380,7 +380,7 @@ computed in memory. A generated location column with a spatial index can be
 added there if that table ever grows large.
 
 **Upstream sync** (2026-10-22): manual and as needed, nothing automated or
-scheduled. The fork's `main` follows upstream `master`; merge upstream in
+scheduled. The fork's `dev` follows upstream `master`; merge upstream in
 when a fix or feature is wanted, then rerun the full suites and the
 conformance and rehearsal tests before pushing.
 
