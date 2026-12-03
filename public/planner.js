@@ -82,8 +82,8 @@
     return v === 0 ? 0 : v; // no "-0"
   }
 
-  function fmtCoord(x) { return String(round(x)); }
-  function fmtLatLon(p) { return fmtCoord(p.lat) + ', ' + fmtCoord(p.lon); }
+  function fmtCoord(x, fixed) { return fixed ? Number(x).toFixed(COORD_DP) : String(round(x)); }
+  function fmtLatLon(p, fixed) { return fmtCoord(p.lat, fixed) + ', ' + fmtCoord(p.lon, fixed); }
 
   // x is already a percentage (clearance_pct = 100 × Fresnel clearance):
   // "62%", "−45%" (terrain crosses the line), ">999%"; '—' when unknown.
@@ -118,8 +118,12 @@
 
   function fmtH(h) { return String(round(h, 1)); }
 
+  function validDegree(value, limit) {
+    return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
+      Math.abs(value) <= limit;
+  }
   function validLatLon(lat, lon) {
-    return isFinite(lat) && isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+    return validDegree(lat, 90) && validDegree(lon, 180);
   }
 
   // "lat,lon,lat,lon,…" → [{lat, lon}], rounded to COORD_DP. Pairs that are
@@ -568,6 +572,15 @@
     return 'New site ' + (idx + 1);
   }
 
+  function siteCoordinatesHtml(site, step) {
+    if (!validLatLon(site.lat, site.lon)) return '';
+    var pair = fmtLatLon(site, true);
+    return '<div class="mc-pl-site-coords"><span>' + pair + '</span>' +
+      '<button type="button" class="mc-pl-btn mc-pl-btn-small" data-copy-coords="' + pair +
+        '" aria-label="Copy coordinates for site ' + Number(step) + '">Copy</button>' +
+      '<span role="status"></span></div>';
+  }
+
   function optionRowHtml(opt, list, idx, selected) {
     var name = optionName(opt, idx);
     var ca = chipFor(linkAnalysis(opt.leg_a)), cb = chipFor(linkAnalysis(opt.leg_b));
@@ -589,7 +602,7 @@
       '</span>' +
       '<span class="mc-pl-score" title="Worst first-Fresnel-zone clearance of the two legs"><b>' + esc(fmtClearance(opt.bottleneck_pct)) +
         '</b>' + (isClearanceWord(opt.bottleneck_pct) ? '' : '<span>F1 clearance</span>') + '</span>' +
-      '</button></li>';
+      '</button>' + (list === 'open' ? siteCoordinatesHtml(opt, idx + 1) : '') + '</li>';
   }
 
   // A direct link the server could not measure (an error such as no_terrain,
@@ -871,7 +884,7 @@
       map: null, tiles: null, layers: {}, nodeRenderer: null,
       rawNodes: [], nodes: [], nodeByCoord: new Map(), nodesState: 'loading', nodesPromise: null,
       mode: null, modeParams: {}, userMoved: false, source: null,
-      unlisten: [], themeObs: null, ro: null, roRaf: 0, sheetAuto: false,
+      unlisten: [], ro: null, roRaf: 0, sheetAuto: false,
       els: {
         map: root.querySelector('.mc-pl-map'),
         side: root.querySelector('.mc-pl-side'),
@@ -941,10 +954,10 @@
       Object.keys(MODULES).forEach(leaveModule);
       closePanel({ restoreFocus: false });
       s.unlisten.forEach(function (fn) { try { fn(); } catch (e) { /* already gone */ } });
-      if (s.themeObs) s.themeObs.disconnect();
+      if (s.tiles) s.tiles.destroy();
       if (s.ro) s.ro.disconnect();
       if (s.roRaf) UI.caf(s.roRaf);
-      if (s.map) { s.map.off(); s.map.remove(); }
+      window.MC_safeRemoveMap(s.map);
     } catch (e) {
       console.warn('[planner] destroy:', e);
     }
@@ -953,56 +966,11 @@
 
   // ─── Map ────────────────────────────────────────────────────────────────
 
-  function isDark() {
-    return typeof window.MC_isDarkTheme === 'function' ? !!window.MC_isDarkTheme() : false;
-  }
-
-  // Same tile handling as map.js: a theme-synced "auto" group the layer
-  // control can swap out, resolved through map-tile-providers.js.
-  function syncTiles() {
-    if (!S || !S.tiles || typeof window.MC_resolveTile !== 'function') return;
-    var dark = isDark();
-    var r;
-    try { r = window.MC_resolveTile(dark); } catch (e) { return; }
-    var t = S.tiles;
-    var opts = { attribution: r.attribution, maxZoom: r.maxZoom || 19 };
-    if (!t.base) {
-      t.base = L.tileLayer(r.url, opts).addTo(t.auto);
-    } else {
-      t.base.setUrl(r.url);
-      if (t.base.options) { t.base.options.attribution = r.attribution; t.base.options.maxZoom = opts.maxZoom; }
-    }
-    if (dark && r.refUrl) {
-      if (!t.ref) t.ref = L.tileLayer(r.refUrl, opts).addTo(t.auto);
-      else t.ref.setUrl(r.refUrl);
-    } else if (t.ref) {
-      t.auto.removeLayer(t.ref);
-      t.ref = null;
-    }
-    if (typeof window.MC_applyTileFilter === 'function') window.MC_applyTileFilter();
-    if (S.map && S.map.attributionControl && S.map.attributionControl._update) {
-      try { S.map.attributionControl._update(); } catch (e) { /* not ready */ }
-    }
-  }
-
   function createMap() {
     var map = L.map(S.els.map, { zoomControl: true, worldCopyJump: true });
     S.map = map;
     map.setView(FALLBACK_VIEW.center, FALLBACK_VIEW.zoom);
-    S.tiles = { auto: L.layerGroup().addTo(map), base: null, ref: null };
-    syncTiles();
-    if (typeof window.MC_createLayerControl === 'function') {
-      try { window.MC_createLayerControl(map, S.tiles.auto, 'topleft'); } catch (e) { console.warn('[planner] layer control:', e); }
-    }
-    if (typeof MutationObserver === 'function') {
-      S.themeObs = new MutationObserver(function () { syncTiles(); });
-      S.themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    }
-    listen(window, 'mc-tile-provider-changed', function (e) {
-      var dark = isDark();
-      if (e && e.detail && e.detail.type && e.detail.type !== (dark ? 'dark' : 'light')) return;
-      syncTiles();
-    });
+    S.tiles = window.MC_attachAutoTiles(map, { controlPosition: 'topleft' });
 
     // Nodes sit in their own pane under the overlay pane, so legs always draw on top.
     map.createPane('mc-pl-nodes');
@@ -1262,6 +1230,13 @@
     if (ds.undo === 'chain') { undoClearChain(); return; }
     if (ds.clear === 'relay') { clearRelay(); return; }
     if (ds.pick) { togglePick(ds.pick); return; }
+    if (ds.copyCoords) {
+      var status = t.nextElementSibling;
+      window.copyToClipboard(ds.copyCoords, function () { status.textContent = 'Copied'; }, function () {
+        status.textContent = 'Copy failed. Select the coordinates to copy them manually.';
+      });
+      return;
+    }
     if (ds.opt) { selectRelayOption(ds.opt, { focus: true }); return; }
     if (ds.directProfile != null) { openDirectProfile(); return; }
   }
@@ -1967,12 +1942,10 @@
   }
 
   function normOption(o, kind) {
-    if (!o || typeof o !== 'object') return null;
-    var lat = Number(o.lat), lon = Number(o.lon);
-    if (!validLatLon(lat, lon)) return null;
+    if (!o || !validLatLon(o.lat, o.lon)) return null;
     return {
       kind: kind, pubkey: o.pubkey ? String(o.pubkey) : '', name: o.name ? String(o.name) : '',
-      lat: lat, lon: lon, elev_m: Number(o.elev_m), antenna_m: Number(o.antenna_m),
+      lat: Number(o.lat), lon: Number(o.lon), elev_m: Number(o.elev_m), antenna_m: Number(o.antenna_m),
       leg_a: o.leg_a || {}, leg_b: o.leg_b || {}, bottleneck_pct: Number(o.bottleneck_pct)
     };
   }
@@ -2206,7 +2179,7 @@
         map: S.map, layer: layer, panel: panel,
         cfg: S.rawCfg, params: params(), setParams: setParams,
         fetchJob: fetchJob, showProfiles: showProfiles, esc: esc,
-        nodes: S.rawNodes, fmtClearance: fmtClearance,
+        nodes: S.rawNodes, fmtClearance: fmtClearance, siteCoordinatesHtml: siteCoordinatesHtml,
         jobErrorText: jobErrorText, warningsHtml: warningsHtml,
         errorHtml: function (msg) { return errorHtml(msg, null); },
         progressHtml: function (state, frac) { return progressHtml(frac, JOB_STATES[state] || 'Working…'); }

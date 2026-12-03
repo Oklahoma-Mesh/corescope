@@ -16,8 +16,9 @@ type ListFilter struct {
 	Search          string // case-insensitive substring of name
 	FirstSeenBefore string // first_seen <= this
 	LastSeenAfter   string // last_seen > this
-	// RegionCodes keeps nodes that sent an advert heard by an observer in
-	// one of these IATA codes (upper-case, trimmed).
+	// RegionCodes keeps nodes that sent an advert received by an observer in
+	// one of these IATA codes (upper-case, trimmed). An observer's report of
+	// its own transmission (direction 'tx') is not a reception.
 	RegionCodes []string
 	// RegionPubkeys, when non-nil, keeps only these keys; empty matches none.
 	RegionPubkeys []string
@@ -56,6 +57,7 @@ func List(cols string, f ListFilter) (countSQL string, countArgs []interface{}, 
 			JOIN observations o ON o.transmission_id = t.id
 			JOIN observers obs ON obs.idx = o.observer_idx
 			WHERE t.payload_type = 4
+			AND o.direction IS DISTINCT FROM 'tx'
 			AND UPPER(TRIM(obs.iata)) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(f.RegionCodes)), ",")+`)
 		)`)
 		for _, c := range f.RegionCodes {

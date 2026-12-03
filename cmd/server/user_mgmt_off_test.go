@@ -65,7 +65,7 @@ func TestClientConfigAdvertisesUserManagement(t *testing.T) {
 	srv.auth = a
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/config/client", nil))
-	if !strings.Contains(w.Body.String(), `"userManagement":{"enabled":true,"companionLinking":true}`) {
+	if !strings.Contains(w.Body.String(), `"userManagement":{"enabled":true,"companionLinking":true,"repeaterTokens":true}`) {
 		t.Fatalf("client config = %s", w.Body.String())
 	}
 }

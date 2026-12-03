@@ -53,14 +53,17 @@ func NewWriter(db *sql.DB) (*Writer, error) {
 		return st
 	}
 	w.upsert = prep(`
-		INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, foreign_advert)
+		VALUES (?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (
+			SELECT 1 FROM inactive_nodes WHERE public_key = ? AND foreign_advert = 1
+		) THEN 1 ELSE 0 END)
 		ON CONFLICT(public_key) DO UPDATE SET
 			name = COALESCE(?, nodes.name),
 			role = COALESCE(?, nodes.role),
 			lat = COALESCE(?, nodes.lat),
 			lon = COALESCE(?, nodes.lon),
-			last_seen = ` + lastSeen)
+			last_seen = ` + lastSeen + `,
+			foreign_advert = CASE WHEN EXCLUDED.foreign_advert = 1 THEN 1 ELSE nodes.foreign_advert END`)
 	w.touch = prep(`UPDATE nodes SET last_seen = ? WHERE public_key = ? AND (last_seen IS NULL OR last_seen < ?)`)
 	w.advert = prep(`UPDATE nodes SET advert_count = advert_count + 1 WHERE public_key = ?`)
 	w.telemetry = prep(`UPDATE nodes SET
@@ -89,7 +92,7 @@ func (w *Writer) Close() error {
 // last_seen moves to max(min(stored, IngestNow), SeenAt).
 func (w *Writer) Upsert(u Upsert) error {
 	_, err := w.upsert.Exec(
-		u.PubKey, u.Name, u.Role, u.Lat, u.Lon, u.SeenAt, u.SeenAt,
+		u.PubKey, u.Name, u.Role, u.Lat, u.Lon, u.SeenAt, u.SeenAt, u.PubKey,
 		u.Name, u.Role, u.Lat, u.Lon, u.IngestNow, u.SeenAt)
 	return err
 }
@@ -182,6 +185,14 @@ func (w *Writer) MoveStale(cutoff string) (int64, error) {
 		return 0, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
+	// A node an older ingestor reactivated with foreign_advert = 0 keeps the
+	// archived flag: set it before the copy below replaces the archived row.
+	if _, err := tx.Exec(`UPDATE nodes SET foreign_advert = 1
+		WHERE last_seen < ? AND foreign_advert IS DISTINCT FROM 1 AND EXISTS (
+			SELECT 1 FROM inactive_nodes i WHERE i.public_key = nodes.public_key AND i.foreign_advert = 1
+		)`, cutoff); err != nil {
+		return 0, fmt.Errorf("restore archived foreign flag: %w", err)
+	}
 	if _, err := tx.Exec(copySQL, cutoff); err != nil {
 		return 0, fmt.Errorf("insert inactive: %w", err)
 	}

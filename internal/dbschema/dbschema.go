@@ -118,6 +118,9 @@ func AssertReady(ro *sql.DB) error {
 	// an explicit value; can_relay_seen=0 means leave the UI badge
 	// unset (unknown state).
 	mustCol("observers", "can_relay_seen")
+	// observations.observer_idx references observers.idx, the explicit key
+	// column of the Postgres schema.
+	mustCol("observers", "idx")
 
 	if len(missing) > 0 {
 		return fmt.Errorf("schema not migrated by ingestor; restart ingestor first. missing: %s",

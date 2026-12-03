@@ -104,7 +104,7 @@
       // Drop the tile-sync record before Leaflet tears the map down (#review:
       // the shared onChange prune cannot see an attached container).
       try { if (window.__mcNodeTileSyncUnregister) window.__mcNodeTileSyncUnregister(detailMap); } catch (_e) {}
-      detailMap.remove();
+      window.MC_safeRemoveMap(detailMap);
       detailMap = null;
     }
   }
@@ -119,7 +119,7 @@
 
   // #1470 followup, node-map light-tiles refactor: the node detail inset map
   // (and every page reusing this helper via window._applyTilesToNodeMap —
-  // node-reach-map.js, rx-coverage.js) resolves tiles through the shared
+  // node-reach-map.js, rx-coverage.js, home.js, analytics.js) resolves tiles through the shared
   // MC_resolveTile() registry resolver, so light mode honours the same
   // provider pick / operator lightDefault as the main map, carries the Carto
   // key even when /api/config/client lands after the map is created, and
@@ -170,16 +170,34 @@
     function makeApply(rec) {
       return function () {
         var r = resolve();
+        // Skip the rebuild (a visible tile flash) when nothing that shapes the
+        // basemap changed; the pane filter below is still re-applied.
+        var sig = [r.id, r.url, r.refUrl, r.format, r.invertFilter, r.maxZoom, r.maxNativeZoom,
+          Array.isArray(r.subdomains) ? r.subdomains.join('') : r.subdomains, r.attribution].join('\u0001');
+        if (rec.layer && rec.last === sig) {
+          try {
+            var keepPane = map.getPane && map.getPane('tilePane');
+            if (keepPane) keepPane.style.filter = r.invertFilter || '';
+          } catch (_e) {}
+          return rec.layer;
+        }
         if (rec.layer) { try { map.removeLayer(rec.layer); } catch (_e) {} rec.layer = null; }
-        if (rec.refLayer) { try { map.removeLayer(rec.refLayer); } catch (_e) {} rec.refLayer = null; }
+        rec.last = sig;
         try {
-          rec.layer = L.tileLayer(r.url, { maxZoom: r.maxZoom || 18, attribution: r.attribution || '© OpenStreetMap contributors' }).addTo(map);
-          // Esri 2-layer provider: labels come as a separate reference tileset
-          // stacked on the base layer.
-          if (r.refUrl) {
-            rec.refLayer = L.tileLayer(r.refUrl, { maxZoom: r.maxZoom || 18, attribution: r.attribution || '© OpenStreetMap contributors' }).addTo(map);
+          // Shared builder: one layer (a layerGroup when the provider has an
+          // Esri refUrl labels tileset). Plain L.tileLayer only when
+          // map-tile-providers.js failed to load.
+          if (typeof window.MC_buildTileLayer === 'function') {
+            rec.layer = window.MC_buildTileLayer(r, { raster: true }).addTo(map);
+          } else {
+            var topts = { maxZoom: r.maxZoom || 18, attribution: r.attribution || '© OpenStreetMap contributors' };
+            rec.layer = L.tileLayer(r.url, topts);
+            if (r.refUrl && typeof L.layerGroup === 'function') {
+              rec.layer = L.layerGroup([rec.layer, L.tileLayer(r.refUrl, topts)]);
+            }
+            rec.layer.addTo(map);
           }
-        } catch (_e) { return rec.layer; }
+        } catch (_e) { rec.last = null; return rec.layer; }
         // Apply the invert CSS filter to the tile pane when the provider needs
         // it (dark-inverted light styles like positron-dark / carto-voyager-dark).
         try {
@@ -193,7 +211,8 @@
     // Bounded registry (AGENTS.md rule 0): records are dropped (a) when a new
     // map registers and theirs is disconnected, and (b) explicitly via
     // window.__mcNodeTileSyncUnregister(map) from the destroy paths of every
-    // consumer — removeDetailMap (nodes.js), node-reach-map.js, rx-coverage.js.
+    // consumer — removeDetailMap (nodes.js), node-reach-map.js, rx-coverage.js,
+    // removeMiniMap (home.js), removeSubpathMap (analytics.js).
     // Explicit unregister covers maps whose container stays attached after
     // map.remove(), which the isConnected check cannot see.
     function pruneStaleRecords() {
@@ -206,7 +225,7 @@
       st.maps = kept;
     }
 
-    var rec = { map: map, layer: null, refLayer: null, apply: null };
+    var rec = { map: map, layer: null, last: null, apply: null };
     rec.apply = makeApply(rec);
     pruneStaleRecords();
     // Re-registering the same map (rx-coverage re-init) replaces its record
@@ -217,7 +236,6 @@
         if (st.maps[i].map === map) {
           var prev = st.maps.splice(i, 1)[0];
           if (prev.layer) { try { map.removeLayer(prev.layer); } catch (_e) {} }
-          if (prev.refLayer) { try { map.removeLayer(prev.refLayer); } catch (_e) {} }
           break;
         }
       }
@@ -242,7 +260,6 @@
         if (st.maps[i].map === m) {
           var gone = st.maps.splice(i, 1)[0];
           if (gone.layer) { try { m.removeLayer(gone.layer); } catch (_e) {} }
-          if (gone.refLayer) { try { m.removeLayer(gone.refLayer); } catch (_e) {} }
           break;
         }
       }
@@ -301,18 +318,18 @@
     history.replaceState(null, '', '#/nodes' + subpath + buildNodesQuery(activeTab, search));
   }
 
+  function effectiveLastHeardIso(n, stats) {
+    // Retain the health timestamp so status helpers use the same observations.
+    n._lastHeard = stats.lastHeard || n.last_seen;
+    const heardMs = window.getEffectiveHeardMs(n);
+    return isNaN(heardMs) ? null : new Date(heardMs).toISOString();
+  }
+
   function renderNodeTimestampHtml(isoString) {
     if (typeof renderTimestampHtml !== 'function') {
       return escapeHtml(typeof timeAgo === 'function' ? timeAgo(isoString) : '—');
     }
     return renderTimestampHtml(isoString);
-  }
-
-  function renderNodeTimestampText(isoString) {
-    if (typeof formatTimestamp !== 'function' || typeof getTimestampMode !== 'function') {
-      return typeof timeAgo === 'function' ? timeAgo(isoString) : '—';
-    }
-    return formatTimestamp(isoString, getTimestampMode());
   }
 
   /* === Shared helper functions for node detail rendering === */
@@ -351,6 +368,19 @@
       value += ` <span style="color:var(--text-muted);font-size:11px;margin-left:4px">(${formatNodeCount(n.relay_count_1h)} relays/hr, ${formatNodeCount(n.relay_count_24h)} relays/24h)</span>`;
     }
     return renderNodeMetric('Last Relayed', value, table, "Last time this node was attributed as a relay hop in a non-advert packet observed by the network. This includes 1-byte hops shared with other repeaters, so it does not decide Active/Stale: 'Last Heard' counts only packets that can be this node alone. The green actively relaying mark requires recent certain relay evidence, including forwarding another node's advert. No mark does not imply idle or offline.");
+  }
+
+  function renderNodePathLength(stats, table) {
+    const paths = stats.pathHops;
+    const median = paths && nodeMetricNumber(paths.median);
+    const p90 = paths && nodeMetricNumber(paths.p90);
+    if (median > 0 && p90 >= median) {
+      return renderNodeMetric('Observed path length (hops)', 'Median ' + median.toLocaleString() + ' · P90 ' + p90.toLocaleString(), table,
+        'Each transmission involving this node contributes its longest observed nonempty path. For an even sample the median averages the two middle lengths. At least 90% of these paths have P90 hops or fewer.');
+    }
+    const avg = nodeMetricNumber(stats.avgHops);
+    return avg > 0 ? renderNodeMetric('Avg Hops', avg.toLocaleString(), table,
+      'Rounded average length of the nonempty transmission paths observed for this node.') : '';
   }
 
   function renderTrafficShare(n, table) {
@@ -944,12 +974,7 @@
       const observers = h.observers || [];
       const relayObserverCount = Number(h.relayObserverCount) || 0;
       const recent = h.recentPackets || [];
-      // Attach health lastHeard for shared helpers. Displayed: the newest of
-      // it, the node's last_heard and last_seen (#2260); either fetch may be
-      // the fresher one.
-      n._lastHeard = stats.lastHeard || n.last_seen;
-      const effMs = window.getEffectiveHeardMs(n);
-      const lastHeard = isNaN(effMs) ? null : new Date(effMs).toISOString();
+      const lastHeard = effectiveLastHeardIso(n, stats);
       const si = getStatusInfo(n);
       const roleColor = si.roleColor;
       const statusLabel = si.statusLabel;
@@ -1015,7 +1040,7 @@
           <tr><td>First Seen</td><td>${renderNodeTimestampHtml(n.first_seen)}</td></tr>
           <tr><td>${renderPacketCountLabel('fullNodePacketCountHelp')}</td><td>${formatNodeCount(stats.totalTransmissions || stats.totalPackets || n.advert_count || 0)}${stats.totalObservations && stats.totalObservations !== (stats.totalTransmissions || stats.totalPackets) ? ' <span class="text-muted" style="font-size:0.85em">(seen ' + formatNodeCount(stats.totalObservations) + '×)</span>' : ''}</td></tr>
           <tr><td>Packets Today</td><td>${formatNodeCount(stats.packetsToday || 0)}</td></tr>
-          ${stats.avgHops ? `<tr><td>Avg Hops</td><td>${stats.avgHops}</td></tr>` : ''}
+          ${renderNodePathLength(stats, true)}
           ${hasLoc ? `<tr><td>Location</td><td>${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}</td></tr>` : ''}
           ${renderHashPrefix(n, true)}
           ${rfOn() ? `<tr><td title="LoRa radio settings this node last advertised to the MeshCore map">LoRa</td><td data-testid="node-detail-lora">${RfParams.detailHtml(rfFor(n), _rfParams.presets, Date.now(), rfDev(n))}</td></tr>` : ''}
@@ -1060,8 +1085,8 @@
         </div>
 
         ${observers.length || relayObserverCount ? `<div class="node-full-card" id="node-observers">
-          <h4 title="Observers that received this node's own transmission off the air. An observer that only saw traffic relayed through this node is counted separately below.">Heard By &mdash; direct (${observers.length} observer${observers.length === 1 ? '' : 's'})</h4>
-          ${observers.length ? '' : '<div class="text-muted" style="font-size:12px;padding:4px 0" title="Only flood-routed transmissions identify who was heard: a direct route removes the sender from the path before retransmitting (firmware Mesh.cpp, removeSelfFromPath), and an ambiguous relay hop is left unattributed rather than guessed. So an empty list is missing evidence, not proof of missing coverage.">No observation proves a direct reception here, which is not the same as being out of range.</div>'}
+          <h4 title="Observers that received this node's own transmission off the air. An observer that only saw traffic relayed through this node is counted separately below. A 1-byte path hop is never taken as proof of who transmitted, because an unknown node can share that byte.">Heard By &mdash; direct (${observers.length} observer${observers.length === 1 ? '' : 's'})</h4>
+          ${observers.length ? '' : '<div class="text-muted" style="font-size:12px;padding:4px 0" title="Only flood-routed transmissions identify who was heard: a direct route removes the sender from the path before retransmitting (firmware Mesh.cpp, removeSelfFromPath), and an ambiguous relay hop, or any 1-byte hop, is left unattributed rather than guessed: an unknown node can share that byte. So an empty list is missing evidence, not proof of missing coverage.">No observation proves a direct reception here, which is not the same as being out of range.</div>'}
           ${observers.length ? `<table class="data-table observer-sort-table" style="font-size:12px">
             <thead><tr>
               <th scope="col" data-sort-key="observer">Observer</th>
@@ -2041,7 +2066,8 @@
         const name = n.name || n.advert_name;
         if (titleEl) titleEl.textContent = name || (n.public_key ? n.public_key.slice(0, 10) : 'Node');
         var role = (n.role || '').toString();
-        var lastHeard = n.last_heard || n.last_seen;
+        const stats = data?.healthData?.stats || {};
+        const lastHeard = effectiveLastHeardIso(n, stats);
         so.innerHTML =
           '<dl style="margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:13px">' +
             '<dt>Name</dt><dd>' + escapeHtml(name || '—') + '</dd>' +
@@ -2095,11 +2121,7 @@
     const hasLoc = n.lat != null && n.lon != null;
     const nodeUrl = location.origin + '/#/nodes/' + encodeURIComponent(n.public_key);
 
-    // Status calculation via shared helper. Displayed: the newest of the
-    // health lastHeard, the node's last_heard and last_seen (#2260).
-    n._lastHeard = stats.lastHeard || n.last_seen;
-    const effMs = window.getEffectiveHeardMs(n);
-    const lastHeard = isNaN(effMs) ? null : new Date(effMs).toISOString();
+    const lastHeard = effectiveLastHeardIso(n, stats);
     const si = getStatusInfo(n);
     const roleColor = si.roleColor;
     const totalPackets = stats.totalTransmissions || stats.totalPackets || n.advert_count || 0;
@@ -2139,7 +2161,7 @@
             <dt>First Seen</dt><dd>${renderNodeTimestampHtml(n.first_seen)}</dd>
             <dt>${renderPacketCountLabel('nodePacketCountHelp')}</dt><dd>${formatNodeCount(totalPackets)}</dd>
             <dt>Packets Today</dt><dd>${formatNodeCount(stats.packetsToday || 0)}</dd>
-            ${stats.avgHops ? `<dt>Avg Hops</dt><dd>${stats.avgHops}</dd>` : ''}
+            ${renderNodePathLength(stats)}
             ${hasLoc ? `<dt>Location</dt><dd>${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}</dd>` : ''}
             ${renderHashPrefix(n)}
             ${rfOn() ? `<dt title="LoRa radio settings this node last advertised to the MeshCore map">LoRa</dt><dd data-testid="node-detail-lora">${RfParams.detailHtml(rfFor(n), _rfParams.presets, Date.now(), rfDev(n))}</dd>` : ''}
@@ -2178,8 +2200,8 @@
         </div>
 
         ${observers.length || relayObserverCount ? `<div class="node-detail-section">
-          <h4 title="Observers that received this node's own transmission off the air.">Heard By &mdash; direct (${observers.length} observer${observers.length === 1 ? '' : 's'})</h4>
-          ${observers.length ? '' : '<div class="text-muted" style="font-size:12px;padding:4px 0" title="Only flood-routed transmissions identify who was heard: a direct route removes the sender from the path before retransmitting (firmware Mesh.cpp, removeSelfFromPath), and an ambiguous relay hop is left unattributed rather than guessed. So an empty list is missing evidence, not proof of missing coverage.">No observation proves a direct reception here, which is not the same as being out of range.</div>'}
+          <h4 title="Observers that received this node's own transmission off the air. A 1-byte path hop is never taken as proof of who transmitted, because an unknown node can share that byte.">Heard By &mdash; direct (${observers.length} observer${observers.length === 1 ? '' : 's'})</h4>
+          ${observers.length ? '' : '<div class="text-muted" style="font-size:12px;padding:4px 0" title="Only flood-routed transmissions identify who was heard: a direct route removes the sender from the path before retransmitting (firmware Mesh.cpp, removeSelfFromPath), and an ambiguous relay hop, or any 1-byte hop, is left unattributed rather than guessed: an unknown node can share that byte. So an empty list is missing evidence, not proof of missing coverage.">No observation proves a direct reception here, which is not the same as being out of range.</div>'}
           <div class="observer-list">
             ${observers.map(o => {
               const stats = [`${formatNodeCount(o.packetCount)} pkts`];
@@ -2363,7 +2385,6 @@
   };
   window._nodesSyncClaimedToFavorites = syncClaimedToFavorites;
   window._nodesRenderNodeTimestampHtml = renderNodeTimestampHtml;
-  window._nodesRenderNodeTimestampText = renderNodeTimestampText;
   window._nodesGetStatusInfo = getStatusInfo;
   window._nodesGetStatusTooltip = getStatusTooltip;
 

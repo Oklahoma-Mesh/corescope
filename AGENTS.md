@@ -53,7 +53,7 @@ test-fixtures/     — E2E fixture data as SQL (e2e-fixture.sql, e2e-freshen.sql
 scripts/           — Tooling (E2E database, coverage collector, frontend instrumentation, lint helpers;
                      static/build.sh packages the UI for a static host or the web container)
 Dockerfile         — Distroless image with all four binaries + public/; the server is the default command
-.forgejo/workflows/build.yml — CI: builds the image on pull requests, pushes it on main
+.github/workflows/build.yml — CI: Go and frontend suites, image build; pushes the image on dev and main
 ```
 
 ### Data Flow
@@ -188,7 +188,7 @@ Multiple agents work in parallel. The main clone must stay on `main` and never b
 
 **Implementation agents** must create a dedicated worktree before making any changes:
 ```bash
-git worktree add _wt-<branch-name> -b <branch-name> origin/main
+git worktree add _wt-<branch-name> -b <branch-name> origin/dev
 cd _wt-<branch-name>
 # ... do all work here ...
 ```
@@ -198,7 +198,7 @@ After PR is merged, clean up: `git worktree remove _wt-<branch-name>`
 ```bash
 git fetch origin <branch>
 git show origin/<branch>:<path/to/file>      # read a specific file
-git diff origin/main..origin/<branch>         # see the full diff
+git diff origin/dev..origin/<branch>         # see the full diff
 ```
 The working tree may have a different branch checked out. Reading it will give you wrong code.
 
@@ -323,7 +323,7 @@ BASE_URL=http://localhost:13581 node tests/e2e/test-e2e-playwright.js
 
 ### Testing infrastructure
 - **Frontend coverage**: `scripts/instrument-frontend.sh` instruments `public/*.js` with Istanbul → Playwright exercises them → `window.__coverage__` is extracted (`scripts/collect-frontend-coverage.js`) → nyc reports. Instrumented files are generated fresh, never checked in.
-- **CI** (`.forgejo/workflows/build.yml`) only builds the image (and pushes it on `main`). The test suites run locally before every push to `main` (the Go and E2E suites need Postgres): CI does not catch a failing test, you do.
+- **CI** (`.github/workflows/build.yml`) runs the Go suites against a Postgres service container and the frontend unit suites, then builds the image (and pushes it on `dev` and `main`). Work lands on `dev` through a pull request from a feature branch; `main` is production and only takes merges from `dev`. The Playwright E2E suite is not in CI: run it locally for UI changes.
 
 Tests that need live mesh data can read a public CoreScope instance (upstream's `https://analyzer.00id.net` serves all read endpoints without auth). Never write to one.
 
@@ -338,16 +338,17 @@ Tests that need live mesh data can read a public CoreScope instance (upstream's 
 
 These aren't optional. Every change must follow these principles.
 
-### DRY — Don't Repeat Yourself
-If the same logic exists in two places, it MUST be extracted into a shared function. We had **5 separate implementations** of hash prefix disambiguation across the codebase — that's a maintenance nightmare and a bug factory. One implementation, imported everywhere.
+### Reuse
+- **Search before writing.** `grep -rn` in `public/`, `cmd/` and `internal/` for an existing implementation first. The codebase once had 5 separate implementations of hash prefix disambiguation, a maintenance nightmare and a bug factory.
+- **One implementation, imported everywhere.** Logic needed in two places goes into a shared module: frontend `roles.js` and `hop-resolver.js`, Go code in `internal/`. If no shared module exists yet, create one. Never copy-paste between files.
+- **Parameterize, don't fork.** If two callers need slightly different behavior, add a parameter or an options object to the shared function, not `if (caller === 'live')` branches inside it.
+- **Every file follows the same patterns.** No file is someone else's problem. A page that drifts from the shared modules (`live.js` with its own reimplementation of everything) gets brought back in line.
 
 **Before writing new code, search the codebase for existing implementations.** `grep -rn 'functionName\|pattern' public/ cmd/ internal/` takes 2 seconds and prevents duplication.
 
-### SOLID Principles
-- **Single Responsibility**: Each function does ONE thing. A 200-line function that fetches, transforms, renders, and caches is wrong. Split it.
-- **Open/Closed**: Add behavior by extending, not modifying. Use callbacks, options objects, or configuration — not `if (caller === 'live')` branches inside shared code.
-- **Dependency Injection**: Functions should accept their dependencies as parameters, not reach into globals. `resolveHops(hops, nodeList)` — not `resolveHops(hops)` where it secretly reads `window.allNodes`. This makes functions testable in isolation.
-- **Interface Segregation**: Don't force callers to depend on things they don't need. If a function returns 20 fields but the caller uses 3, consider a simpler return shape or let the caller pick.
+### Tests
+- **Test first.** Red (failing test), green (make it pass), refactor. Every bug fix starts with a test that reproduces the bug, so it stays fixed.
+- **Test the real code, not copies.** Require the actual module. If it is not importable (IIFE, browser-only), refactor it so it is, or use `vm.createContext` as `tests/unit/test-frontend-helpers.js` does.
 
 ### Code Reuse
 - **Shared helpers go in shared files.** Frontend: `roles.js`, `hop-resolver.js`. Backend: `internal/*` packages shared by the binaries (e.g. `internal/packetpath`, `internal/channel`, `internal/store/*`).
@@ -397,7 +398,7 @@ The simplest solution that works is the correct one. Complexity is a bug. Before
 If the answer to any of these is yes, simplify.
 
 ### Pair Programming (Human + AI Model)
-For this project, pair programming means: **subagent writes the code → parent agent reviews and tests locally → THEN pushes to main.** The subagent is the "driver," the parent is the "navigator."
+For this project, pair programming means: **subagent writes the code → parent agent reviews and tests locally → THEN opens the pull request into `dev`.** The subagent is the "driver," the parent is the "navigator."
 
 **What this means in practice:**
 - Subagent output is NEVER pushed directly without review

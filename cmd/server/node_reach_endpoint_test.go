@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/meshcore-analyzer/dbschema"
 )
 
 func serveReach(srv *Server, path string) *httptest.ResponseRecorder {
@@ -69,7 +72,7 @@ func newReachIntegrationDB(t *testing.T, obsPath string) (*DB, string) {
 		{node, []interface{}{a, "A", 51.0, 5.5, 1}},
 		{node, []interface{}{b, "B", 51.1, 5.6, 1}},
 		{`INSERT INTO observers (id, idx) VALUES ('OBS1', 1)`, nil},
-		{`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type) VALUES (1, '', 'reach-1', '', '', 5)`, nil},
+		{`INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type, route_type) VALUES (1, '', 'reach-1', '', '', 5, 1)`, nil},
 		{`INSERT INTO observations (id, transmission_id, observer_idx, snr, path_json, timestamp) VALUES (1,1,1,-7.0,?,?)`, []interface{}{obsPath, now}},
 	}
 	for _, in := range ins {
@@ -78,6 +81,71 @@ func newReachIntegrationDB(t *testing.T, obsPath string) (*DB, string) {
 		}
 	}
 	return db, n
+}
+
+func TestNodeReach_ExcludesTXObservations(t *testing.T) {
+	db, n := newReachIntegrationDB(t, `["AABB","01FA"]`)
+	defer db.conn.Close()
+	// Transmission 1 was both sent by OBS1 and received by OBS2. Transmission 2
+	// was only sent by OBS2. The other two current reports have legacy directions.
+	mustExecDB(t, db, `UPDATE observations SET direction = 'tx' WHERE id = 1;
+		INSERT INTO observers (id, idx) VALUES ('OBS2', 2);
+		INSERT INTO transmissions (id, raw_hex, hash, first_seen, from_pubkey, payload_type, route_type) VALUES
+			(2,'','reach-2','','',5,1),(3,'','reach-3','','',5,1),(4,'','reach-4','','',5,1),(5,'','reach-5','','',5,1);
+		INSERT INTO observations (id, transmission_id, observer_idx, direction, snr, path_json, timestamp) VALUES
+			(2,2,2,'tx',20,'["CCDD","01FA"]',extract(epoch FROM now())::bigint),
+			(3,1,2,'rx',-6,'["AABB","01FA"]',extract(epoch FROM now())::bigint),
+			(4,3,2,NULL,-2,'["AABB","01FA"]',extract(epoch FROM now())::bigint),
+			(5,4,2,'',-4,'["AABB","01FA"]',extract(epoch FROM now())::bigint),
+			(6,5,2,'rx',12,'["CCDD","01FA"]',extract(epoch FROM now())::bigint-2*86400)`)
+	// Both TX rows precede the three eligible observations. They must not use
+	// up slots in the SQL result before directional attribution.
+	defer func(orig int) { reachScanRowLimit = orig }(reachScanRowLimit)
+	reachScanRowLimit = 4
+
+	for _, mode := range []string{"path_json", "hop_index"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &Config{}
+			srv := &Server{store: newTestStoreWithDB(t, db, cfg), db: db, cfg: cfg, perfStats: NewPerfStats()}
+			if mode == "hop_index" {
+				if err := dbschema.EnsureObservationHopsSchema(db.conn, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dbschema.IndexObservationHops(db.conn, 0, math.MaxInt64); err != nil {
+					t.Fatal(err)
+				}
+				mustExecDB(t, db, `UPDATE observation_hops_coverage SET since = 0`)
+				// A broken indexed query would otherwise fall back to path_json.
+				rows, err := srv.scanReachRowsIndexed(t.Context(), map[string]bool{"01FA": true}, time.Now().Add(-24*time.Hour).Unix())
+				if err != nil || len(rows) != 3 {
+					t.Errorf("indexed scan returned %d rows, err=%v; want 3 eligible rows", len(rows), err)
+				}
+			}
+			rr := serveReach(srv, "/api/nodes/"+n+"/reach?days=1")
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status=%d, body=%s", rr.Code, rr.Body)
+			}
+			var resp NodeReachResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Importance.RelayObservations != 3 {
+				t.Errorf("relay observations=%d, want 3", resp.Importance.RelayObservations)
+			}
+			links := make(map[string][2]int)
+			for _, link := range resp.Links {
+				links[link.Pubkey] = [2]int{link.WeHear, link.TheyHear}
+			}
+			want := map[string][2]int{pk64("aabb"): {3, 0}, "obs2": {0, 3}}
+			if !maps.Equal(links, want) {
+				t.Errorf("directional links=%v, want %v", links, want)
+			}
+			obs := resp.DirectObservers
+			if len(obs) != 1 || obs[0].Pubkey != "obs2" || obs[0].Count != 3 || obs[0].AvgSNR == nil || *obs[0].AvgSNR != -4 {
+				t.Errorf("direct observers=%+v, want only OBS2 with count 3 and average SNR -4", obs)
+			}
+		})
+	}
 }
 
 func TestClampDays(t *testing.T) {
@@ -164,7 +232,7 @@ func TestNodeReach_AttributionAndCacheHit(t *testing.T) {
 
 	// Cache hit: the key (now generation-suffixed, #1629) must be populated
 	// and a second request must 200.
-	wantKey := n + "|30|g" + strconv.FormatUint(srv.cfg.BlacklistGeneration(), 10)
+	wantKey := n + "|30|g" + strconv.FormatUint(srv.cfg.BlacklistGeneration(), 10) + "|v" + srv.nodeVisibilityGen()
 	if _, ok := srv.reachCacheGet(wantKey); !ok {
 		t.Fatalf("expected reach response to be cached under %q", wantKey)
 	}

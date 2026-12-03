@@ -327,7 +327,8 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// the ingestor now. Per #1560: use the context-aware resolver so
 	// 1-byte prefix collisions are disambiguated via NeighborGraph
 	// adjacency (anchored on from_pubkey for ADVERTs, previous hop
-	// otherwise). Empty resolved JSON → NULL via nilIfEmpty.
+	// otherwise). A TRACE route may revisit a node (#2520). Empty resolved
+	// JSON → NULL via nilIfEmpty.
 	hops := parsePathArray(data.PathJSON)
 	prefixIdx := s.prefixIdx.load()
 	resolved := resolvePathWithContext(
@@ -335,6 +336,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		strings.ToLower(data.FromPubkey),
 		s.neighborGraph.load(),
 		prefixIdx,
+		packetpath.PathMayRevisit(byte(data.PayloadType)),
 	)
 	resolvedJSON := marshalResolvedPath(resolved)
 
@@ -803,10 +805,7 @@ func (s *Store) LogStats() {
 // bytes being SNR, so neither proves a hop transmitted. Same rule as the
 // server's certain liveness (cmd/server/certain_heard.go relayHopHexLen).
 func pathHopsTransmitted(data *PacketData) bool {
-	if !packetpath.PathBytesAreHops(byte(data.PayloadType)) {
-		return false
-	}
-	return data.RouteType == packetpath.RouteFlood || data.RouteType == packetpath.RouteTransportFlood
+	return packetpath.PathHopsTransmitted(data.RouteType, byte(data.PayloadType))
 }
 
 // touchRelayNodesLocked refreshes nodes.last_seen for nodes observed as

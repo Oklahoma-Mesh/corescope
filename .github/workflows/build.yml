@@ -1,0 +1,98 @@
+# CI for the Oklahoma Mesh fork of CoreScope (Postgres only).
+#  - Pull requests: the Go suites against Postgres, the frontend unit suites, and an image build.
+#    Nothing is pushed.
+# Branches: work happens on feature branches and merges into `dev` by pull request; `dev` merges into
+# `main` once the change has run on the dev site.
+#  - Push to dev:  the same, then ghcr.io/<owner>/<repo>:dev-<sha7>-<UTC ts>. The dev site follows dev.
+#  - Push to main: the same, tagged main-<sha7>-<UTC ts>. The production site follows main.
+# The image is only pushed when both test jobs pass.
+name: build
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: corescope
+          POSTGRES_PASSWORD: corescope-ci   # throwaway database inside this job
+          POSTGRES_DB: corescope_test
+          # The suites need byte-order text comparison, as on the production database.
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U corescope -d corescope_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CORESCOPE_TEST_PG_DSN: postgres://corescope:corescope-ci@localhost:5432/corescope_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: '**/go.sum'
+      - name: go vet (every module)
+        run: CGO_ENABLED=0 bash scripts/allmod.sh vet ./...
+      - name: go test (every module)
+        run: bash scripts/allmod.sh test -count=1 -timeout 40m ./...
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Frontend unit suites
+        run: sh test-all.sh
+
+  image:
+    needs: [go, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version names the upstream point the fork is built on (UPSTREAM_VERSION:
+      # "<upstream tag>+<commits after it>", rewritten by every upstream sync), then the fork commit.
+      - name: Build image
+        run: |
+          UP=$(tr -d '[:space:]' < UPSTREAM_VERSION 2>/dev/null || true)
+          DOCKER_BUILDKIT=1 docker build --pull \
+            --build-arg APP_VERSION="${UP:+$UP-}fork.${GITHUB_SHA::7}" \
+            --build-arg GIT_COMMIT="${GITHUB_SHA}" \
+            --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t corescope:ci .
+
+      - name: Push image (dev and main only)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TAG="${GITHUB_REF_NAME}-${GITHUB_SHA::7}-$(date -u +%Y%m%d%H%M%S)"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag corescope:ci "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          docker logout ghcr.io
+          echo "pushed $IMAGE:$TAG"

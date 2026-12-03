@@ -14,8 +14,9 @@
 #   make web API_BASE=… AUTH=…    # the UI alone, for a static host, into dist/web
 
 GO                ?= $(shell command -v go)
-GIT_VERSION       ?= $(shell git describe --tags --match "v*" 2>/dev/null || echo unknown)
-GIT_COMMIT        ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+GIT_COMMIT        ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+# Same shape as CI (.github/workflows/build.yml): the upstream point the fork is built on, then the fork commit.
+GIT_VERSION       ?= $(shell tr -d '[:space:]' < UPSTREAM_VERSION 2>/dev/null || echo unknown)-fork.$(GIT_COMMIT)
 BUILD_TIME        ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
 GOENV_GOOS        := $(shell $(GO) env GOOS)

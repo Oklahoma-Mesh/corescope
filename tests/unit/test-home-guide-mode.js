@@ -38,7 +38,7 @@ function load(storedLevel, homeCfg) {
   };
   vm.createContext(ctx);
   vm.runInContext(code, ctx, { filename: 'home.js' });
-  const container = { innerHTML: '', querySelectorAll: () => [] };
+  const container = { innerHTML: '', querySelectorAll: () => [], querySelector: () => null };
   return { page: pages.home, container, store };
 }
 

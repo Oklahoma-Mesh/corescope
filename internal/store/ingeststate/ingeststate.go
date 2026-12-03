@@ -1,6 +1,7 @@
 // Package ingeststate owns the ingestor's own bookkeeping tables: the
 // scope-match tally (scope_match_totals), the key backfill's progress
-// (key_backfill_state, key_backfill_done) and the migration records
+// (key_backfill_state, key_backfill_done), the catalogue key tier's evidence
+// (catalog_keys, #2107) and the migration records
 // (_migrations, _async_migrations). Nothing else reads them; the server never
 // does. Their statements are plain SQL except the two below.
 package ingeststate
@@ -42,6 +43,19 @@ CREATE TABLE IF NOT EXISTS key_backfill_done (
 	key_fp  TEXT NOT NULL,
 	done_at BIGINT NOT NULL DEFAULT (extract(epoch FROM now())::bigint),
 	PRIMARY KEY (kind, key_fp)
+);
+CREATE TABLE IF NOT EXISTS catalog_keys (
+	kind       TEXT NOT NULL CHECK (kind IN ('channel', 'region')),
+	name       TEXT NOT NULL,
+	key_hex    TEXT NOT NULL,
+	status     TEXT NOT NULL CHECK (status IN ('proposed', 'promoted', 'rejected')),
+	hits       BIGINT NOT NULL DEFAULT 0,
+	threshold  BIGINT NOT NULL DEFAULT 0,
+	window_n   BIGINT NOT NULL DEFAULT 0,
+	candidates BIGINT NOT NULL DEFAULT 0,
+	first_seen BIGINT NOT NULL DEFAULT (extract(epoch FROM now())::bigint),
+	updated_at BIGINT NOT NULL DEFAULT (extract(epoch FROM now())::bigint),
+	PRIMARY KEY (kind, name)
 );
 CREATE TABLE IF NOT EXISTS _migrations (
 	name TEXT PRIMARY KEY

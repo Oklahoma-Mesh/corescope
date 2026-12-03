@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync"
 	"testing"
@@ -89,6 +90,7 @@ func newTestAuthService(t *testing.T, adminEmails ...string) (*authService, *mai
 		adminEmails: map[string]bool{},
 		sessionTTL:  30 * 24 * time.Hour, provider: "fake",
 		fromEmail: "noreply@example.org", fromName: "CoreScope", webhookSecret: testHook,
+		relayStateBase: filepath.Join(t.TempDir(), "users"),
 	}
 	set.baseURL, _ = url.Parse(testBase)
 	set.secureCookie = true

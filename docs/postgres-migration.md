@@ -380,9 +380,16 @@ computed in memory. A generated location column with a spatial index can be
 added there if that table ever grows large.
 
 **Upstream sync** (2026-10-22): manual and as needed, nothing automated or
-scheduled. The fork's `main` follows upstream `master`; merge upstream in
+scheduled. The fork's `dev` follows upstream `master`; merge upstream in
 when a fix or feature is wanted, then rerun the full suites and the
 conformance and rehearsal tests before pushing.
+
+Every sync also rewrites `UPSTREAM_VERSION` at the repository root to the
+merged upstream commit, as `git describe --tags --match 'v*'` names it with
+the count joined by a plus sign (`v3.19.0-44-g144937cd` becomes `v3.19.0+44`:
+upstream release v3.19.0 plus 44 commits). The build stamps the server with
+that and the fork's own commit, so the site reports
+`v3.19.0+44-fork.<fork commit>`.
 
 *First sync (2026-10-22, 8 upstream commits, 4 conflicts):* every upstream
 change that brings SQL needs the same review a slice gets. This one brought
@@ -475,6 +482,53 @@ and merges as is. What needed porting:
   `docker-compose.split.yml` and `make dev-split` (they run the SQLite
   `migrate` binary), and `cmd/topostgres` still reads a `users.db` at version
   6 or 8 only.
+
+*v3.19.0+44 (2026-12-01, upstream `144937cd`, 62 commits, 68 conflicts):* the
+map tile providers, ducting overlay, neighbour ranking, SMTP mail and the
+frontend fixes bring no SQL and merge as is. What needed porting:
+- Upstream gave `observers` an explicit `idx` key through a SQLite table
+  rebuild (#2407, #2445). The Postgres schema has had that column since D9, so
+  the rebuild (`internal/dbschema/observers_idx*.go`) and its tests stay out;
+  `AssertReady` requires `observers.idx` as a plain column. Most of the 68
+  conflicts were this change touching test fixtures the fork had already
+  rewritten.
+- Three account schema versions (10 to 12) in `internal/users/postgres.go`:
+  the `repeater_info` revision, the push relay tables and the Pushover tables.
+  Upstream's five triggers are row-level plpgsql triggers here. Queries that
+  needed a change: `instr` is `strpos`, a `DO UPDATE ... WHERE` names its
+  table, the `VALUES` list of `queuePushEvents` casts its parameters, and
+  `SetPushoverEnabled` passes 0 or 1.
+- The catalogue key tier (#2366): `catalog_keys` is created with the
+  ingestor's other bookkeeping tables (`internal/store/ingeststate`).
+- "Received, not sent" (#2452, #2486, #2491, #2497): SQLite's
+  `direction IS NOT 'tx'` is `IS DISTINCT FROM 'tx'`, in the reach scans, the
+  observer comparison and the node list's region filter
+  (`internal/store/nodestore`).
+- Archived foreign-advert flags (#2498): the node upsert and `MoveStale` in
+  `internal/store/nodestore` carry upstream's two statements.
+- The poller keeps the fork's `poll` method and passes the hub's client count
+  down, so nothing is formatted for an empty hub (#2511).
+- The push relay keeps its credential and lifecycle files next to `users.db`
+  upstream. There is no such file here: `CORESCOPE_PUSH_RELAY_STATE` names the
+  path prefix, and without it they go to the temp directory, where an
+  enrollment does not survive a new container. Set it to a mounted path before
+  using the relay.
+- New tests are ported to the Postgres helpers. The observer-comparison cache
+  test is not: it counts scans through a function registered on the SQLite
+  driver.
+- Not taken: the users.db backup route and snapshots (#2463's
+  `/api/admin/users-backup`; the accounts are in Postgres and backed up with
+  it), and the UPDATE-before-INSERT observer upsert, which exists to spare
+  SQLite's `sqlite_sequence` page.
+
+*v3.19.0+50 (2026-12-02, upstream `2df9ac7a`, 6 commits, 4 conflicts):* the
+four conflicts were files the fork has deleted (`CHANGELOG.md`, upstream's
+deploy workflow, `cmd/server/backup.go` and the release-routing test) and
+stay deleted. The code merged without changes; its SQL (the start id and
+cap edge of the memory-capped startup load) is portable as written. Three
+new tests were moved to the Postgres test helpers
+(`chunked_load_newest_2501_test.go`, `trace_revisit_test.go`,
+`internal_error_test.go`, which now looks for Postgres's "does not exist").
 
 ## Data migration
 
