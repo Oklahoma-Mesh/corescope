@@ -342,20 +342,45 @@ test('Version card is absent when both version and commit are "unknown"', async 
 
 // --- renderVersionCard unit tests (direct helper) ---
 
-test('renderVersionCard: shows the version tag and short commit as plain text', () => {
+test('renderVersionCard: a plain version stays text, its commit links to the fork', () => {
   const sb = loadPerf();
   const card = sb.ctx.renderVersionCard({ version: '3.8.2', commit: 'deadbeef1234' });
   assert.ok(card.includes('v3.8.2'), 'version tag shown');
-  assert.ok(card.includes('deadbee') && !card.includes('deadbeef1'), 'commit shortened to 7');
-  assert.ok(!card.includes('href='), "no links: the fork's tags and commits are not upstream");
+  assert.ok(!card.includes('releases/tag'), 'no release link: the fork has no tags of its own');
+  assert.ok(card.includes('<a href="https://github.com/Oklahoma-Mesh/corescope/commit/deadbeef1234" target="_blank" rel="noopener">deadbee</a>'),
+    'commit shortened to 7 and linked to the fork: ' + card);
+});
+
+test('renderVersionCard: a fork version links its upstream part upstream and its commit to the fork', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderVersionCard({ version: 'v3.19.0+50-fork.3acabf4', commit: '3acabf4e00112233' });
+  assert.ok(card.includes('<a href="https://github.com/Kpa-clawbot/CoreScope/releases/tag/v3.19.0" target="_blank" rel="noopener">v3.19.0+50</a>'),
+    'upstream part links to the upstream release it counts from: ' + card);
+  assert.ok(card.includes('<a href="https://github.com/Oklahoma-Mesh/corescope/commit/3acabf4e00112233" target="_blank" rel="noopener">3acabf4</a>'),
+    'fork commit links to the fork, by the full hash: ' + card);
+  assert.strictEqual(card.replace(/<[^>]+>/g, '').indexOf('v3.19.0+50-fork.3acabf4'), 0, 'reads as the whole version: ' + card);
+});
+
+test('renderVersionCard: a fork version on the release itself (no +N) still links both parts', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderVersionCard({ version: 'v3.20.0-fork.abcdef1', commit: 'unknown' });
+  assert.ok(card.includes('/releases/tag/v3.20.0"'), 'release link: ' + card);
+  assert.ok(card.includes('/commit/abcdef1"'), 'falls back to the short hash from the version: ' + card);
+});
+
+test('renderVersionCard: escapes a version that is not in a known form and does not link it', () => {
+  const sb = loadPerf();
+  const card = sb.ctx.renderVersionCard({ version: 'v1"><img src=x>-fork.zzz', commit: 'unknown' });
+  assert.ok(!card.includes('<img') && !card.includes('href='), 'escaped, unlinked: ' + card);
 });
 
 test('renderVersionCard: does not repeat a commit the version already names', () => {
   const sb = loadPerf();
   const card = sb.ctx.renderVersionCard({ version: 'v3.19.0+44-fork.f80dc30', commit: 'f80dc303aaaa' });
-  assert.ok(card.includes('v3.19.0+44-fork.f80dc30'), 'version shown whole');
-  assert.strictEqual(card.split('f80dc30').length - 1, 1, 'commit shown once');
-  assert.ok(!card.includes(' · '), 'no separator left behind');
+  const text = card.replace(/<[^>]+>/g, '');
+  assert.ok(text.includes('v3.19.0+44-fork.f80dc30'), 'version shown whole');
+  assert.strictEqual(text.split('f80dc30').length - 1, 1, 'commit shown once');
+  assert.ok(!text.includes(' · '), 'no separator left behind');
 });
 
 test('renderVersionCard: returns empty string for null health', () => {

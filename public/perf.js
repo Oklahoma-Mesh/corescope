@@ -172,6 +172,13 @@ function renderGCPauseCard(gr) {
   return '<div class="perf-card" title="' + perfEsc(title) + '"><div class="perf-num">' + perfMs(gr.windowPauseMs) + '</div><div class="perf-label">' + perfEsc(label) + '</div></div>';
 }
 
+var PERF_UPSTREAM_REPO = 'https://github.com/Kpa-clawbot/CoreScope';
+var PERF_FORK_REPO = 'https://github.com/Oklahoma-Mesh/corescope';
+
+function perfVersionLink(href, text) {
+  return '<a href="' + perfEsc(href) + '" target="_blank" rel="noopener">' + perfEsc(text) + '</a>';
+}
+
 function renderVersionCard(health) {
   if (!health || (!health.version && !health.commit)) return '';
   var ver = health.version && health.version !== 'unknown' ? health.version : null;
@@ -179,10 +186,19 @@ function renderVersionCard(health) {
   if (!ver && !sha) return '';
   var vTag = ver ? (ver.charAt(0) === 'v' ? ver : 'v' + ver) : null;
   var parts = [];
-  // Plain text: this fork's tags and commits are not in the upstream repository.
-  if (vTag) parts.push(perfEsc(vTag));
-  // The fork's version already ends in its commit (v3.19.0+44-fork.f80dc30).
-  if (sha && !(vTag && vTag.indexOf(sha.slice(0, 7)) !== -1)) parts.push(perfEsc(sha.slice(0, 7)));
+  // A fork version (v3.19.0+50-fork.3acabf4) names two things: the upstream
+  // release it counts commits from, and the fork commit that was built.
+  var fork = vTag ? /^(v\d+\.\d+\.\d+)(\+\d+)?-fork\.([0-9a-f]{7,40})$/.exec(vTag) : null;
+  if (fork) {
+    var full = sha && /^[0-9a-f]+$/.test(sha) && sha.indexOf(fork[3]) === 0 ? sha : fork[3];
+    parts.push(perfVersionLink(PERF_UPSTREAM_REPO + '/releases/tag/' + fork[1], fork[1] + (fork[2] || '')) +
+      '-fork.' + perfVersionLink(PERF_FORK_REPO + '/commit/' + full, fork[3]));
+  } else {
+    // Plain text: the fork has no release tags of its own.
+    if (vTag) parts.push(perfEsc(vTag));
+    if (sha && /^[0-9a-f]+$/.test(sha)) parts.push(perfVersionLink(PERF_FORK_REPO + '/commit/' + sha, sha.slice(0, 7)));
+    else if (sha) parts.push(perfEsc(sha.slice(0, 7)));
+  }
   return '<div class="perf-card"><div class="perf-num perf-num--small">' + parts.join(' · ') + '</div><div class="perf-label">Version</div></div>';
 }
 
