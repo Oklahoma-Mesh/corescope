@@ -15,7 +15,7 @@
 
 GO                ?= $(shell command -v go)
 GIT_COMMIT        ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-# Same shape as CI (.forgejo/workflows/build.yml): the upstream point the fork is built on, then the fork commit.
+# Same shape as CI (.github/workflows/build.yml): the upstream point the fork is built on, then the fork commit.
 GIT_VERSION       ?= $(shell tr -d '[:space:]' < UPSTREAM_VERSION 2>/dev/null || echo unknown)-fork.$(GIT_COMMIT)
 BUILD_TIME        ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 

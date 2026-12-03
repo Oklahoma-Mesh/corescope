@@ -65,8 +65,8 @@ values make the garbage collector spin.
 ## The image
 
 Built from the repository's `Dockerfile` (`make docker-build`, or the
-Forgejo workflow `.forgejo/workflows/build.yml`, which builds on every pull
-request and pushes on `main`). It is `distroless/static`: no shell, no
+GitHub workflow `.github/workflows/build.yml`, which builds on every pull
+request and pushes on `main` and `prod`). It is `distroless/static`: no shell, no
 package manager, runs as the non-root user 65532, and nothing in it is
 written at runtime, so `readOnlyRootFilesystem: true` works.
 

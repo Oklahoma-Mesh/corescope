@@ -53,7 +53,7 @@ test-fixtures/     — E2E fixture data as SQL (e2e-fixture.sql, e2e-freshen.sql
 scripts/           — Tooling (E2E database, coverage collector, frontend instrumentation, lint helpers;
                      static/build.sh packages the UI for a static host or the web container)
 Dockerfile         — Distroless image with all four binaries + public/; the server is the default command
-.forgejo/workflows/build.yml — CI: builds the image on pull requests, pushes it on main
+.github/workflows/build.yml — CI: Go and frontend suites, image build; pushes the image on main and prod
 ```
 
 ### Data Flow
@@ -323,7 +323,7 @@ BASE_URL=http://localhost:13581 node tests/e2e/test-e2e-playwright.js
 
 ### Testing infrastructure
 - **Frontend coverage**: `scripts/instrument-frontend.sh` instruments `public/*.js` with Istanbul → Playwright exercises them → `window.__coverage__` is extracted (`scripts/collect-frontend-coverage.js`) → nyc reports. Instrumented files are generated fresh, never checked in.
-- **CI** (`.forgejo/workflows/build.yml`) only builds the image (and pushes it on `main`). The test suites run locally before every push to `main` (the Go and E2E suites need Postgres): CI does not catch a failing test, you do.
+- **CI** (`.github/workflows/build.yml`) runs the Go suites against a Postgres service container and the frontend unit suites, then builds the image (and pushes it on `main` and `prod`). The Playwright E2E suite is not in CI: run it locally for UI changes.
 
 Tests that need live mesh data can read a public CoreScope instance (upstream's `https://analyzer.00id.net` serves all read endpoints without auth). Never write to one.
 
