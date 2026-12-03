@@ -521,6 +521,15 @@ frontend fixes bring no SQL and merge as is. What needed porting:
   it), and the UPDATE-before-INSERT observer upsert, which exists to spare
   SQLite's `sqlite_sequence` page.
 
+*v3.19.0+50 (2026-12-02, upstream `2df9ac7a`, 6 commits, 4 conflicts):* the
+four conflicts were files the fork has deleted (`CHANGELOG.md`, upstream's
+deploy workflow, `cmd/server/backup.go` and the release-routing test) and
+stay deleted. The code merged without changes; its SQL (the start id and
+cap edge of the memory-capped startup load) is portable as written. Three
+new tests were moved to the Postgres test helpers
+(`chunked_load_newest_2501_test.go`, `trace_revisit_test.go`,
+`internal_error_test.go`, which now looks for Postgres's "does not exist").
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies

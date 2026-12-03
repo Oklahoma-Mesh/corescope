@@ -327,7 +327,8 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// the ingestor now. Per #1560: use the context-aware resolver so
 	// 1-byte prefix collisions are disambiguated via NeighborGraph
 	// adjacency (anchored on from_pubkey for ADVERTs, previous hop
-	// otherwise). Empty resolved JSON → NULL via nilIfEmpty.
+	// otherwise). A TRACE route may revisit a node (#2520). Empty resolved
+	// JSON → NULL via nilIfEmpty.
 	hops := parsePathArray(data.PathJSON)
 	prefixIdx := s.prefixIdx.load()
 	resolved := resolvePathWithContext(
@@ -335,6 +336,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		strings.ToLower(data.FromPubkey),
 		s.neighborGraph.load(),
 		prefixIdx,
+		packetpath.PathMayRevisit(byte(data.PayloadType)),
 	)
 	resolvedJSON := marshalResolvedPath(resolved)
 
