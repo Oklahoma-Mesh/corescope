@@ -168,7 +168,7 @@ test('PAGES has the public views and none of the account, admin or login routes'
   // Every other page the router knows is covered by a first path segment
   // in the list (packet-detail is #/packet/..., node-analytics #/nodes/...).
   const special = { 'tools-landing': 'tools', 'packet-detail': 'packet', 'node-analytics': 'nodes', 'node-reach': 'nodes',
-    'observer-detail': 'observers', 'path-inspector': 'tools', planner: 'tools' };
+    'observer-detail': 'observers', 'path-inspector': 'tools', planner: 'tools', 'region-def': 'tools' };
   const registered = new Set();
   for (const f of fs.readdirSync(path.join(ROOT, 'public')).filter((f) => f.endsWith('.js'))) {
     for (const m of src('public/' + f).matchAll(/registerPage\('([a-z-]+)'/g)) registered.add(m[1]);

@@ -1,0 +1,28 @@
+# Oklahoma Mesh region scopes. Input for https://github.com/OKI-Mesh/region-import-tool
+# Metros are the OMB metropolitan statistical areas.
+USA:
+  levels:
+    states: ADM1
+    counties: ADM2
+  regions:
+    - us-south:
+        states: [us-ok]
+  metros:
+    - tul:
+        counties:
+          us-ok: [Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers, Wagoner]
+    - okc:
+        counties:
+          us-ok: [Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan, McClain]
+  output:
+    simplified: true
+    simplify: 0.005
+    precision: 4
+    members_only: true
+    base_layers: [states]
+    dissolve: [metros]
+  manifest:
+    layers:
+      - {id: macro, label: Regions, type: regions}
+      - {id: state, label: State, type: states, nameProperty: shapeISO}
+      - {id: metro, label: Metro, type: metros, nameProperty: iata, optional: true}
