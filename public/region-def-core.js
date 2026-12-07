@@ -465,6 +465,12 @@
       var r = matchLayer(layer, lat, lon);
       var first = r.matches.length ? r.matches[0] : null;
       var picks = layer.nearMiles ? matchNear(layer, lat, lon, layer.nearMiles * MILE_M) : (first ? [first] : []);
+      // A near region takes its parent from the layers above. When the point is in none of them (a place
+      // just across the border of the mapped area) there is no parent to give it, so it is left out
+      // instead of being defined at the top level.
+      if (i > 0 && cursor === null && !layer.root && !layer.parentProperty) {
+        picks = picks.filter(function (m) { return !(m.distance > 0); });
+      }
       if (r.matches.length > 1 && !layer.nearMiles) {
         warnings.push(layer.label + ': point is in ' + r.matches.length + ' overlapping regions (' +
           r.matches.map(function (m) { return m.code; }).join(', ') + '); using ' + first.code + '.');

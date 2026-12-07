@@ -31,12 +31,12 @@
     },
     {
       "id": "metro",
-      "label": "Metro",
+      "label": "Region",
       "optional": true,
       "nearMiles": 10,
-      "url": ["tul.geojson", "okc.geojson"],
+      "url": ["tul.geojson", "okc.geojson", "swo.geojson", "mko.geojson", "mlc.geojson", "adm.geojson", "law.geojson", "csm.geojson", "end.geojson"],
       "nameProperty": "iata",
-      "codes": ["tul", "okc"]
+      "codes": ["tul", "okc", "swo", "mko", "mlc", "adm", "law", "csm", "end"]
     }
   ]
 }

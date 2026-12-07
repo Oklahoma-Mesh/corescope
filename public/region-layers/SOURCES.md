@@ -5,11 +5,11 @@ The files in this folder are the boundaries behind the Repeater Scopes tool (`#/
 | File | Contents | Source |
 |---|---|---|
 | `states.geojson` | Oklahoma (`us-ok`). Also drawn as `us` and `us-south`: see below | geoBoundaries gbOpen USA ADM1 (`USA-ADM1-70603926`), from the United States Census Bureau cartographic boundary files, 2018. Public domain |
-| `tul.geojson` | Tulsa metro (`tul`): Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers and Wagoner counties, merged | geoBoundaries gbOpen USA ADM2 (`USA-ADM2-52423323`), from the Census Bureau MAF/TIGER database, 2018. Public domain |
-| `okc.geojson` | Oklahoma City metro (`okc`): Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan and McClain counties, merged | Same as `tul.geojson` |
+| `tul.geojson`, `okc.geojson`, `swo.geojson`, `mko.geojson`, `mlc.geojson`, `adm.geojson`, `law.geojson`, `csm.geojson`, `end.geojson` | The nine regions under `us-ok`, each a set of counties merged into one outline. The county lists are in `scripts/region-layers.yaml` and in `docs/region-def.md` | geoBoundaries gbOpen USA ADM2 (`USA-ADM2-52423323`), from the Census Bureau MAF/TIGER database, 2018. Public domain |
 
-Retrieved 2026-12-04 through the geoBoundaries API (`https://www.geoboundaries.org/api/current/gbOpen/USA/`).
-The metro county lists are the OMB metropolitan statistical areas.
+Retrieved 2026-12-04 (states) and 2026-12-07 (regions) through the geoBoundaries API (`https://www.geoboundaries.org/api/current/gbOpen/USA/`).
+`tul` and `okc` are the OMB metropolitan statistical areas plus Washington and Pottawatomie counties.
+The other seven regions are a proposal, so that every county in the state belongs to one region.
 
 `us` and `us-south` cover more than Oklahoma, but this tool only answers for places inside Oklahoma,
 so both use the Oklahoma outline. `layers.json` is written by hand for that reason.
@@ -17,13 +17,13 @@ so both use the Oklahoma outline. `layers.json` is written by hand for that reas
 ## Rebuilding
 
 The GeoJSON files were made with [region-import-tool](https://github.com/OKI-Mesh/region-import-tool)
-(commit `a434b59`) from `scripts/region-layers.yaml`:
+(commit `a434b59`, with the two stray lines after `get_layer` in `main.py` removed) from `scripts/region-layers.yaml`:
 
 ```
 uv run region-import-tool scripts/region-layers.yaml --out-dir out
 ```
 
-Copy `states.geojson`, `tul.geojson` and `okc.geojson` from `out/` into this folder. Do not copy the
+Copy `states.geojson` and the nine region files from `out/` into this folder. Do not copy the
 generated `layers.json` or `us-south.geojson`. Then run `node scripts/check-region-data.js --strict`
 and update `known-points.json` if a boundary moved.
 

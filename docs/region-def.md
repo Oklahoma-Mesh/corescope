@@ -20,11 +20,21 @@ mechanism; the data this site ships is described next.
 | `us-south` | Wide-area scope shared with neighbouring states' meshes | none |
 | `us` | United States | none |
 | `us-ok` | Oklahoma | `us` |
-| `tul` | Tulsa metro: Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers and Wagoner counties | `us-ok` |
-| `okc` | Oklahoma City metro: Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan and McClain counties | `us-ok` |
+| `tul` | Tulsa: Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers, Wagoner and Washington counties | `us-ok` |
+| `okc` | Oklahoma City: Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan, McClain and Pottawatomie counties | `us-ok` |
+| `swo` | North central (Stillwater, Ponca City): Payne, Noble and Kay counties | `us-ok` |
+| `mko` | East and northeast (Muskogee, Tahlequah, Grand Lake, Miami): Muskogee, Cherokee, Adair, Sequoyah, McIntosh, Haskell, Mayes, Delaware, Ottawa, Craig, Nowata and Okfuskee counties | `us-ok` |
+| `mlc` | Southeast (McAlester, Poteau, Idabel, Hugo): Pittsburg, Latimer, Le Flore, Pushmataha, McCurtain, Choctaw, Atoka, Coal and Hughes counties | `us-ok` |
+| `adm` | South central (Ardmore, Ada, Durant): Carter, Love, Marshall, Johnston, Murray, Garvin, Pontotoc, Bryan and Seminole counties | `us-ok` |
+| `law` | Southwest (Lawton, Duncan, Altus): Comanche, Stephens, Cotton, Tillman, Jackson, Kiowa, Caddo, Jefferson, Harmon and Greer counties | `us-ok` |
+| `csm` | West (Clinton, Weatherford, Elk City): Custer, Washita, Beckham, Roger Mills, Dewey and Blaine counties | `us-ok` |
+| `end` | Northwest and Panhandle (Enid, Woodward, Guymon): Garfield, Grant, Alfalfa, Major, Kingfisher, Woods, Woodward, Harper, Ellis, Beaver, Texas and Cimarron counties | `us-ok` |
 
-Every repeater in Oklahoma gets `us-south`, `us` and `us-ok`. A repeater inside a metro, or within
-10 miles of one, also gets that metro. A point outside Oklahoma gets no command. The boundary files,
+The nine regions under `us-ok` cover every county in the state. All but `tul` and `okc` are a
+proposal for discussion: the names are airport codes and the county lists are a first cut.
+
+Every repeater in Oklahoma gets `us-south`, `us` and `us-ok`. It also gets the region it is in,
+plus any other region within 10 miles. A point outside Oklahoma gets no command. The boundary files,
 their sources and how to rebuild them are in `public/region-layers/SOURCES.md`; the checked points
 are in `public/region-layers/known-points.json`.
 
