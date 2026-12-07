@@ -336,6 +336,19 @@ test('perf: a point against 2,500 regions of 64 vertices each stays under 50 ms 
   assert.ok(ms < 50, 'took ' + ms.toFixed(1) + ' ms');
 });
 
+test('a point outside every layer above gets no near region (no parentless command)', () => {
+  // Joplin MO case: 6 miles outside the state, so inside no state, but within reach of a metro in it.
+  const state = R.buildLayer({ id: 'state', label: 'State', nameProperty: 'name' }, [{ data: fc(poly({ name: 'st' }, sq(0, 40, 1, 41))) }]);
+  const metro = R.buildLayer({ id: 'metro', label: 'Metro', nameProperty: 'name', nearMiles: 10 }, [{ data: fc(poly({ name: 'met' }, sq(0.8, 40.4, 1, 40.6))) }]);
+  const outside = R.buildRegionDef([state, metro], 40.5, 1.05);
+  assert.strictEqual(outside.value, '');
+  assert.strictEqual(outside.perLayer[1].near.length, 0);
+  const inside = R.buildRegionDef([state, metro], 40.5, 0.75);
+  assert.strictEqual(inside.value, 'st met');
+  // a near layer with nothing above it still answers on its own
+  assert.strictEqual(R.buildRegionDef([metro], 40.5, 1.05).value, 'met');
+});
+
 // ---- page wiring (static) -------------------------------------------------------------------------------
 test('the page draws the ring with Leaflet and uses the shared matcher', () => {
   const js = read('public/region-def.js');

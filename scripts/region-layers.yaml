@@ -1,5 +1,6 @@
 # Oklahoma Mesh region scopes. Input for https://github.com/OKI-Mesh/region-import-tool
-# Metros are the OMB metropolitan statistical areas.
+# Nine regions that together cover every county in the state (a proposal: see
+# public/region-layers/SOURCES.md).
 USA:
   levels:
     states: ADM1
@@ -10,10 +11,31 @@ USA:
   metros:
     - tul:
         counties:
-          us-ok: [Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers, Wagoner]
+          us-ok: [Tulsa, Creek, Okmulgee, Osage, Pawnee, Rogers, Wagoner, Washington]
     - okc:
         counties:
-          us-ok: [Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan, McClain]
+          us-ok: [Oklahoma, Canadian, Cleveland, Grady, Lincoln, Logan, McClain, Pottawatomie]
+    - swo:
+        counties:
+          us-ok: [Payne, Noble, Kay]
+    - mko:
+        counties:
+          us-ok: [Muskogee, Cherokee, Adair, Sequoyah, McIntosh, Haskell, Mayes, Delaware, Ottawa, Craig, Nowata, Okfuskee]
+    - mlc:
+        counties:
+          us-ok: [Pittsburg, Latimer, Le Flore, Pushmataha, McCurtain, Choctaw, Atoka, Coal, Hughes]
+    - adm:
+        counties:
+          us-ok: [Carter, Love, Marshall, Johnston, Murray, Garvin, Pontotoc, Bryan, Seminole]
+    - law:
+        counties:
+          us-ok: [Comanche, Stephens, Cotton, Tillman, Jackson, Kiowa, Caddo, Jefferson, Harmon, Greer]
+    - csm:
+        counties:
+          us-ok: [Custer, Washita, Beckham, Roger Mills, Dewey, Blaine]
+    - end:
+        counties:
+          us-ok: [Garfield, Grant, Alfalfa, Major, Kingfisher, Woods, Woodward, Harper, Ellis, Beaver, Texas, Cimarron]
   output:
     simplified: true
     simplify: 0.005

@@ -12,46 +12,82 @@
   "expect": "us-south|* us us-ok okc"
  },
  {
-  "name": "Norman (inside the OKC metro)",
+  "name": "Norman (Oklahoma City region)",
   "lat": 35.2226,
   "lon": -97.4395,
   "expect": "us-south|* us us-ok okc"
  },
  {
-  "name": "Okmulgee (inside the Tulsa metro)",
+  "name": "Okmulgee (Tulsa region, within 10 miles of the Muskogee region)",
   "lat": 35.6229,
   "lon": -95.9606,
-  "expect": "us-south|* us us-ok tul"
+  "expect": "us-south|* us us-ok tul|us-ok mko"
  },
  {
-  "name": "Bartlesville (outside the Tulsa metro, within 10 miles of it)",
+  "name": "Bartlesville (Tulsa region, within 10 miles of the Muskogee region)",
   "lat": 36.7473,
   "lon": -95.9808,
-  "expect": "us-south|* us us-ok tul"
+  "expect": "us-south|* us us-ok tul|us-ok mko"
  },
  {
-  "name": "Muskogee (outside the Tulsa metro, within 10 miles of it)",
+  "name": "Muskogee (Muskogee region, within 10 miles of the Tulsa region)",
   "lat": 35.7479,
   "lon": -95.3697,
-  "expect": "us-south|* us us-ok tul"
+  "expect": "us-south|* us us-ok mko|us-ok tul"
  },
  {
-  "name": "Stillwater (no metro)",
+  "name": "Stillwater (north central region)",
   "lat": 36.1156,
   "lon": -97.0584,
-  "expect": "us-south|* us us-ok"
+  "expect": "us-south|* us us-ok swo"
  },
  {
-  "name": "Lawton (no metro)",
+  "name": "Lawton (southwest region)",
   "lat": 34.6036,
   "lon": -98.3959,
-  "expect": "us-south|* us us-ok"
+  "expect": "us-south|* us us-ok law"
  },
  {
-  "name": "Jay (no metro, near the Arkansas line)",
+  "name": "Jay (Muskogee region, near the Arkansas line)",
   "lat": 36.4,
   "lon": -94.9,
-  "expect": "us-south|* us us-ok"
+  "expect": "us-south|* us us-ok mko"
+ },
+ {
+  "name": "Enid (northwest region)",
+  "lat": 36.3956,
+  "lon": -97.8784,
+  "expect": "us-south|* us us-ok end"
+ },
+ {
+  "name": "Guymon (Panhandle, northwest region)",
+  "lat": 36.6828,
+  "lon": -101.4816,
+  "expect": "us-south|* us us-ok end"
+ },
+ {
+  "name": "Clinton (west region)",
+  "lat": 35.5156,
+  "lon": -98.9673,
+  "expect": "us-south|* us us-ok csm"
+ },
+ {
+  "name": "McAlester (southeast region)",
+  "lat": 34.9334,
+  "lon": -95.7697,
+  "expect": "us-south|* us us-ok mlc"
+ },
+ {
+  "name": "Ardmore (south central region)",
+  "lat": 34.1743,
+  "lon": -97.1436,
+  "expect": "us-south|* us us-ok adm"
+ },
+ {
+  "name": "Shawnee (Oklahoma City region, within 10 miles of the south central region)",
+  "lat": 35.3273,
+  "lon": -96.9253,
+  "expect": "us-south|* us us-ok okc|us-ok adm"
  },
  {
   "name": "Wichita Falls TX (outside the mapped area)",
@@ -60,7 +96,7 @@
   "expect": ""
  },
  {
-  "name": "Joplin MO (outside the mapped area)",
+  "name": "Joplin MO (outside the mapped area, within 10 miles of the Muskogee region)",
   "lat": 37.0842,
   "lon": -94.5133,
   "expect": ""
