@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "layers": [
+    {
+      "id": "macro",
+      "label": "Wide area",
+      "root": true,
+      "highlight": false,
+      "url": [
+        { "url": "states.geojson", "name": "US South", "code": "us-south" }
+      ],
+      "codes": ["us-south"]
+    },
+    {
+      "id": "country",
+      "label": "Country",
+      "root": true,
+      "highlight": false,
+      "url": [
+        { "url": "states.geojson", "name": "United States", "code": "us" }
+      ],
+      "codes": ["us"]
+    },
+    {
+      "id": "state",
+      "label": "State",
+      "coverage": "full",
+      "url": ["states.geojson"],
+      "nameProperty": "shapeISO",
+      "codes": ["us-ok"]
+    },
+    {
+      "id": "metro",
+      "label": "Region",
+      "optional": true,
+      "nearMiles": 10,
+      "url": ["tul.geojson", "okc.geojson", "swo.geojson", "mko.geojson", "mlc.geojson", "adm.geojson", "law.geojson", "csm.geojson", "end.geojson"],
+      "nameProperty": "iata",
+      "codes": ["tul", "okc", "swo", "mko", "mlc", "adm", "law", "csm", "end"]
+    }
+  ]
+}
