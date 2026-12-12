@@ -46,19 +46,20 @@ func TestTopologyDedup_RepeatersMergeByPubkey(t *testing.T) {
 		"99aabb001122334455667788": "BETA",
 	})
 
-	// Create packets:
-	// - 10 packets with path ["07", "99aa"] (short prefix for AQUA, medium for BETA)
-	// - 5 packets with path ["0735bc", "99"] (medium prefix for AQUA, short for BETA)
-	// - 3 packets with path ["0735bc6dda4d", "99aabb"] (long prefix for both)
-	insertTx(`["07","99aa"]`, 10)
-	insertTx(`["0735bc","99"]`, 5)
-	insertTx(`["0735bc6d","99aabb"]`, 3)
+	// Create packets (all hops of one path share a hash size, as on air):
+	// - 10 packets with 2-byte path ["0735", "99aa"]
+	// - 5 packets with 3-byte path ["0735bc", "99aabb"]
+	// - 3 packets with 1-byte path ["07", "99"]: unique here, and named at
+	//   the pathTrust of 1 byte this test sets (the default, 2, ignores them)
+	insertTx(`["0735","99aa"]`, 10)
+	insertTx(`["0735bc","99aabb"]`, 5)
+	insertTx(`["07","99"]`, 3)
 
-	// Total: AQUA appears as "07" (10×), "0735bc" (5×), "0735bc6d" (3×) = 18 total
-	// Total: BETA appears as "99aa" (10×), "99" (5×), "99aabb" (3×) = 18 total
-	// After dedup, each should appear ONCE with count=18.
+	// AQUA appears as "0735" (10x), "0735bc" (5x) and "07" (3x), each a
+	// prefix only it has = 18. Same for BETA. Each appears ONCE.
 
 	store := NewPacketStore(db, &PacketStoreConfig{MaxMemoryMB: 100})
+	trustOneByteHops(store)
 	if err := store.Load(); err != nil {
 		t.Fatal(err)
 	}
@@ -108,15 +109,16 @@ func TestTopologyDedup_RepeatersMergeByPubkey(t *testing.T) {
 	}
 }
 
-// TestTopologyDedup_AmbiguousPrefixNotMerged verifies that ambiguous short
-// prefixes (matching multiple nodes) are NOT merged — they stay separate.
-func TestTopologyDedup_AmbiguousPrefixNotMerged(t *testing.T) {
-	// Two nodes whose pubkeys share the prefix "ab" — collision!
+// TestTopologyDedup_AmbiguousPrefixDropped verifies that a path with a
+// prefix matching several nodes names nobody: it is left out of
+// topRepeaters, while the unique prefix of one of those nodes still counts.
+func TestTopologyDedup_AmbiguousPrefixDropped(t *testing.T) {
+	// Two nodes whose pubkeys share the 2-byte prefix "ab11": a collision.
 	db, insertTx := topologyDedupDB(t, map[string]string{
 		"ab11223344556677aabbccdd": "NODE_A",
-		"ab99887766554433aabbccdd": "NODE_B",
+		"ab11887766554433aabbccdd": "NODE_B",
 	})
-	insertTx(`["ab"]`, 10)    // ambiguous (matches both NODE_A and NODE_B)
+	insertTx(`["ab11"]`, 10)  // ambiguous (matches both NODE_A and NODE_B)
 	insertTx(`["ab1122"]`, 5) // unambiguous (only NODE_A)
 
 	store := NewPacketStore(db, &PacketStoreConfig{MaxMemoryMB: 100})
@@ -127,18 +129,13 @@ func TestTopologyDedup_AmbiguousPrefixNotMerged(t *testing.T) {
 	result := store.computeAnalyticsTopology("", "", TimeWindow{})
 	topRepeaters := result["topRepeaters"].([]map[string]interface{})
 
-	// "ab" is ambiguous — should NOT be merged with "ab1122"
-	// We expect two separate entries: one for "ab" (count=10) and one for "ab1122" (count=5)
-	foundAb := false
+	// "ab11" is ambiguous: no entry. "ab1122" is NODE_A's alone: count 5.
 	foundAb1122 := false
 	for _, entry := range topRepeaters {
 		hop := entry["hop"].(string)
 		count := entry["count"].(int)
-		if hop == "ab" {
-			foundAb = true
-			if count != 10 {
-				t.Errorf("ambiguous hop 'ab' should have count=10, got %d", count)
-			}
+		if hop == "ab11" {
+			t.Errorf("ambiguous hop 'ab11' is listed (count %d), want it left out", count)
 		}
 		if hop == "ab1122" {
 			foundAb1122 = true
@@ -147,11 +144,11 @@ func TestTopologyDedup_AmbiguousPrefixNotMerged(t *testing.T) {
 			}
 		}
 	}
-	if !foundAb {
-		t.Error("ambiguous hop 'ab' should remain as separate entry")
-	}
 	if !foundAb1122 {
-		t.Error("unambiguous hop 'ab1122' should remain as separate entry (not merged with ambiguous 'ab')")
+		t.Error("unambiguous hop 'ab1122' should be listed")
+	}
+	if got := result["avgHops"].(float64); got != 1 {
+		t.Errorf("avgHops = %v, want 1: dropped paths still count in hop statistics", got)
 	}
 }
 
@@ -163,12 +160,10 @@ func TestTopologyDedup_PairsMergeByPubkey(t *testing.T) {
 		"99aabb001122334455667788": "BETA",
 	})
 
-	// Path ["07","99aa"] → pair "07|99aa", 10 times
-	// Path ["0735bc","99"] → pair "0735bc|99" but sorted = "0735bc|99", 5 times
-	// Wait: pair sorting is by string comparison: "07" < "99aa", "0735bc" < "99"
-	// After dedup both should merge to AQUA|BETA pair with count=15
-	insertTx(`["07","99aa"]`, 10)
-	insertTx(`["0735bc","99"]`, 5)
+	// 2-byte path ["0735","99aa"] 10 times and 3-byte ["0735bc","99aabb"]
+	// 5 times both name AQUA|BETA: one pair with count=15.
+	insertTx(`["0735","99aa"]`, 10)
+	insertTx(`["0735bc","99aabb"]`, 5)
 
 	store := NewPacketStore(db, &PacketStoreConfig{MaxMemoryMB: 100})
 	if err := store.Load(); err != nil {

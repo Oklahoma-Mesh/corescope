@@ -1,10 +1,8 @@
 package main
 
 import (
-	"log"
-	"sync"
-
 	"github.com/meshcore-analyzer/store/rewritefeed"
+	"log"
 )
 
 // tx_rewrite_feed (#2107) is the ingestor's change feed for transmissions it
@@ -50,12 +48,7 @@ func (s *PacketStore) pollTxRewrites(limit int) error {
 		if tx == nil {
 			continue
 		}
-		if r.Decoded.Valid && r.Decoded.String != tx.DecodedJSON {
-			tx.DecodedJSON = r.Decoded.String
-			// ParsedDecoded caches behind a sync.Once; reset both under the
-			// write lock so the next reader parses the new JSON.
-			tx.decodedOnce = sync.Once{}
-			tx.parsedDecoded = nil
+		if r.Decoded.Valid && tx.setDecodedJSON(r.Decoded.String) {
 			s.trackedBytes += rechargeTx(tx)
 			if tx.PayloadType != nil && *tx.PayloadType == PayloadGRP_TXT {
 				channelChanged = true

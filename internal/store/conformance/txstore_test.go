@@ -142,3 +142,49 @@ func TestObservationUpsert(t *testing.T) {
 		}
 	})
 }
+
+// A database from before the TX/RX split (#2551) has the three-part dedup
+// index. UpgradeDedupIndex swaps it once, keeps the stored rows, and after it
+// one observer may hold a TX report and a reception of the same path.
+func TestUpgradeDedupIndexSeparatesDirections(t *testing.T) {
+	eachBackend(t, txstore.PostgresDDL, func(t *testing.T, b backend) {
+		for _, q := range []string{
+			`DROP INDEX idx_observations_dedup`,
+			`CREATE UNIQUE INDEX idx_observations_dedup ON observations (transmission_id, observer_idx, (COALESCE(path_json, '')))`,
+			`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1, '01', 'aa', '2026-10-22T01:00:00Z')`,
+			`INSERT INTO observations (id, transmission_id, observer_idx, path_json, direction, raw_hex, "timestamp") VALUES (7, 1, 2, '[]', 'tx', 'old', 123)`,
+		} {
+			if _, err := b.db.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		const insert = `INSERT INTO observations (transmission_id, observer_idx, path_json, direction, "timestamp") VALUES (1, 2, '[]', ?, 1)`
+		if _, err := b.db.Exec(insert, "rx"); err == nil {
+			t.Fatal("the old index accepted a second direction: the fixture is not the old schema")
+		}
+		if rebuilt, err := txstore.UpgradeDedupIndex(b.db); err != nil || !rebuilt {
+			t.Fatalf("UpgradeDedupIndex = %v, %v; want a rebuild", rebuilt, err)
+		}
+		if rebuilt, err := txstore.UpgradeDedupIndex(b.db); err != nil || rebuilt {
+			t.Fatalf("second UpgradeDedupIndex = %v, %v; want nothing to do", rebuilt, err)
+		}
+		if _, err := b.db.Exec(insert, "rx"); err != nil {
+			t.Fatalf("upgraded index rejected the opposite direction: %v", err)
+		}
+		for _, replay := range []interface{}{"rx", nil, "", "tx"} {
+			if _, err := b.db.Exec(insert, replay); err == nil {
+				t.Errorf("same-direction replay %v was stored twice", replay)
+			}
+		}
+		var originals int
+		if err := b.db.QueryRow(`SELECT count(*) FROM observations WHERE id = 7 AND direction = 'tx' AND raw_hex = 'old' AND "timestamp" = 123`).Scan(&originals); err != nil || originals != 1 {
+			t.Fatalf("old observation changed: count=%d error=%v", originals, err)
+		}
+		// The writer's conflict target resolves against the upgraded index.
+		w, err := txstore.NewWriter(b.db)
+		if err != nil {
+			t.Fatalf("NewWriter after the upgrade: %v", err)
+		}
+		w.Close()
+	})
+}

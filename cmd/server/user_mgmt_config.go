@@ -27,6 +27,29 @@ type UserManagementConfig struct {
 	ChannelProposals *ChannelProposalsConfig `json:"channelProposals,omitempty"`
 	Notifications    *NotificationsConfig    `json:"notifications,omitempty"`
 	ObserverLogins   *ObserverLoginsConfig   `json:"observerLogins,omitempty"`
+	// RepeaterClaimApproval is who approves a claim on a repeater that
+	// already has claimers: "open" (default, nobody: the claim lands at
+	// once), "claimers" (its claimers or an admin) or "admin" (an admin).
+	RepeaterClaimApproval string `json:"repeaterClaimApproval,omitempty"`
+}
+
+// Repeater claim approval policies (userManagement.repeaterClaimApproval).
+const (
+	claimApprovalOpen     = "open"
+	claimApprovalClaimers = "claimers"
+	claimApprovalAdmin    = "admin"
+)
+
+// resolveClaimApproval returns the policy, "open" when unset. Any other
+// value is an error, so a typo never silently leaves claims open.
+func resolveClaimApproval(v string) (string, error) {
+	switch v {
+	case "", claimApprovalOpen:
+		return claimApprovalOpen, nil
+	case claimApprovalClaimers, claimApprovalAdmin:
+		return v, nil
+	}
+	return "", fmt.Errorf("userManagement.repeaterClaimApproval %q is not supported (use \"open\", \"claimers\" or \"admin\")", v)
 }
 
 // UserMailConfig is userManagement.mail.
@@ -343,6 +366,7 @@ type userMgmtSettings struct {
 	// files (<base>.push-relay.json and friends). Upstream keeps them next to
 	// users.db; accounts are in Postgres here, so the path is its own setting.
 	relayStateBase string
+	claimApproval  string // claimApprovalOpen, claimApprovalClaimers or claimApprovalAdmin
 }
 
 // pushRelayStateEnv names the file prefix for the push relay's state files.
@@ -470,6 +494,9 @@ func resolveUserManagement(u *UserManagementConfig, getenv func(string) string) 
 		}
 	}
 	if set.observerLogins, err = resolveObserverLogins(u.ObserverLogins, getenv); err != nil {
+		return nil, err
+	}
+	if set.claimApproval, err = resolveClaimApproval(u.RepeaterClaimApproval); err != nil {
 		return nil, err
 	}
 	return set, nil
