@@ -64,13 +64,13 @@ func NewWriter(db *sql.DB) (*Writer, error) {
 		RETURNING id`)
 	w.firstSeen = prep("UPDATE transmissions SET first_seen = ? WHERE id = ?")
 	w.bumpLastSeen = prep("UPDATE transmissions SET last_seen = ? WHERE id = ? AND last_seen < ?")
-	// The conflict target's COALESCE matches the expression in
-	// idx_observations_dedup. In DO UPDATE the stored row's columns are
-	// qualified: bare, Postgres finds them ambiguous with excluded's.
+	// The conflict target is idx_observations_dedup's key. In DO UPDATE the
+	// stored row's columns are qualified: bare, Postgres finds them ambiguous
+	// with excluded's.
 	w.insertObs = prep(`
 		INSERT INTO observations (transmission_id, observer_idx, direction, snr, rssi, score, path_json, timestamp, raw_hex, resolved_path)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(transmission_id, observer_idx, COALESCE(path_json, '')) DO UPDATE SET
+		ON CONFLICT(` + ObservationDedupKey + `) DO UPDATE SET
 			snr           = COALESCE(excluded.snr,           observations.snr),
 			rssi          = COALESCE(excluded.rssi,          observations.rssi),
 			score         = COALESCE(excluded.score,         observations.score),
@@ -148,6 +148,44 @@ func nullIfEmpty(s string) interface{} {
 // packets as soon as they are committed instead of on its next poll.
 const NotifyChannel = "corescope_packets"
 
+// ObservationDedupKey is the key of idx_observations_dedup and the conflict
+// target of the observation upsert: one row per transmission, observer, path
+// and direction (#2551). Only an explicit "tx" is an observer's own
+// transmission; a missing or other direction is a reception. Upstream writes
+// the last term as SQLite's (direction IS 'tx').
+const ObservationDedupKey = `transmission_id, observer_idx, COALESCE(path_json, ''), (COALESCE(direction, '') = 'tx')`
+
+// UpgradeDedupIndex replaces an idx_observations_dedup that predates the
+// direction term (three key columns) with the current one, in one
+// transaction, and reports whether it did. The old key is the stricter one,
+// so every stored row fits the new index. The ingestor calls it before
+// preparing the upsert, which needs the index its conflict target names.
+func UpgradeDedupIndex(db *sql.DB) (bool, error) {
+	var parts int
+	err := db.QueryRow(`SELECT indnatts FROM pg_index WHERE indexrelid = to_regclass('idx_observations_dedup')`).Scan(&parts)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if parts != 3 {
+		return false, nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DROP INDEX idx_observations_dedup`); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX idx_observations_dedup ON observations (` + ObservationDedupKey + `)`); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 // PostgresDDL creates transmissions and observations with their keys and
 // indexes. created_at keeps the "YYYY-MM-DD HH:MM:SS" text form of migrated
 // rows.
@@ -214,7 +252,7 @@ CREATE TABLE IF NOT EXISTS observations (
 CREATE INDEX IF NOT EXISTS idx_observations_transmission_id ON observations (transmission_id);
 CREATE INDEX IF NOT EXISTS idx_observations_observer_idx ON observations (observer_idx);
 CREATE INDEX IF NOT EXISTS idx_observations_timestamp ON observations ("timestamp");
-CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_dedup ON observations (transmission_id, observer_idx, (COALESCE(path_json, '')));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_dedup ON observations (` + ObservationDedupKey + `);
 CREATE INDEX IF NOT EXISTS idx_observations_tx_ts ON observations (transmission_id, "timestamp");
 CREATE INDEX IF NOT EXISTS idx_observations_observer_idx_timestamp ON observations (observer_idx, "timestamp");
 `

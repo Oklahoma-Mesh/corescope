@@ -530,6 +530,49 @@ new tests were moved to the Postgres test helpers
 (`chunked_load_newest_2501_test.go`, `trace_revisit_test.go`,
 `internal_error_test.go`, which now looks for Postgres's "does not exist").
 
+*v3.20.1+21 (2026-12-11, upstream `d131e72e`, 45 commits, 50 conflicts):* the
+certain-hop rule (a path hop names a node only when it can be no other,
+#2585 to #2601), the Live page and map fixes and the Pushover title bring no
+schema change and merge as is. What needed porting:
+- TX and RX reports of one observer are separate observations (#2551):
+  `idx_observations_dedup` gains a fourth term. Upstream writes it as SQLite's
+  `(direction IS 'tx')`; here it is `(COALESCE(direction, '') = 'tx')`
+  (`txstore.ObservationDedupKey`, shared by the index, the upsert's conflict
+  target and the content-hash merge). A database with the three-part index is
+  upgraded by the ingestor at startup, before it prepares the upsert
+  (`txstore.UpgradeDedupIndex`: drop and create in one transaction; the old
+  key is the stricter one, so every row fits). The server only reads, so the
+  two can be rolled out in either order.
+- Two account schema versions (13 and 14) in `internal/users/postgres.go`:
+  claim requests for a claimed repeater (#2537) and the claim-request mail
+  (#2570). `instr` is `strpos`, `INSERT OR IGNORE` is `ON CONFLICT DO
+  NOTHING`, and the first-claim insert casts its parameters. Upstream relies
+  on SQLite's single writer for "of two first claims exactly one wins";
+  here the claims of one repeater take a transaction-scoped advisory lock.
+- The grouped packet page ranks the qualifying transmissions first and joins
+  the details of that page only (#2563): `groupedPacketSelectSQL` is the same
+  shape with `string_agg` and the fork's tie order.
+- The loaders no longer read `observations.resolved_path` (#2588): the
+  column leaves the three load queries, as upstream.
+- Coverage counts a reception for a node only when its key is certain
+  (#2599): `clientrx.Reader.Stats` takes the window's start, and
+  `queryCoverageRows` passes the certain keys and the start through
+  `clientrx.Filter`.
+- New tests are ported to the Postgres helpers (`createTestDBWithRelays`,
+  `topologyStoreWith`, the fan-out fixture of #2547, the grouped page, the
+  stored directions); SQLite date functions in fixtures are `to_char` and
+  `extract(epoch ...)`.
+- Not taken: the SQLite index rebuild and its tests
+  (`internal/dbschema/dedup_index.go`), the legacy advert-evidence
+  preservation (`cmd/ingestor/advert_route_evidence.go`; the fork has no
+  uncheckpointed rows), the v2-schema halves of the new tests, the benchmarks
+  that build a SQLite file (`BenchmarkMemoryCapWindow_2547`,
+  `BenchmarkComputeAnalyticsTopology`, `BenchmarkGroupedPacketHistory`) and
+  the grouped-page test that counts calls through a function registered on the
+  SQLite driver, the split web image (`Dockerfile.web`, its Caddyfile and
+  test), and the musl thread-stack test. The cold-start memory table in
+  `docs/deployment.md` is upstream's measurement on SQLite.
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies

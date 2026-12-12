@@ -142,16 +142,17 @@ func (r *Reader) Coverage(f Filter) ([]CoverageRow, error) {
 	return out, rows.Err()
 }
 
-// Stats returns how many receptions match heardKeys and from how many
-// distinct companions.
-func (r *Reader) Stats(heardKeys []string) (count, clients int, err error) {
-	args := make([]interface{}, len(heardKeys))
-	for i, k := range heardKeys {
-		args[i] = k
+// Stats returns how many receptions at or after since ("" for all) match
+// heardKeys and from how many distinct companions.
+func (r *Reader) Stats(heardKeys []string, since string) (count, clients int, err error) {
+	args := make([]interface{}, 0, len(heardKeys)+1)
+	for _, k := range heardKeys {
+		args = append(args, k)
 	}
+	args = append(args, since)
 	err = r.db.QueryRow(`
 		SELECT COUNT(*), COUNT(DISTINCT rx_pubkey) FROM client_receptions
-		WHERE heard_key IN (`+placeholders(len(heardKeys))+`)`, args...).Scan(&count, &clients)
+		WHERE heard_key IN (`+placeholders(len(heardKeys))+`) AND rx_at >= ?`, args...).Scan(&count, &clients)
 	return count, clients, err
 }
 

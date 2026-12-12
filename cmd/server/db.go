@@ -640,27 +640,7 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 		db.conn.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM transmissions t %s", w), args...).Scan(&total)
 	}
 
-	// Build grouped query using transmissions table with correlated subqueries.
-	// #1189 R2: distinct_iatas is a NEW column — comma-separated DISTINCT IATA
-	// codes across all observers of the transmission, with empty/NULL IATAs
-	// excluded. Frontend needs this on the DEFAULT COLLAPSED VIEW (where
-	// p._children is empty), so we compute it server-side.
-	//
-	// Ties on latest go to the lower id (D18).
-	querySQL := `SELECT t.hash, t.first_seen, t.raw_hex, t.decoded_json, t.payload_type, t.route_type,
-		COALESCE((SELECT COUNT(*) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS count,
-		COALESCE((SELECT COUNT(DISTINCT oi.observer_idx) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS observer_count,
-		COALESCE((SELECT MAX(` + epochISO("oi.timestamp") + `) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen) AS latest,
-		obs.id AS observer_id, obs.name AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
-		o.snr, o.rssi, o.path_json,
-		COALESCE((SELECT string_agg(DISTINCT obi.iata, ',') FROM observations oi JOIN observers obi ON obi.idx = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas, t.scope_name
-	FROM transmissions t
-	LEFT JOIN observations o ON o.id = (
-		SELECT id FROM observations WHERE transmission_id = t.id
-		ORDER BY ` + db.bestObservationOrder() + ` LIMIT 1
-	)
-	LEFT JOIN observers obs ON obs.idx = o.observer_idx
-	` + w + ` ORDER BY latest DESC, t.id LIMIT ? OFFSET ?`
+	querySQL := db.groupedPacketSelectSQL(w)
 
 	qArgs := make([]interface{}, len(args))
 	copy(qArgs, args)
@@ -710,6 +690,36 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 	}
 
 	return &PacketResult{Packets: packets, Total: total}, nil
+}
+
+// groupedPacketSelectSQL is the grouped packet page. Filters decide which
+// transmissions qualify, so their ids are ranked first (page) and only that
+// page is joined to its representative observation and the full-group
+// details. Id order keeps adjacent pages stable when receptions tie (D18).
+//
+// #1189 R2: distinct_iatas is the comma-separated DISTINCT IATA codes across
+// all observers of the transmission, without empty ones; the collapsed view
+// has no children to compute it from.
+func (db *DB) groupedPacketSelectSQL(where string) string {
+	page := `SELECT t.id,
+		COALESCE((SELECT MAX(` + epochISO("oi.timestamp") + `) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen) AS latest
+	FROM transmissions t ` + where + `
+	ORDER BY latest DESC, t.id ASC LIMIT ? OFFSET ?`
+	return `SELECT t.hash, t.first_seen, t.raw_hex, t.decoded_json, t.payload_type, t.route_type,
+		COALESCE((SELECT COUNT(*) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS count,
+		COALESCE((SELECT COUNT(DISTINCT oi.observer_idx) FROM observations oi WHERE oi.transmission_id = t.id), 0) AS observer_count,
+		page.latest,
+		obs.id AS observer_id, obs.name AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
+		o.snr, o.rssi, o.path_json,
+		COALESCE((SELECT string_agg(DISTINCT obi.iata, ',') FROM observations oi JOIN observers obi ON obi.idx = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas, t.scope_name
+	FROM (` + page + `) AS page
+	JOIN transmissions t ON t.id = page.id
+	LEFT JOIN observations o ON o.id = (
+		SELECT id FROM observations WHERE transmission_id = t.id
+		ORDER BY ` + db.bestObservationOrder() + ` LIMIT 1
+	)
+	LEFT JOIN observers obs ON obs.idx = o.observer_idx
+	ORDER BY page.latest DESC, t.id ASC`
 }
 
 // parseDistinctIatasCSV turns GroupConcatDistinct output ("SJC,SFO,OAK") into
@@ -1215,6 +1225,8 @@ func (db *DB) getObservationsForTransmissions(txIDs []int) map[int][]map[string]
 			"observer_id":     nullStr(observerID),
 			"observer_name":   nullStr(observerName),
 			"observer_iata":   nullStr(observerIATA),
+			"radio":           strOrNil(observationRadio(obsID, observerID.String, strVal(ts))),
+			"direction":       nullStr(direction),
 			"snr":             nullFloat(snr),
 			"rssi":            nullFloat(rssi),
 			"path_json":       nullStr(pathJSON),

@@ -62,7 +62,7 @@ func openTestStoreAt(t testing.TB, dsn string) *Store {
 }
 
 // newTestStore is the ingestor's store for a test, on a fresh schema.
-func newTestStore(t *testing.T) *Store {
+func newTestStore(t testing.TB) *Store {
 	t.Helper()
 	return openTestStoreAt(t, testStoreDSN(t))
 }
