@@ -92,7 +92,7 @@ func TestRxCoverageFilters(t *testing.T) {
 				t.Errorf("%s: got %v, want %v", c.name, g, w)
 			}
 		}
-		n, clients, err := r.Stats([]string{"abcd", "ABCD"})
+		n, clients, err := r.Stats([]string{"abcd", "ABCD"}, "")
 		if err != nil || n != 3 || clients != 2 {
 			t.Fatalf("Stats = %d, %d, %v; want 3, 2", n, clients, err)
 		}

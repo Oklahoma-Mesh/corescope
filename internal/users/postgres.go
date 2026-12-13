@@ -13,7 +13,7 @@ import (
 // postgresSchemaVersion is the schema version this binary works with. The
 // numbers follow upstream's SQLite migrations, so a users.db copied by
 // cmd/topostgres keeps its version.
-const postgresSchemaVersion = 12
+const postgresSchemaVersion = 14
 
 // postgresBaseVersion is the version postgresDDL creates; postgresUpgrades
 // take a database from there to postgresSchemaVersion. A new database takes
@@ -191,6 +191,38 @@ CREATE TRIGGER notification_pushover_changed AFTER UPDATE OF enabled, user_key O
 	EXECUTE FUNCTION notification_pushover_drop_jobs();
 CREATE TRIGGER notification_pushover_removed AFTER DELETE ON notification_pushover
 	FOR EACH ROW EXECUTE FUNCTION notification_pushover_drop_jobs();
+`,
+	// v13: requests to join a claimed repeater's claimers, for the claimers
+	// and admin approval policies (#2537). A row is pending while declined_at
+	// is NULL; a declined row stays for the re-request cooldown.
+	12: `
+CREATE TABLE repeater_claim_requests (
+	pubkey       TEXT NOT NULL,
+	user_id      BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	requested_at BIGINT NOT NULL,
+	declined_at  BIGINT,
+	declined_by  BIGINT REFERENCES users (id) ON DELETE SET NULL,
+	PRIMARY KEY (pubkey, user_id)
+);
+CREATE INDEX repeater_claim_requests_user ON repeater_claim_requests (user_id);
+`,
+	// v14: the repeater.claim_request mail is chosen by default, so existing
+	// preferences get it too (#2537), except where notifications are on with
+	// every event turned off: that user chose no mails. claim_request_mails
+	// remembers when a requester's request for a repeater was last mailed, so
+	// withdrawing and asking again does not mail the reviewers again within a
+	// day.
+	13: `
+UPDATE notification_prefs SET events = CASE WHEN events = '' THEN 'repeater.claim_request'
+	ELSE events || ',repeater.claim_request' END
+	WHERE strpos(',' || events || ',', ',repeater.claim_request,') = 0
+	AND NOT (enabled = 1 AND events = '');
+CREATE TABLE claim_request_mails (
+	pubkey            TEXT NOT NULL,
+	requester_user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	mailed_at         BIGINT NOT NULL,
+	PRIMARY KEY (pubkey, requester_user_id)
+);
 `,
 }
 

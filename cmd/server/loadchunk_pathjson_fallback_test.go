@@ -58,6 +58,7 @@ func TestLoadChunked_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *test
 	db := createTestDBPathJSONNoResolvedPath(t, relayPK, hop, ts).open(t)
 
 	store := NewPacketStore(db, &PacketStoreConfig{RetentionHours: 72})
+	trustOneByteHops(store)
 	// Empty graph is sufficient: a single prefix candidate resolves without
 	// neighbor-affinity disambiguation. Mirrors a freshly restarted server
 	// that has loaded its neighbor_edges snapshot before the packet load.
@@ -94,6 +95,7 @@ func TestLoadChunk_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *testin
 		RetentionHours:  72,
 		HotStartupHours: 1, // hot load must NOT pick up the 48h-old row
 	})
+	trustOneByteHops(store)
 	store.graph.Store(NewNeighborGraph())
 
 	if err := store.LoadChunked(0); err != nil {

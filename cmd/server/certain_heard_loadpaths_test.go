@@ -24,7 +24,7 @@ const lpRelay = "4f2a" + "555555555555555555555555555555555555555555555555555555
 // case).
 func lpFixture(t *testing.T, withResolved, hopInFirstObs bool) (*DB, *sql.DB, string) {
 	t.Helper()
-	dsn := createTestDBWithResolvedPath(t, 1, []string{lpRelay})
+	dsn := createTestDBWithRelays(t, 1, []string{lpRelay})
 	w, err := pgconn.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +48,6 @@ func lpFixture(t *testing.T, withResolved, hopInFirstObs bool) (*DB, *sql.DB, st
 		// ingestor keeps last_seen (loadChunk's window) at the newest one.
 		{`UPDATE transmissions SET raw_hex=?, route_type=1, payload_type=5, first_seen=?, last_seen=?`, []interface{}{raw, at, atTime.Unix()}},
 		{`UPDATE observations SET raw_hex=?, timestamp=?, path_json=?, resolved_path=?`, []interface{}{raw, atTime.Unix(), pathJSON, resolved}},
-		{`INSERT INTO nodes (public_key, name, role) VALUES (?, 'Relay', 'repeater')`, []interface{}{lpRelay}},
 		{`INSERT INTO observers (idx, id, name) VALUES (2, 'obs2', 'Obs2')`, nil},
 	} {
 		if _, err := w.Exec(q.sql, q.args...); err != nil {
