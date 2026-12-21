@@ -502,7 +502,7 @@ func (b *keyBackfiller) batchOnce(ctx context.Context, kind string, p keyBackfil
 			args = append(args, h)
 		}
 		rows, err = db.QueryContext(ctx, `
-			SELECT id, COALESCE(raw_hex,''), channel_hash FROM transmissions
+			SELECT id, COALESCE(raw_hex,''), channel_hash, COALESCE(decoded_json,'') FROM transmissions
 			WHERE id > ? AND id <= ? AND payload_type = 5
 			  AND channel_hash IN (`+strings.TrimSuffix(strings.Repeat("?,", len(p.channelHash)), ",")+`)
 			ORDER BY id`, args...)
@@ -520,14 +520,19 @@ func (b *keyBackfiller) batchOnce(ctx context.Context, kind string, p keyBackfil
 		var (
 			id       int64
 			raw, old string
+			stored   string // decoded_json, channel kind only
 		)
-		if err := rows.Scan(&id, &raw, &old); err != nil {
+		dest := []interface{}{&id, &raw, &old}
+		if kind == keyBackfillKindChannel {
+			dest = append(dest, &stored)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
 			return cursor, 0, err
 		}
 		// Undecodable rows are simply not rewritten; the window moves past
 		// them, so they are never re-selected within this run.
-		if r, ok := b.decide(kind, p, id, raw, old); ok {
+		if r, ok := b.decide(kind, p, id, raw, old, stored); ok {
 			rewrites = append(rewrites, r)
 		}
 	}
@@ -553,7 +558,8 @@ func (b *keyBackfiller) commitEmpty(ctx context.Context, kind, runFP string, hi 
 }
 
 // decide is the ingest-time decision, re-run with the keys in force now.
-func (b *keyBackfiller) decide(kind string, p keyBackfillPlan, id int64, raw, oldChannel string) (keyRewrite, bool) {
+// storedJSON is the row's decoded_json, whose tail-damage flag the rewrite keeps.
+func (b *keyBackfiller) decide(kind string, p keyBackfillPlan, id int64, raw, oldChannel, storedJSON string) (keyRewrite, bool) {
 	if raw == "" {
 		return keyRewrite{}, false
 	}
@@ -563,6 +569,7 @@ func (b *keyBackfiller) decide(kind string, p keyBackfillPlan, id int64, raw, ol
 		if err != nil || decoded.Payload.Type != "CHAN" || decoded.Payload.Channel == "" {
 			return keyRewrite{}, false
 		}
+		carryTailDamage(storedJSON, &decoded.Payload)
 		return keyRewrite{
 			id:          id,
 			channelHash: decoded.Payload.Channel,

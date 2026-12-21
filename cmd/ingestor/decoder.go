@@ -156,6 +156,10 @@ type Payload struct {
 	TraceFlags *int      `json:"traceFlags,omitempty"`
 	RawHex     string    `json:"raw,omitempty"`
 	Error      string    `json:"error,omitempty"`
+	// Damaged marks a frame damaged in transit: "length" or "tail" (damage.go).
+	// DamagedOf is the content hash of the intact original of a tail copy.
+	Damaged   string `json:"damaged,omitempty"`
+	DamagedOf string `json:"damagedOf,omitempty"`
 	// MULTIPART (PAYLOAD_TYPE_MULTIPART=0x0A) inner fields, decoded per
 	// firmware/src/Mesh.cpp:289 — byte0 = (remaining<<4) | inner_type.
 	Remaining     *int   `json:"remaining,omitempty"`
@@ -992,6 +996,9 @@ func DecodePacket(hexString string, channelKeys map[string]string, validateSigna
 		return nil, fmt.Errorf("packet payload (%d bytes) exceeds firmware MAX_PACKET_PAYLOAD=%d (MeshCore.h:19)", len(payloadBuf), maxPacketPayload)
 	}
 	payload := decodePayload(header.PayloadType, payloadBuf, channelKeys, validateSignatures)
+	if impossiblePayloadLen(header.PayloadType, len(payloadBuf)) {
+		payload.Damaged = damagedLength
+	}
 
 	// TRACE packets store hop IDs in the payload (buf[9:]) rather than the header
 	// path field. Firmware always sends TRACE as DIRECT (route_type 2 or 3);
