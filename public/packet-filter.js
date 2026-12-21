@@ -339,6 +339,16 @@
     if (field === 'payload_bytes') {
       return packet.raw_hex ? Math.max(0, packet.raw_hex.length / 2 - 2) : 0;
     }
+    // Damage the ingestor flagged: "length", "tail", or "" for an intact
+    // packet, so a bare `damaged` lists both kinds.
+    if (field === 'damaged') {
+      // Most packets are intact: skip the parse unless the key is there.
+      if (typeof packet.decoded_json === 'string' && packet.decoded_json.indexOf('"damaged"') === -1) return '';
+      try {
+        var dd = typeof packet.decoded_json === 'string' ? JSON.parse(packet.decoded_json) : packet.decoded_json;
+        return dd && (dd.damaged === 'length' || dd.damaged === 'tail') ? dd.damaged : '';
+      } catch (e) { return ''; }
+    }
     if (field === 'payload_hex') {
       return packet.raw_hex ? packet.raw_hex.slice(4) : '';
     }
@@ -512,6 +522,7 @@
     { name: 'path',          desc: 'Hop path as 1-byte prefixes joined (e.g. a3→7f). For pubkey search use routed_through.' },
     { name: 'path_prefixes', desc: 'Alias of path (1-byte hop prefixes joined with arrows)' },
     { name: 'routed_through', desc: 'Match packets routed through a node by pubkey (full or prefix)' },
+    { name: 'damaged',       desc: 'Damage in transit: "length" (start overwritten, path unusable) or "tail" (last bytes changed, a second copy). Bare `damaged` matches both.' },
     { name: 'payload_bytes', desc: 'Payload size in bytes (size - 2 header bytes)' },
     { name: 'payload_hex',   desc: 'Payload bytes as hex (raw without header)' },
     { name: 'time',          desc: 'Packet timestamp (epoch ms)' },

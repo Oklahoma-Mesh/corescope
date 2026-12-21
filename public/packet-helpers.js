@@ -60,6 +60,55 @@ window.getParsedDecoded = function getParsedDecoded(p) {
   return p._parsedDecoded;
 };
 
+/**
+ * Damage the ingestor flagged on a packet (payload.damaged in decoded_json):
+ *   'length'  the start of the frame was overwritten in transit, path_len
+ *             included, so its "hops" are payload bytes;
+ *   'tail'    the last payload bytes changed in transit: a second copy of the
+ *             packet in payload.damagedOf, on a path it really travelled.
+ * These take the decoded payload (getParsedDecoded(p), or a live packet's
+ * decoded.payload) and return '' for an undamaged packet.
+ */
+window.packetDamage = function packetDamage(decoded) {
+  var d = decoded && decoded.damaged;
+  return d === 'length' || d === 'tail' ? d : '';
+};
+
+/** One sentence saying what the damage is and what the site does about it. */
+window.damageNote = function damageNote(decoded) {
+  var kind = window.packetDamage(decoded);
+  if (kind === 'length') {
+    return 'Damaged in transit: the start of this packet was overwritten, so its path and payload cannot be trusted. ' +
+      'It is kept off the live map and out of path statistics.';
+  }
+  if (kind === 'tail') {
+    return 'Damaged copy: the last bytes of the payload changed in transit, so the mesh relayed it again as a new packet. ' +
+      'Its path is real. It is kept off the live map.';
+  }
+  return '';
+};
+
+/** Content hash of the intact original of a tail-damaged copy, or ''. */
+window.damageOriginal = function damageOriginal(decoded) {
+  var of = window.packetDamage(decoded) === 'tail' ? decoded.damagedOf : '';
+  return typeof of === 'string' && /^[0-9a-fA-F]{1,64}$/.test(of) ? of.toLowerCase() : '';
+};
+
+/** Badge for a damaged packet, '' otherwise. */
+window.damagedBadge = function damagedBadge(decoded) {
+  var note = window.damageNote(decoded);
+  if (!note) return '';
+  return ' <span class="badge badge-damaged" title="' + note + '">damaged</span>';
+};
+
+/**
+ * Whether the live map leaves a packet out: a damaged packet, unless the
+ * viewer asked to see them or is replaying this one on purpose.
+ */
+window.damageKeepsOffMap = function damageKeepsOffMap(decoded, showDamaged, isReplay) {
+  return !showDamaged && !isReplay && window.packetDamage(decoded) !== '';
+};
+
 // Firmware PAYLOAD_TYPE_TRACE; same value as PayloadLabels.enums.TRACE.enumId.
 // Not read from PayloadLabels: unit tests load this file without it.
 var TRACE_PAYLOAD_TYPE = 9;
