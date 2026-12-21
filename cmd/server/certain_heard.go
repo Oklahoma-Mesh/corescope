@@ -100,10 +100,23 @@ func (tx *StoreTx) decodeFailed() bool {
 	return e != ""
 }
 
+// lengthDamaged reports a frame the ingestor flagged as damaged in transit
+// with a payload length the firmware cannot produce (payload.damaged
+// "length", cmd/ingestor/damage.go). Its path/payload boundary moved, so its
+// "hops" are payload bytes. A "tail" copy is not included: its path is real.
+func (tx *StoreTx) lengthDamaged() bool {
+	if !strings.Contains(tx.DecodedJSON, `"damaged"`) && !strings.Contains(tx.DecodedJSON, `\u`) {
+		return false
+	}
+	d, _ := tx.ParsedDecoded()["damaged"].(string)
+	return d == "length"
+}
+
 // noEvidence reports a frame that proves nothing about who transmitted it:
-// undecodable (decodeFailed) or an advert with a failed signature.
+// undecodable (decodeFailed), length-damaged, or an advert with a failed
+// signature.
 func (tx *StoreTx) noEvidence() bool {
-	return tx.decodeFailed() || tx.signatureFailed()
+	return tx.decodeFailed() || tx.lengthDamaged() || tx.signatureFailed()
 }
 
 // relayHopHexLen is the hex length of one relay hop in this frame, or 0 when
