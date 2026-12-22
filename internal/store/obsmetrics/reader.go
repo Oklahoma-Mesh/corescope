@@ -39,13 +39,16 @@ type Sample struct {
 // noise_floor 0 is the firmware's value before its first calibration
 // (RadioLibWrappers.cpp sets _noise_floor = 0 on begin and reset), not a
 // reading, so every read in this file turns it into no value.
-const sampleCols = "NULLIF(noise_floor, 0), tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv"
+const sampleCols = "noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv"
+
+// readCols is sampleCols as the readers select it.
+const readCols = "NULLIF(noise_floor, 0), tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv"
 
 // Series returns an observer's raw samples between since and until (either
 // may be empty), oldest first. The caller buckets them (1h, 1d) in Go.
 func (r *Reader) Series(observerID, since, until string) ([]Sample, error) {
 	args := []interface{}{observerID}
-	q := `SELECT timestamp, ` + sampleCols + ` FROM observer_metrics WHERE observer_id = ?`
+	q := `SELECT timestamp, ` + readCols + ` FROM observer_metrics WHERE observer_id = ?`
 	if since != "" {
 		q += " AND timestamp >= ?"
 		args = append(args, since)

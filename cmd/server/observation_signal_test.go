@@ -34,12 +34,12 @@ func TestObservationSignalReadsAsMeasured(t *testing.T) {
 	}
 	for i, r := range rows {
 		ts := now.Add(time.Duration(i-5) * time.Minute)
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
-			VALUES ('AABB', ?, ?, 1, 4, '{}')`, r.hash, ts.Format(time.RFC3339))
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json)
+			VALUES ('AABB', ?, ?, 1, 4, '{}') RETURNING id`, r.hash, ts.Format(time.RFC3339)).Scan(&txID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		txID, _ := res.LastInsertId()
 		if _, err := db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 			VALUES (?, 1, ?, ?, '[]', ?)`, txID, r.snr, r.rssi, ts.Unix()); err != nil {
 			t.Fatal(err)
@@ -204,7 +204,8 @@ func TestObservationSignalSQLReadersSkipEmptyPair(t *testing.T) {
 		db := setupTestDB(t)
 		defer db.Close()
 		mustExec(t, db, `INSERT INTO observers (id, name, iata, inactive) VALUES ('ref', 'Reference', 'AAA', 0), ('peer', 'Peer', 'AAA', 0)`)
-		mustExec(t, db, `INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1, '00', 'c1', datetime('now')), (2, '00', 'c2', datetime('now'))`)
+		seen := time.Now().UTC().Format(time.RFC3339)
+		mustExec(t, db, `INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1, '00', 'c1', ?), (2, '00', 'c2', ?)`, seen, seen)
 		now := time.Now().Unix()
 		add := func(tx int, id string, snr, rssi float64) {
 			mustExec(t, db, `INSERT INTO observations (transmission_id, observer_idx, direction, snr, rssi, timestamp, path_json)
@@ -244,12 +245,12 @@ func TestObservationSignalSQLReadersSkipEmptyPair(t *testing.T) {
 		db := setupTestDB(t)
 		defer db.Close()
 		mustExec(t, db, `INSERT INTO observers (id, name, iata) VALUES ('obs1', 'Observer One', 'BRU')`)
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
-			VALUES ('AABB', 'bbbbbbbbbbbbbb01', ?, 1, 5, '{"type":"CHAN","channel":"#sig","text":"Al: hi"}', '#sig')`, time.Now().UTC().Format(time.RFC3339))
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
+			VALUES ('AABB', 'bbbbbbbbbbbbbb01', ?, 1, 5, '{"type":"CHAN","channel":"#sig","text":"Al: hi"}', '#sig') RETURNING id`, time.Now().UTC().Format(time.RFC3339)).Scan(&txID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		txID, _ := res.LastInsertId()
 		mustExec(t, db, `INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp) VALUES (?, 1, 0, 0, '[]', ?)`, txID, time.Now().Unix())
 		msgs, _, err := db.GetChannelMessages("#sig", 10, 0)
 		if err != nil || len(msgs) != 1 {
@@ -267,12 +268,12 @@ func TestObservationSignalSQLReadersSkipEmptyPair(t *testing.T) {
 		defer db.Close()
 		mustExec(t, db, `INSERT INTO observers (id, name, iata) VALUES ('obs1', 'Observer One', 'BRU')`)
 		mustExec(t, db, `INSERT INTO observers (id, name, iata) VALUES ('obs2', 'Observer Two', 'BRU')`)
-		res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
-			VALUES ('AABB', 'bbbbbbbbbbbbbb02', ?, 1, 5, '{"type":"CHAN","channel":"#sig","text":"Al: hi"}', '#sig')`, time.Now().UTC().Format(time.RFC3339))
+		var txID int64
+		err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
+			VALUES ('AABB', 'bbbbbbbbbbbbbb02', ?, 1, 5, '{"type":"CHAN","channel":"#sig","text":"Al: hi"}', '#sig') RETURNING id`, time.Now().UTC().Format(time.RFC3339)).Scan(&txID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		txID, _ := res.LastInsertId()
 		now := time.Now().Unix()
 		mustExec(t, db, `INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp) VALUES (?, 1, 5, -80, '[]', ?)`, txID, now)
 		mustExec(t, db, `INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp) VALUES (?, 2, 0, 0, '["aa"]', ?)`, txID, now+1)

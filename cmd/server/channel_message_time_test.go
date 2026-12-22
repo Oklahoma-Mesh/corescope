@@ -71,13 +71,13 @@ func TestChannelMessageFirstReceptionCarriesObservedAt(t *testing.T) {
 	txMax := store.MaxTransmissionID()
 	heard := time.Now().UTC().Add(-90 * time.Second).Truncate(time.Second)
 	first := heard.Add(-time.Minute)
-	res, err := db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
-		VALUES ('AABB', 'cccccccccccccc09', ?, 0, 5, '{"type":"CHAN","channel":"#scopetest","text":"Eve: hi"}', '#scopetest')`,
-		first.Format(time.RFC3339))
+	var txID int64
+	err := db.conn.QueryRow(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
+		VALUES ('AABB', 'cccccccccccccc09', ?, 0, 5, '{"type":"CHAN","channel":"#scopetest","text":"Eve: hi"}', '#scopetest') RETURNING id`,
+		first.Format(time.RFC3339)).Scan(&txID)
 	if err != nil {
 		t.Fatalf("insert tx: %v", err)
 	}
-	txID, _ := res.LastInsertId()
 	if _, err := db.conn.Exec(`INSERT INTO observations (transmission_id, observer_idx, snr, rssi, path_json, timestamp)
 		VALUES (?, 1, 7.0, -95, '[]', ?)`, txID, heard.Unix()); err != nil {
 		t.Fatalf("insert obs: %v", err)

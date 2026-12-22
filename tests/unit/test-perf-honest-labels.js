@@ -63,13 +63,15 @@ function basePerf(extra) {
   }, extra || {});
 }
 
-test('no WAL Busy Pages card: its value came from a WAL checkpoint', async () => {
+// Postgres fork: the SQLite cards (WAL size and busy pages, the
+// /api/perf/sqlite block) do not exist; the database section is Postgres's.
+test('database section is the Postgres one, with no SQLite WAL cards', async () => {
   const html = await renderPerf(basePerf({
-    sqlite: { dbSizeMB: 1, walSizeMB: 0.1, freelistMB: 0, rows: {},
-      walPages: { total: 0, checkpointed: 0, busy: 0 } },
-  }));
-  assert.ok(html.includes('DB Size'), 'SQLite section must render');
-  assert.ok(!html.includes('WAL Busy Pages'), 'WAL Busy Pages card must not render');
+    database: { backend: 'postgres', sizeMB: 1, cacheHitRate: 0.99, connections: 2, maxConnections: 100, tables: [], rows: {} },
+  }), { walSizeMB: 1, pageCount: 10, pageSize: 4096, cacheHitRate: 0.75 });
+  assert.ok(html.includes('Cache Hit Rate'), 'the Postgres database section must render');
+  assert.ok(!html.includes('WAL'), 'no WAL card may render');
+  assert.ok(!html.includes('Page Count'), 'the SQLite block must not render');
 });
 
 test('Slow card shows the total, the list says it is the newest 20 of it', async () => {
@@ -96,12 +98,6 @@ test('Live Inserts says it counts since the server started', async () => {
     inserts: 42, evicted: 0, indexes: { byHash: 1, byObserver: 1, byNode: 1 } } }));
   assert.ok(html.includes('<div class="perf-num">42</div><div class="perf-label">Live Inserts (since start)</div>'),
     'Live Inserts must say perf reset does not clear it');
-});
-
-test('the /api/perf/sqlite hit rate is labelled as the app result cache', async () => {
-  const html = await renderPerf(basePerf(), { walSizeMB: 1, pageCount: 10, pageSize: 4096, cacheHitRate: 0.75 });
-  assert.ok(html.includes('App Result Cache Hit Rate'), 'hit rate must be labelled as the app result cache');
-  assert.ok(!/<div class="perf-label">Cache Hit Rate<\/div>/.test(html), 'bare "Cache Hit Rate" reads as SQLite page cache');
 });
 
 test('no Stale Hits or Recomputes cards: one is always 0, the other copies misses', async () => {
