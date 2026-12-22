@@ -117,6 +117,12 @@ type ScopeStatsSummary struct {
 	UnscopedFlood     int `json:"unscopedFlood"`
 	UnscopedDirect    int `json:"unscopedDirect"`
 	UnknownScope      int `json:"unknownScope"`
+	// FloodTotal counts the flood routes (TRANSPORT_FLOOD 0, FLOOD 1), the
+	// traffic flood-region filtering applies to; ScopedFlood is the part of
+	// it with a scope. DIRECT (2) carries no transport code; TRANSPORT_DIRECT
+	// (3) can be scoped but is not flooded, so it is in neither field.
+	FloodTotal  int `json:"floodTotal"`
+	ScopedFlood int `json:"scopedFlood"`
 }
 
 type ScopeRegionCount struct {
@@ -317,11 +323,14 @@ type PerfResponse struct {
 	TotalRequests int64                         `json:"totalRequests"`
 	AvgMs         float64                       `json:"avgMs"`
 	Endpoints     map[string]*EndpointStatsResp `json:"endpoints"`
-	SlowQueries   []SlowQuery                   `json:"slowQueries"`
-	Cache         PerfCacheStats                `json:"cache"`
-	PacketStore   *PerfPacketStoreStats         `json:"packetStore"`
-	Database      *DatabaseStats                `json:"database,omitempty"`
-	GoRuntime     *GoRuntimeStats               `json:"goRuntime,omitempty"`
+	// SlowQueries is the newest 20 requests over 100ms; SlowQueriesTotal
+	// counts all of them since the last reset.
+	SlowQueries      []SlowQuery           `json:"slowQueries"`
+	SlowQueriesTotal int64                 `json:"slowQueriesTotal"`
+	Cache            PerfCacheStats        `json:"cache"`
+	PacketStore      *PerfPacketStoreStats `json:"packetStore"`
+	Database         *DatabaseStats        `json:"database,omitempty"`
+	GoRuntime        *GoRuntimeStats       `json:"goRuntime,omitempty"`
 	// MemoryBreakdown is populated only for /api/perf?mem=1 (an O(tx+obs)
 	// walk, opt-in so the normal hot endpoint stays cheap). It sizes the
 	// flood-forward multiplication (store memory diagnostics) and where the
@@ -624,10 +633,15 @@ type ComputedNodeStats struct {
 	SnrMean             float64     `json:"snrMean"`
 	SnrStdDev           float64     `json:"snrStdDev"`
 	RelayPct            float64     `json:"relayPct"`
-	TotalPackets        int         `json:"totalPackets"`
-	UniqueObservers     int         `json:"uniqueObservers"`
-	UniquePeers         int         `json:"uniquePeers"`
-	AvgPacketsPerDay    *float64    `json:"avgPacketsPerDay"`
+	// ForwardedCertain counts the packets an observer saw this node relay
+	// (its hop prefix in an observed path is unique, at the pathTrust size or
+	// more), a lower bound; ForwardedPerDay is null under minCoveredHours.
+	ForwardedCertain int      `json:"forwardedCertain"`
+	ForwardedPerDay  *float64 `json:"forwardedPerDay"`
+	TotalPackets     int      `json:"totalPackets"`
+	UniqueObservers  int      `json:"uniqueObservers"`
+	UniquePeers      int      `json:"uniquePeers"`
+	AvgPacketsPerDay *float64 `json:"avgPacketsPerDay"`
 }
 
 type NodeAnalyticsResponse struct {
@@ -1038,7 +1052,7 @@ type ObserverResp struct {
 	// chip and banner clear automatically.
 	ClockNaive        bool        `json:"clock_naive"`
 	ClockSkewSeconds  interface{} `json:"clock_skew_seconds"`
-	ClockSkewCount24h int         `json:"clock_skew_count_24h"`
+	ClockSkewCount24h int         `json:"clock_skew_count_24h"` // events on the UTC day of clock_last_naive_at
 	ClockLastNaiveAt  interface{} `json:"clock_last_naive_at"`
 	// Issue #1290: firmware 1.16 `repeat` flag — true=repeater,
 	// false=listener-only, nil=unknown (legacy observer never sent the

@@ -272,6 +272,12 @@ func certainFor(tx *StoreTx, pk string, pm *prefixMap) bool {
 	if tx == nil || pk == "" || tx.noEvidence() {
 		return false
 	}
+	return certainSent(tx, pk) || certainForwarded(tx, pk, pm, false)
+}
+
+// certainSent: the decoded packet names pk as its sender (an advert's
+// pubKey, an anonymous request's srcPubKey).
+func certainSent(tx *StoreTx, pk string) bool {
 	if tx.DecodedJSON != "" && strings.Contains(tx.DecodedJSON, "ubKey") {
 		if d := tx.ParsedDecoded(); d != nil {
 			for _, f := range []string{"pubKey", "srcPubKey"} {
@@ -281,8 +287,19 @@ func certainFor(tx *StoreTx, pk string, pm *prefixMap) bool {
 			}
 		}
 	}
+	return false
+}
+
+// certainForwarded: an observed path holds pk's hop at a hash size whose
+// prefix no other node shares, so pk relayed this packet. With trusted, the
+// hop must also be at least pathTrust bytes long: liveness accepts a unique
+// 1-byte prefix, crediting a relay to the node does not (certainHopNode).
+func certainForwarded(tx *StoreTx, pk string, pm *prefixMap, trusted bool) bool {
 	for _, obs := range tx.Observations {
 		if obs == nil || !uniqueHopPrefix(pk, int(obs.relayHopHexLen), pm) {
+			continue
+		}
+		if trusted && !packetpath.MeetsPathTrust(int(obs.relayHopHexLen)/2, pm.trust) {
 			continue
 		}
 		for pos := 0; ; {

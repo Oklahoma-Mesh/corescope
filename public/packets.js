@@ -752,7 +752,6 @@
   // observer-filter dropdown when observers resolve after the filter UI is
   // already built (decouples observer fetch from row render).
   let _rebuildObserverMenu = null;
-  let regionMap = {};
   function typeName(t) { return window.PayloadLabels.api.displayName(t); }
   const isMobile = window.innerWidth <= 1024;
   const PACKET_LIMIT = isMobile ? 1000 : 50000;
@@ -1486,7 +1485,6 @@
     directPacketHash = null;
     groupByHash = true;
     filters = {};
-    regionMap = {};
   }
 
   async function loadObservers() {
@@ -1504,7 +1502,11 @@
       // Rows drawn before observers arrived show raw observer ids (a 64-char
       // pubkey under Full Names). Redraw them with names and re-measure:
       // grow() alone would leave the Observer column at the id's width.
-      if (_colFit) renderTableRows().then(() => { if (_colFit) _colFit.refit(); });
+      // A Region or Observer sort that ran before observers arrived sorted on
+      // empty names; sort again now they are known.
+      const sortNeedsObservers = _packetSortColumn === 'region' || _packetSortColumn === 'observer';
+      if (sortNeedsObservers) sortPacketsArray();
+      if (_colFit || sortNeedsObservers) renderTableRows().then(() => { if (_colFit) _colFit.refit(); });
     } catch {}
   }
 
@@ -1665,6 +1667,7 @@
           style="width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-family:var(--mono);font-size:13px;background:var(--input-bg);color:var(--text)">
         <div id="packetFilterError" style="color:var(--status-red);font-size:11px;margin-top:2px;display:none"></div>
         <div id="packetFilterCount" style="color:var(--text-muted);font-size:11px;margin-top:2px;display:none"></div>
+        <div id="packetFilterNote" style="color:var(--text-muted);font-size:11px;margin-top:2px;display:none"></div>
       </div>
       <div class="filter-bar" id="pktFilters">
         <button class="btn filter-toggle-btn" id="filterToggleBtn">Filters ▾</button>
@@ -2990,13 +2993,17 @@
       case 'type': accessor = function(p) { return typeName(p.payload_type); }; break;
       case 'hash': accessor = function(p) { return p.hash || ''; }; break;
       case 'observer': accessor = function(p) { return obsName(p.observer_id); }; break;
-      case 'size': accessor = function(p) { return p.packet_size || 0; }; break;
-      case 'hb': accessor = function(p) { return p.hash_byte_count != null ? p.hash_byte_count : (p.hash_size || 0); }; break;
+      // Each accessor reads what its column shows (buildGroupRowHtml, buildFlatRowHtml).
+      case 'size': accessor = function(p) { return p.raw_hex ? Math.floor(p.raw_hex.length / 2) : 0; }; break;
+      case 'hb': accessor = function(p) { return p.payload_type === 9 ? 0 : (pathHashSize(p.raw_hex) || 0); }; break;
+      // The cell shows the count only above 1, and nothing on a flat row.
       case 'rpt': accessor = function(p) {
-        try { var pj = typeof p.path_json === 'string' ? JSON.parse(p.path_json) : p.path_json; return Array.isArray(pj) ? pj.length : 0; } catch(e) { return 0; }
+        if (p._isObservation) return 0;
+        var n = p.observation_count || p.count || 0;
+        return n > 1 ? n : 0;
       }; break;
       case 'scope': accessor = function(p) { return p.scope_name || ''; }; break;
-      case 'region': accessor = function(p) { return (regionMap && regionMap[p.observer_id]) || ''; }; break;
+      case 'region': accessor = function(p) { return (p.observer_id && observerMap.get(p.observer_id)?.iata) || ''; }; break;
       case 'path': accessor = function(p) {
         try { var pj = typeof p.path_json === 'string' ? JSON.parse(p.path_json) : p.path_json; return Array.isArray(pj) ? pj.join(',') : ''; } catch(e) { return ''; }
       }; break;
@@ -3007,6 +3014,11 @@
     var isNumeric = (col === 'size' || col === 'hb' || col === 'rpt');
     var isDate = (col === 'time');
 
+    // One key per row, not two accessor calls per comparison: pathHashSize
+    // per comparison made HB about 3x slower on 50,000 rows.
+    var keys = new Map();
+    for (var i = 0; i < packets.length; i++) keys.set(packets[i], accessor(packets[i]));
+
     packets.sort(function(a, b) {
       // Most packets carry no scope (FLOOD and DIRECT cannot), so an ascending
       // sort would bury every scoped row under a wall of dashes. Pin the empties
@@ -3015,7 +3027,7 @@
         var aHasScope = a.scope_name ? 1 : 0, bHasScope = b.scope_name ? 1 : 0;
         if (aHasScope !== bHasScope) return bHasScope - aHasScope;
       }
-      var va = accessor(a), vb = accessor(b);
+      var va = keys.get(a), vb = keys.get(b);
       var result;
       if (isDate) {
         result = TableSort.comparators.date(va, vb);
@@ -3088,6 +3100,15 @@
     const countEl = document.querySelector('#pktLeft .count');
     const groupBtn = document.getElementById('fGroup');
     if (groupBtn) groupBtn.classList.toggle('active', groupByHash);
+    const pfNote = document.getElementById('packetFilterNote');
+    if (pfNote && window.PacketFilter) {
+      // Only for an expression that is applied: a hash lookup bypasses it,
+      // and a restored expression that failed to compile has no filter.
+      const note = groupByHash && filters._packetFilter && !filters.hash
+        ? window.PacketFilter.groupedViewNote(filters._filterExpr) : '';
+      pfNote.textContent = note;
+      pfNote.style.display = note ? 'block' : 'none';
+    }
 
     // Filter to claimed/favorited nodes — pure client-side filter (no server round-trip)
     let displayPackets = packets;
@@ -3200,8 +3221,30 @@
     return (key && window.HopResolver && HopResolver.nodeForKey) ? HopResolver.nodeForKey(key) : null;
   }
 
+  // A GRP_DATA error is left out: the ingestor tries every channel key
+  // without the hash byte check the firmware does, so its inner-length
+  // errors are mostly a wrong key, not a malformed packet.
+  function isMalformedPayload(decoded) {
+    return !!(decoded && decoded.error && decoded.type !== 'GRP_DATA');
+  }
+
+  function malformedBanner(decoded) {
+    if (!isMalformedPayload(decoded)) return '';
+    return `<div class="malformed-banner"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Malformed payload: ${escapeHtml(decoded.error)}. The decoder could not parse it, so the fields below are incomplete.</div>`;
+  }
+
+  function malformedBadge(error) {
+    return `<span class="badge badge-danger" title="The payload could not be decoded: ${escapeHtml(error)}">Malformed</span>`;
+  }
+
   function getDetailPreview(decoded) {
     if (!decoded) return '';
+    // The decoder could not parse the payload (decoded.error, cmd/ingestor
+    // decoder.go: too short for its type). GRP_DATA keeps its own channel
+    // label below (isMalformedPayload).
+    if (isMalformedPayload(decoded)) {
+      return `${malformedBadge(decoded.error)} <span class="muted">${escapeHtml(decoded.type || '')}: ${escapeHtml(decoded.error)}</span>`;
+    }
     // Channel messages (GRP_TXT) — show channel name and message text
     if (decoded.type === 'CHAN' && decoded.text) {
       const ch = decoded.channel ? `<span class="chan-tag">${escapeHtml(decoded.channel)}</span> ` : '';
@@ -3479,17 +3522,20 @@
     // Single source of truth — derived from the same bytes we display, so a
     // post-#882 per-obs raw_hex with a different path length than the top-level
     // packet's raw_hex still gets accurate byte highlights.
-    const obsRawHexForRanges = effectivePkt.raw_hex || pkt.raw_hex || '';
-    const ranges = obsRawHexForRanges
-      ? computeBreakdownRanges(obsRawHexForRanges, pkt.route_type, pkt.payload_type)
+    const obsRawHex = effectivePkt.raw_hex || pkt.raw_hex || '';
+    // An observer can receive a different route type than the transmission
+    // row records (a transport flood one observer hears as a plain flood):
+    // the bytes shown are this observation's, so read its own header.
+    const shownRouteType = rawHexRouteType(obsRawHex) ?? pkt.route_type;
+    const ranges = obsRawHex
+      ? computeBreakdownRanges(obsRawHex, shownRouteType, pkt.payload_type)
       : [];
 
     // Cross-check: hop count from raw_hex path_len byte vs path_json length
-    const obsRawHex = effectivePkt.raw_hex || pkt.raw_hex || '';
     let rawHopCount = null;
     if (obsRawHex.length >= 4) {
       // path_len byte position depends on route type
-      const plOff = getPathLenOffset(pkt.route_type);
+      const plOff = getPathLenOffset(shownRouteType);
       const plByte = parseInt(obsRawHex.slice(plOff * 2, plOff * 2 + 2), 16);
       if (!isNaN(plByte)) rawHopCount = plByte & 0x3F;
     }
@@ -3510,8 +3556,8 @@
           if (nd?.node?.lat && nd.node.lon) { senderLat = nd.node.lat; senderLon = nd.node.lon; }
         }
         if (senderLat == null && senderName) {
-          const sd = await api(`/nodes/search?q=${encodeURIComponent(senderName)}`, { ttl: 30000 }).catch(() => null);
-          const match = sd?.nodes?.[0];
+          const sd = await api(nodeByNamePath(senderName), { ttl: 30000 }).catch(() => null);
+          const match = pickNodeByName(sd?.nodes, senderName).node;
           if (match?.lat && match.lon) { senderLat = match.lat; senderLon = match.lon; }
         }
       } catch {}
@@ -3549,7 +3595,7 @@
     }
 
     // Same rule as the Channels view: a flood heard at 0 hops still has a size.
-    const hashSize = pathHashSize(pkt.raw_hex);
+    const hashSize = pathHashSize(obsRawHex);
 
     const size = effectivePkt.raw_hex ? Math.floor(effectivePkt.raw_hex.length / 2) : (pkt.raw_hex ? Math.floor(pkt.raw_hex.length / 2) : 0);
     const typeName = payloadTypeName(pkt.payload_type);
@@ -3580,22 +3626,13 @@
     const obsCount = data.observation_count || observations.length || 1;
     const uniqueObservers = new Set(observations.map(o => o.observer_id)).size;
 
-    // Propagation time: spread between first and last observation
-    let propagationHtml = '—';
+    // Receive spread: first to last observation (formatReceiveSpread, app.js).
+    let spreadHtml = '—';
     if (observations.length >= 2) {
       const times = observations.map(o => new Date(o.timestamp).getTime()).filter(t => !isNaN(t));
       if (times.length >= 2) {
-        const first = Math.min(...times);
-        const last = Math.max(...times);
-        const spread = last - first;
-        if (spread < 1000) {
-          propagationHtml = `${spread}ms`;
-        } else if (spread < 60000) {
-          propagationHtml = `${(spread / 1000).toFixed(1)}s`;
-        } else {
-          propagationHtml = `${(spread / 60000).toFixed(1)}m`;
-        }
-        propagationHtml += ` <span style="color:var(--text-muted);font-size:0.85em">(${obsCount} obs × ${uniqueObservers} observers)</span>`;
+        spreadHtml = formatReceiveSpread(Math.max(...times) - Math.min(...times))
+          + ` <span style="color:var(--text-muted);font-size:0.85em">(${obsCount} obs × ${uniqueObservers} observers)</span>`;
       }
     }
 
@@ -3624,9 +3661,9 @@
             if (nodeData.node.name) locationHtml = `${escapeHtml(nodeData.node.name)} — ${locationHtml}`;
             locationHtml += ` <a href="#/map?node=${encodeURIComponent(locationNodeKey)}" class="loc-map-link"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-map-pin"/></svg>map</a>`;
           } else if (senderName && !senderKey) {
-            // Search by name
-            const searchData = await api(`/nodes/search?q=${encodeURIComponent(senderName)}`, { ttl: 30000 }).catch(() => null);
-            const match = searchData && searchData.nodes && searchData.nodes[0];
+            // Search by name: only a node that alone has the name (unverified text).
+            const searchData = await api(nodeByNamePath(senderName), { ttl: 30000 }).catch(() => null);
+            const match = pickNodeByName(searchData && searchData.nodes, senderName).node;
             if (match && match.lat && match.lon) {
               locationNodeKey = match.public_key;
               locationHtml = `${match.lat.toFixed(5)}, ${match.lon.toFixed(5)}`;
@@ -3638,9 +3675,10 @@
       }
     }
 
-    const anomalyBanner = decoded.anomaly
-      ? `<div class="anomaly-banner" style="background:var(--warning, #f0ad4e); color:#000; padding:8px 12px; border-radius:4px; margin-bottom:8px; font-weight:600;"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Anomaly: ${escapeHtml(decoded.anomaly)}</div>`
-      : '';
+    const anomaly = decoded.anomaly || packetAnomaly(pkt.payload_type, shownRouteType, decoded);
+    const anomalyBanner = (anomaly
+      ? `<div class="anomaly-banner" style="background:var(--warning, #f0ad4e); color:#000; padding:8px 12px; border-radius:4px; margin-bottom:8px; font-weight:600;"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Anomaly: ${escapeHtml(anomaly)}</div>`
+      : '') + malformedBanner(decoded);
 
     // Hop count display: use pathHops length (= effective observation's path_json).
     // The raw_hex/path_json mismatch warning is logged above for diagnostics; the UI
@@ -3650,14 +3688,15 @@
       ? `<span style="font-size:0.8em;color:var(--text-muted);margin-left:6px">(observation ${observations.indexOf(currentObs) + 1} of ${observations.length})</span>`
       : '';
 
-    // #1279 P2 #3 — Transport codes detail row (firmware/src/Packet.h:46,
-    // parsed at cmd/server/decoder.go:492-498). Present on TRANSPORT_FLOOD/
-    // TRANSPORT_DIRECT routes only.
+    // #1279 P2 #3 — Transport codes detail row (firmware/src/Packet.h:46).
+    // Read from the shown bytes, as the decoder does (bytes 1-4 on a
+    // TRANSPORT_FLOOD/TRANSPORT_DIRECT header): decoded_json holds only the
+    // payload, not the codes.
     var tcCode1 = '—', tcCode2 = '—', tcShow = false;
-    if (decoded.transportCodes) {
+    if (isTransportRoute(shownRouteType) && obsRawHex.length >= 10) {
       tcShow = true;
-      if (decoded.transportCodes.code1) tcCode1 = String(decoded.transportCodes.code1).toUpperCase();
-      if (decoded.transportCodes.code2) tcCode2 = String(decoded.transportCodes.code2).toUpperCase();
+      tcCode1 = obsRawHex.slice(2, 6).toUpperCase();
+      tcCode2 = obsRawHex.slice(6, 10).toUpperCase();
     }
     var transportCodesRow = tcShow
       ? `<dt>Transport Codes</dt><dd class="transport-codes">Code1: <code>${escapeHtml(tcCode1)}</code> · Code2: <code>${escapeHtml(tcCode2)}</code></dd>`
@@ -3709,10 +3748,10 @@
         ${effectivePkt.radio ? `<dt>Radio</dt><dd data-testid="detail-radio" title="Radio setting the observer was on when it heard this packet">${radioSettingHtml(effectivePkt.radio)}</dd>` : ''}
         ${locationHtml ? `<dt>Location</dt><dd>${locationHtml}</dd>` : ''}
         <dt>SNR / RSSI</dt><dd>${snr != null ? snr + ' dB' : '—'} / ${rssi != null ? rssi + ' dBm' : '—'}</dd>
-        <dt>Route Type</dt><dd>${routeTypeName(pkt.route_type)}</dd>
-        ${pkt.scope_name != null ? `<dt>Scope</dt><dd>${pkt.scope_name !== '' ? escapeHtml(pkt.scope_name) : '<span style="color:var(--text-muted)">unknown scope</span>'}</dd>` : ''}
+        <dt>Route Type</dt><dd>${routeTypeName(shownRouteType)}</dd>
+        ${pkt.scope_name != null && isTransportRoute(shownRouteType) ? `<dt>Scope</dt><dd>${pkt.scope_name !== '' ? escapeHtml(pkt.scope_name) : '<span style="color:var(--text-muted)">unknown scope</span>'}</dd>` : ''}
         ${hashSize ? `<dt>Hash Size</dt><dd>${hashSize} byte${hashSize !== 1 ? 's' : ''}</dd>` : ''}
-        <dt>Propagation</dt><dd>${propagationHtml}</dd>
+        <dt title="First to last receive time, whole seconds, from each observer's clock or the ingest time">Receive spread</dt><dd>${spreadHtml}</dd>
         ${transportCodesRow}
         ${rawCustomRow}
         ${effectivePkt.direction ? `<dt>Direction</dt><dd>${escapeHtml(effectivePkt.direction)}</dd>` : ''}
@@ -3730,7 +3769,7 @@
         ${hasRawHex ? `<div class="hex-legend">${buildHexLegend(ranges)}</div>
         <div class="hex-dump">${createColoredHexDump(effectivePkt.raw_hex || pkt.raw_hex, ranges)}</div>` : ''}
 
-        ${hasRawHex ? buildFieldTable(effectivePkt.raw_hex ? effectivePkt : pkt, decoded, pathHops, ranges, pathEntries) : buildDecodedTable(decoded)}
+        ${hasRawHex ? buildFieldTable(Object.assign({}, effectivePkt.raw_hex ? effectivePkt : pkt, { route_type: shownRouteType }), decoded, pathHops, ranges, pathEntries) : buildDecodedTable(decoded)}
       </details>` : ''}
 
       ${observations.length > 1 ? `
@@ -3930,8 +3969,18 @@
     let off = 1;
     if (isTransportRoute(pkt.route_type)) {
       rows += sectionRow('Transport Codes', 'section-transport');
-      rows += fieldRow(off, 'Next Hop', buf.slice(off * 2, (off + 2) * 2), '');
-      rows += fieldRow(off + 2, 'Last Hop', buf.slice((off + 2) * 2, (off + 4) * 2), '');
+      // Firmware docs/packet_format.md: code 1 is calculated from the region
+      // scope (0 = wildcard, RegionMap.cpp), code 2 is reserved (always 0).
+      // Codes { 0, 0 } on TRANSPORT_DIRECT mark a zero-hop contact share,
+      // "send this nowhere" (sendZeroHop, isShare in simple_repeater).
+      const scopeCode = buf.slice(off * 2, (off + 2) * 2);
+      const code2 = buf.slice((off + 2) * 2, (off + 4) * 2);
+      const scopeZero = scopeCode === '0000';
+      const scopeNote = scopeCode.length !== 4 ? ''
+        : scopeZero && code2 === '0000' && pkt.route_type === 3 ? 'zero-hop share, not forwarded'
+        : scopeZero ? 'unscoped' : 'region scope';
+      rows += fieldRow(off, 'Scope Code', scopeCode, scopeNote);
+      rows += fieldRow(off + 2, 'Code 2', code2, 'reserved');
       off += 4;
     }
 
@@ -3943,7 +3992,12 @@
     // At 0 hops the size bits mean something only on a flood (sendFlood sets
     // them before the first hop); pathHashSize holds that rule for every page.
     const encodedHashSize = pathHashSize(buf);
-    const pathLenDesc = hashCountVal !== 0
+    // TRACE (firmware Mesh.cpp): the header path holds one SNR byte per hop
+    // that forwarded it; the route's hashes sit in the payload.
+    const isTrace = decoded.type === 'TRACE';
+    const pathLenDesc = isTrace
+      ? (isNaN(pathByte0) ? '' : `${hashCountVal} SNR byte${hashCountVal !== 1 ? 's' : ''}, one per hop completed`)
+      : hashCountVal !== 0
       ? `hash_size=${hashSizeVal} byte${hashSizeVal !== 1 ? 's' : ''}, hash_count=${hashCountVal}`
       : (encodedHashSize
         ? `hash_size=${encodedHashSize} byte${encodedHashSize !== 1 ? 's' : ''}, hash_count=0`
@@ -3952,9 +4006,21 @@
     off += 1;
 
     // Path — render hops from path_json (what this observation reported).
-    // Byte offsets advance by hashSize * pathHops.length to match.
+    // Byte offsets advance by hashSize * pathHops.length to match. A TRACE's
+    // header path is SNR bytes instead; its route is in the payload.
     const hashSize = isNaN(pathByte0) ? 1 : ((pathByte0 >> 6) + 1);
-    if (pathHops.length > 0) {
+    if (isTrace) {
+      const snrCount = isNaN(pathByte0) ? 0 : hashCountVal;
+      if (snrCount > 0) {
+        rows += sectionRow('SNR Path (' + snrCount + ' hop' + (snrCount !== 1 ? 's' : '') + ' completed)', 'section-path');
+        for (let i = 0; i < snrCount; i++) {
+          const b = parseInt(buf.slice((off + i) * 2, (off + i) * 2 + 2), 16);
+          const snr = isNaN(b) ? null : ((b << 24) >> 24) / 4; // int8, quarter dB
+          rows += fieldRow(off + i, 'SNR (hop ' + i + ')', snr == null ? '—' : (snr >= 0 ? '+' : '') + snr.toFixed(2) + ' dB', '');
+        }
+        off += hashSize * snrCount; // firmware never sets size bits on a TRACE
+      }
+    } else if (pathHops.length > 0) {
       rows += sectionRow('Path (' + pathHops.length + ' hops)', 'section-path');
       for (let i = 0; i < pathHops.length; i++) {
         const hopOff = off + i * hashSize;
@@ -3964,16 +4030,6 @@
         rows += fieldRow(hopOff, label, hex, '');
       }
       off += hashSize * pathHops.length;
-    }
-
-    // TRACE SNR values (from header path bytes, decoded by backend)
-    if (decoded.type === 'TRACE' && decoded.snrValues && decoded.snrValues.length > 0) {
-      rows += sectionRow('SNR Path (' + decoded.snrValues.length + ' hops completed)', 'section-path');
-      for (let i = 0; i < decoded.snrValues.length; i++) {
-        const snr = decoded.snrValues[i];
-        const snrStr = (snr >= 0 ? '+' : '') + snr.toFixed(2) + ' dB';
-        rows += fieldRow('', 'SNR (hop ' + i + ')', snrStr, '');
-      }
     }
 
     // Payload
@@ -3999,24 +4055,45 @@
           rows += fieldRow(fOff, 'Node Name', decoded.pubKey ? `<a href="#/nodes/${encodeURIComponent(decoded.pubKey)}" class="hop-link hop-named" data-hop-link="true">${escapeHtml(decoded.name || '')}</a>` : escapeHtml(decoded.name || ''), '');
         }
       }
-    } else if (decoded.type === 'GRP_TXT') {
-      const hashHex = decoded.channelHashHex || (decoded.channelHash != null ? decoded.channelHash.toString(16).padStart(2, '0').toUpperCase() : '??');
-      const statusLabel = decoded.decryptionStatus === 'no_key' ? '(no key)' : decoded.decryptionStatus === 'decryption_failed' ? '(decryption failed)' : '';
-      rows += fieldRow(off, 'Channel Hash', `0x${hashHex} ${statusLabel}`, '');
-      rows += fieldRow(off + 1, 'MAC (2B)', decoded.mac || '', '');
-      rows += fieldRow(off + 3, 'Encrypted Data', truncate(decoded.encryptedData || '', 30), '');
-    } else if (decoded.type === 'CHAN') {
-      rows += fieldRow(off, 'Channel', escapeHtml(decoded.channel || `0x${(decoded.channelHash || 0).toString(16)}`), '');
-      rows += fieldRow(off + 1, 'Sender', escapeHtml(decoded.sender || '—'), '');
-      if (decoded.sender_timestamp) rows += fieldRow(off + 2, 'Sender Time', escapeHtml(String(decoded.sender_timestamp)), '');
+    } else if (decoded.type === 'GRP_TXT' || decoded.type === 'CHAN' || decoded.type === 'GRP_DATA') {
+      rows += channelEnvelopeRows(off, buf, decoded);
+    } else if (decoded.type === 'MULTIPART') {
+      // Firmware Mesh.cpp: byte 0 = (parts remaining << 4) | inner payload type.
+      const remaining = decoded.remaining != null ? Number(decoded.remaining) : null;
+      rows += fieldRow(off, 'Remaining / Type', '0x' + (buf.slice(off * 2, off * 2 + 2) || '??'),
+        (remaining != null ? remaining + ' more part' + (remaining !== 1 ? 's' : '') + ', ' : '') + escapeHtml(decoded.innerTypeName || ''));
+      if (decoded.innerAckCrc) {
+        rows += fieldRow(off + 1, 'ACK Checksum (4B)', decoded.innerAckCrc, 'uint32 little-endian');
+        if (decoded.innerAckAttempt != null) rows += fieldRow(off + 5, 'Attempt (ext)', String(Number(decoded.innerAckAttempt)), 'extended ACK, 0 for attempts 0-3');
+        if (decoded.innerAckRand != null) rows += fieldRow(off + 6, 'Random', '0x' + Number(decoded.innerAckRand).toString(16).padStart(2, '0'), 'extended ACK');
+      } else if (decoded.innerPayload) {
+        rows += fieldRow(off + 1, 'Inner Payload', truncate(decoded.innerPayload, 30), escapeHtml(decoded.innerTypeName || ''));
+      }
     } else if (decoded.type === 'ACK') {
-      rows += fieldRow(off, 'Checksum (4B)', decoded.ackChecksum || '', '');
+      rows += fieldRow(off, 'Checksum (4B)', decoded.extraHash || '', 'uint32 little-endian');
+      // Firmware BaseChatMesh.cpp: the sender writes its attempt number only
+      // from attempt 4 on, so 0 here covers attempts 0 to 3.
+      if (decoded.ackAttempt != null) rows += fieldRow(off + 4, 'Attempt (ext)', String(Number(decoded.ackAttempt)), 'extended ACK, 0 for attempts 0-3');
+      if (decoded.ackRand != null) rows += fieldRow(off + 5, 'Random', '0x' + Number(decoded.ackRand).toString(16).padStart(2, '0'), 'extended ACK');
     } else if (decoded.type === 'TRACE') {
       rows += fieldRow(off, 'Trace Tag (4B)', decoded.tag ? '0x' + decoded.tag.toString(16).toUpperCase().padStart(8, '0') : '—', '');
       rows += fieldRow(off + 4, 'Auth Code (4B)', decoded.authCode ? '0x' + decoded.authCode.toString(16).toUpperCase().padStart(8, '0') : '—', '');
       rows += fieldRow(off + 8, 'Flags', decoded.traceFlags != null ? '0x' + decoded.traceFlags.toString(16).padStart(2, '0') : '—', decoded.traceFlags != null ? 'hash_size=' + (1 << (decoded.traceFlags & 0x03)) + ' byte(s)' : '');
-      if (decoded.pathData) {
-        rows += fieldRow(off + 9, 'Route Hops', decoded.pathData.toUpperCase(), pathHops.length + ' hop(s)');
+      // Route hashes, (1 << flags bits 0-1) bytes each; the first SNR-count
+      // of them have forwarded this copy. The packet hash includes path_len,
+      // so each leg is its own packet: the rest may forward a later copy.
+      const traceSz = decoded.traceFlags != null ? 1 << (decoded.traceFlags & 0x03) : 1;
+      const completed = isNaN(pathByte0) ? 0 : hashCountVal;
+      if (decoded.pathData && pathHops.length > 0) {
+        rows += sectionRow('Route (' + Math.min(completed, pathHops.length) + ' of ' + pathHops.length + ' hops so far)', 'section-path');
+        for (let i = 0; i < pathHops.length; i++) {
+          const hex = String(pathHops[i] || '').toUpperCase();
+          const hopHtml = HopDisplay.renderHop(hex, hopEntries && hopEntries[i]);
+          const label = `Hop ${i} — <span class="detail-hop-name" data-hop-idx="${i}">${hopHtml}</span>`;
+          rows += fieldRow(off + 9 + i * traceSz, label, hex, i < completed ? 'forwarded' : 'not yet in this copy');
+        }
+      } else if (decoded.pathData) {
+        rows += fieldRow(off + 9, 'Route Hops', decoded.pathData.toUpperCase(), '');
       }
     } else if (decoded.type === 'ANON_REQ') {
       // #1864: ANON_REQ layout differs from REQ — the source is a FULL 32-byte
@@ -4090,13 +4167,15 @@
       rows += fieldRow(off, 'Dest Hash (1B)', decoded.destHash || '', '');
       rows += fieldRow(off + 1, 'Src Hash (1B)', decoded.srcHash || '', '');
       rows += fieldRow(off + 2, 'MAC (2B)', decoded.mac || '', '');
-      rows += fieldRow(off + 4, 'Encrypted Data', truncate(decoded.encryptedData || '', 30), '');
+      // PATH: the decoder names its ciphertext pathData (decodePathPayload).
+      rows += fieldRow(off + 4, 'Encrypted Data', truncate(decoded.encryptedData || decoded.pathData || '', 30), '');
     } else {
       rows += fieldRow(off, 'Raw', truncate(buf.slice(off * 2), 40), '');
     }
 
-    if (decoded.anomaly) {
-      rows += `<tr class="anomaly-row" style="background:var(--warning, #f0ad4e); color:#000; font-weight:600;"><td colspan="2"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Anomaly</td><td colspan="2">${escapeHtml(decoded.anomaly)}</td></tr>`;
+    const anomaly = decoded.anomaly || packetAnomaly(pkt.payload_type, pkt.route_type, decoded);
+    if (anomaly) {
+      rows += `<tr class="anomaly-row" style="background:var(--warning, #f0ad4e); color:#000; font-weight:600;"><td colspan="2"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Anomaly</td><td colspan="2">${escapeHtml(anomaly)}</td></tr>`;
     }
 
     return `<table class="field-table">
@@ -4108,6 +4187,32 @@
   function sectionRow(label, cls) {
     return `<tr class="section-row${cls ? ' ' + cls : ''}"><td colspan="4">${label}</td></tr>`;
   }
+  // GRP_TXT, its decrypted form CHAN, and GRP_DATA share one envelope
+  // (firmware docs/payloads.md): channel hash (1), MAC (2), ciphertext. The
+  // decoder's fields come first, the shown bytes are the fallback (the
+  // ingestor drops mac and encryptedData once it decrypts); what was decrypted
+  // follows without an offset.
+  function channelEnvelopeRows(off, buf, decoded) {
+    const fromBuf = (a, b) => buf.slice(a * 2, b * 2).toUpperCase();
+    const hashHex = decoded.channelHashHex || fromBuf(off, off + 1) || '??';
+    const status = decoded.decryptionStatus === 'no_key' ? 'no key'
+      : decoded.decryptionStatus === 'decryption_failed' ? 'decryption failed'
+      : decoded.decryptionStatus === 'decrypted' ? 'decrypted' : '';
+    const hashNote = [decoded.channel ? escapeHtml(decoded.channel) : '', status, decoded.error ? escapeHtml(decoded.error) : ''].filter(Boolean).join(', ');
+    let rows = fieldRow(off, 'Channel Hash', '0x' + escapeHtml(hashHex), hashNote);
+    rows += fieldRow(off + 1, 'MAC (2B)', escapeHtml((decoded.mac || '').toUpperCase()) || fromBuf(off + 1, off + 3), '');
+    rows += fieldRow(off + 3, 'Encrypted Data', truncate((decoded.encryptedData || '').toUpperCase() || fromBuf(off + 3, buf.length / 2), 30), '');
+    if (decoded.type === 'CHAN') {
+      rows += fieldRow('', 'Sender', escapeHtml(decoded.sender || '—'), 'decrypted');
+      if (decoded.sender_timestamp) rows += fieldRow('', 'Sender Time', escapeHtml(String(decoded.sender_timestamp)), 'decrypted');
+    } else if (decoded.type === 'GRP_DATA' && decoded.decryptionStatus === 'decrypted') {
+      if (decoded.dataType != null) rows += fieldRow('', 'Data Type', '0x' + Number(decoded.dataType).toString(16).padStart(4, '0').toUpperCase(), 'decrypted');
+      if (decoded.dataLen != null) rows += fieldRow('', 'Data Length', String(Number(decoded.dataLen)), 'decrypted');
+      if (decoded.decryptedBlob) rows += fieldRow('', 'Data', escapeHtml(truncate(decoded.decryptedBlob, 30)), 'decrypted');
+    }
+    return rows;
+  }
+
   function fieldRow(offset, name, value, desc) {
     return `<tr><td class="mono">${offset}</td><td>${name}</td><td class="mono">${value}</td><td class="text-muted">${desc || ''}</td></tr>`;
   }
@@ -4191,6 +4296,7 @@
     if (d.anomaly) {
       html += '<div class="anomaly-banner" style="background:var(--warning, #f0ad4e); color:#000; padding:8px 12px; border-radius:4px; margin-bottom:8px; font-weight:600;"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg> Anomaly: ' + escapeHtml(d.anomaly) + '</div>';
     }
+    html += malformedBanner(d.payload);
 
     // Header section
     html += '<div class="byop-section">'
@@ -4200,13 +4306,18 @@
       + kv('Payload Type', payloadTypeName(h.payloadType))
       + kv('Version', h.payloadVersion)
       + kv('Size', size + ' bytes')
+      + (d.transportCodes ? kv('Transport Codes', 'Code1: <code>' + escapeHtml(d.transportCodes.code1 || '') + '</code> · Code2: <code>' + escapeHtml(d.transportCodes.code2 || '') + '</code>') : '')
       + '</div></div>';
 
-    // Path section
+    // Path section. A TRACE's path is its route from the payload, and
+    // hopsCompleted counts the SNR bytes: the hops that forwarded this copy.
     if (path.hops && path.hops.length) {
+      const pathTitle = path.hopsCompleted != null
+        ? 'Route (' + Math.min(Number(path.hopsCompleted), path.hops.length) + ' of ' + path.hops.length + ' hops so far)'
+        : 'Path (' + path.hops.length + ' hops)';
       html += '<div class="byop-section">'
-        + '<div class="byop-section-title">Path (' + path.hops.length + ' hops)</div>'
-        + '<div class="byop-path">' + path.hops.map(function(hop) { return '<span class="hop">' + hop + '</span>'; }).join('<span class="arrow">→</span>') + '</div>'
+        + '<div class="byop-section-title">' + pathTitle + '</div>'
+        + '<div class="byop-path">' + path.hops.map(function(hop) { return '<span class="hop">' + escapeHtml(hop) + '</span>'; }).join('<span class="arrow">→</span>') + '</div>'
         + '</div>';
     }
 
@@ -4217,9 +4328,9 @@
     for (const [k, v] of Object.entries(p)) {
       if (v === null || v === undefined) continue;
       if (typeof v === 'object') {
-        html += kv(k, '<pre class="byop-pre">' + JSON.stringify(v, null, 2) + '</pre>');
+        html += kv(escapeHtml(k), '<pre class="byop-pre">' + escapeHtml(JSON.stringify(v, null, 2)) + '</pre>');
       } else {
-        html += kv(k, String(v));
+        html += kv(escapeHtml(k), escapeHtml(String(v)));
       }
     }
     // Special handling for advert signature validation
@@ -4243,13 +4354,6 @@
   function kv(key, val) {
     return '<div class="byop-row"><span class="byop-key">' + key + '</span><span class="byop-val">' + val + '</span></div>';
   }
-
-  // Load regions from config API
-  (async () => {
-    try {
-      regionMap = await api('/config/regions', { ttl: 3600 });
-    } catch {}
-  })();
 
   // Observation sort modes
   const SORT_OBSERVER = 'observer';
@@ -4407,6 +4511,9 @@
       applyObserverFilter,
       renderTableRows,
       _setPackets: function(p) { packets = p; },
+      _getPackets: function() { return packets; },
+      _sortBy: function(col, dir) { _packetSortColumn = col; _packetSortDirection = dir; sortPacketsArray(); },
+      _setObserverMap: function(m) { observerMap = m; },
       _setFilter: function(k, v) { filters[k] = v; },
       _setFullNames: function(v) { showFullNames = !!v; },
     };
