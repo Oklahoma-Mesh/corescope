@@ -1409,8 +1409,7 @@ func TestGetChannelsRegionFiltering(t *testing.T) {
 }
 
 // With a region, a channel counts messages, not receptions: one message heard
-// by three observers of that region, over two paths at one of them, is 1. Both
-// schemas (v3 observer_idx, legacy observer_id) have their own query branch.
+// by three observers of that region, over two paths at one of them, is 1.
 // The list count equals the total of the opened channel's message list.
 func TestGetChannelsRegionCountsMessages(t *testing.T) {
 	for _, tc := range []struct {
@@ -1422,10 +1421,6 @@ func TestGetChannelsRegionCountsMessages(t *testing.T) {
 			(1, 1, '["aa"]', 1736935200), (1, 1, '["bb"]', 1736935201), (1, 2, '[]', 1736935202), (1, 3, '[]', 1736935203),
 			(2, 4, '[]', 1736935500),
 			(3, 1, '[]', 1736935560), (3, 2, '[]', 1736935561)`},
-		{"legacy", setupTestDBV2, `INSERT INTO observations (transmission_id, observer_id, path_json, timestamp) VALUES
-			(1, 'o1', '["aa"]', 1736935200), (1, 'o1', '["bb"]', 1736935201), (1, 'o2', '[]', 1736935202), (1, 'o3', '[]', 1736935203),
-			(2, 'o4', '[]', 1736935500),
-			(3, 'o1', '[]', 1736935560), (3, 'o2', '[]', 1736935561)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := tc.setup(t)

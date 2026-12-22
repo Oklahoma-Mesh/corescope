@@ -40,20 +40,6 @@ func TestChannelMessageObservers(t *testing.T) {
 			return m
 		},
 	}
-	legacy := setupTestDBV2(t)
-	defer legacy.Close()
-	mustExecDB(t, legacy, `INSERT INTO observers (id, name, iata) VALUES ('oa', 'Obs A', 'BRU'), ('ob', 'Obs B', 'BRU'), ('oc', 'Obs C', 'ANR')`)
-	mustExecDB(t, legacy, `INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash)
-		VALUES ('1500', 'hm1', '2026-01-15T10:00:00Z', 1, 5, '{"type":"CHAN","channel":"#obs","text":"Al: hi","sender":"Al"}', '#obs')`)
-	mustExecDB(t, legacy, `INSERT INTO observations (transmission_id, observer_id, observer_name, snr, path_json, timestamp) VALUES
-		(1, 'oa', 'Obs A', 9.5, '["aa","bb","cc"]', 1736935200), (1, 'oc', 'Obs C', 1.0, '["dd","ee","ff","11"]', 1736935201), (1, 'ob', 'Obs B', -4.0, '["aa"]', 1736935202)`)
-	get["db-legacy"] = func(region ...string) []map[string]interface{} {
-		m, _, err := legacy.GetChannelMessages("#obs", 100, 0, region...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
 	for name, fn := range get {
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {

@@ -292,7 +292,7 @@ func TestMigrationRestoresArchivedHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := applySchema(s.db); err != nil {
+	if _, err := restoreArchivedNodeHistory(s.db); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
