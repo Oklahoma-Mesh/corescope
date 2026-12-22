@@ -223,12 +223,39 @@ func TestSearchNodes(t *testing.T) {
 	defer db.Close()
 	seedTestData(t, db)
 
-	nodes, err := db.SearchNodes("Test", 10)
+	nodes, err := db.SearchNodes("Test", 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(nodes) != 3 {
 		t.Errorf("expected 3 nodes matching 'Test', got %d", len(nodes))
+	}
+}
+
+// With exact, a name matches only itself (ignoring ASCII case), even when more
+// than the limit of newer nodes contain it.
+func TestSearchNodesExactName(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, last_seen) VALUES ('bob1', 'Bob', '2026-01-01T00:00:00Z'), ('bob2', 'BOB', '2026-01-02T00:00:00Z')`)
+	for i := 0; i < 12; i++ {
+		mustExecDB(t, db, `INSERT INTO nodes (public_key, name, last_seen) VALUES ('bobby`+strconv.Itoa(i)+`', 'Bobby `+strconv.Itoa(i)+`', '2026-02-01T00:00:00Z')`)
+	}
+	loose, err := db.SearchNodes("Bob", 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range loose {
+		if n["public_key"] == "bob1" {
+			t.Fatalf("fixture: loose search should be filled by newer Bobby nodes, got bob1 in %v", loose)
+		}
+	}
+	exact, err := db.SearchNodes("Bob", 10, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exact) != 2 || exact[0]["public_key"] != "bob2" || exact[1]["public_key"] != "bob1" {
+		t.Fatalf("exact search = %v, want bob2 then bob1 (equal names only, newest first)", exact)
 	}
 }
 
@@ -1381,6 +1408,59 @@ func TestGetChannelsRegionFiltering(t *testing.T) {
 	}
 }
 
+// With a region, a channel counts messages, not receptions: one message heard
+// by three observers of that region, over two paths at one of them, is 1.
+// The list count equals the total of the opened channel's message list.
+func TestGetChannelsRegionCountsMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T) *DB
+		obs   string
+	}{
+		{"v3", func(t *testing.T) *DB { return setupTestDB(t) }, `INSERT INTO observations (transmission_id, observer_idx, path_json, timestamp) VALUES
+			(1, 1, '["aa"]', 1736935200), (1, 1, '["bb"]', 1736935201), (1, 2, '[]', 1736935202), (1, 3, '[]', 1736935203),
+			(2, 4, '[]', 1736935500),
+			(3, 1, '[]', 1736935560), (3, 2, '[]', 1736935561)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := tc.setup(t)
+			defer db.Close()
+
+			mustExecDB(t, db, `INSERT INTO observers (id, name, iata) VALUES ('o1', 'O1', 'BRU'), ('o2', 'O2', 'BRU'), ('o3', 'O3', 'BRU'), ('o4', 'O4', 'ANR')`)
+			mustExecDB(t, db, `INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, payload_type, decoded_json, channel_hash) VALUES
+				('AA', 'h1', '2026-01-15T10:00:00Z', 1, 5, '{"type":"CHAN","channel":"#public","text":"A: hi","sender":"A"}', '#public'),
+				('BB', 'h2', '2026-01-15T10:05:00Z', 1, 5, '{"type":"CHAN","channel":"#public","text":"B: yo","sender":"B"}', '#public'),
+				('CC', 'h3', '2026-01-15T10:06:00Z', 1, 5, '{"type":"GRP_TXT","channelHashHex":"A1","decryptionStatus":"no_key"}', 'enc_A1')`)
+			mustExecDB(t, db, tc.obs)
+
+			bru, err := db.GetChannels("BRU")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(bru) != 1 || bru[0]["messageCount"] != 1 {
+				t.Fatalf("BRU channels = %v, want #public with messageCount 1 (one message, four receptions)", bru)
+			}
+			if _, total, err := db.GetChannelMessages("#public", 50, 0, "BRU"); err != nil || total != 1 {
+				t.Errorf("BRU #public message list total = %d (%v), want 1, the list count", total, err)
+			}
+			all, err := db.GetChannels()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(all) != 1 || all[0]["messageCount"] != 2 {
+				t.Fatalf("all channels = %v, want #public with messageCount 2", all)
+			}
+			enc, err := db.GetEncryptedChannels("BRU")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(enc) != 1 || enc[0]["messageCount"] != 1 {
+				t.Fatalf("BRU encrypted = %v, want enc_A1 with messageCount 1 (one message, two receptions)", enc)
+			}
+		})
+	}
+}
+
 func TestNodeTelemetryFields(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -1737,9 +1817,9 @@ func TestLastValuePreservesReboot(t *testing.T) {
 	db := setupTestDB(t)
 	seedTestData(t, db)
 
-	// Hour bucket with two samples: pre-reboot (high) and post-reboot (low).
-	// With MAX(), the pre-reboot value wins and the reboot is hidden.
-	// With LAST (latest timestamp), the post-reboot value wins.
+	// Hour bucket with samples before (high) and after (low) a reboot.
+	// Reboots are found between raw samples, so the reboot lands in the
+	// first bucket and the next bucket is a normal increase from it.
 	db.conn.Exec("INSERT INTO observer_metrics (observer_id, timestamp, noise_floor, tx_air_secs, rx_air_secs, recv_errors, packets_sent, packets_recv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		"obs_rb", "2026-04-05T10:00:00Z", -110.0, 1000, 2000, 500, 400, 800) // pre-reboot baseline
 	db.conn.Exec("INSERT INTO observer_metrics (observer_id, timestamp, noise_floor, tx_air_secs, rx_air_secs, recv_errors, packets_sent, packets_recv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1759,18 +1839,20 @@ func TestLastValuePreservesReboot(t *testing.T) {
 		t.Fatalf("expected 2 rows, got %d", len(m))
 	}
 
-	// First bucket should use the LAST value (post-reboot: tx_air_secs=10).
-	// Second bucket (tx_air_secs=100) is a normal increase from 10→100.
-	// With LAST-value semantics, the second bucket should have valid deltas (not a reboot).
-	// With MAX(), first bucket would have tx_air_secs=5000, and second=100 would
-	// trigger a false reboot detection.
+	// The reboot (10:40) is in the first bucket. The second bucket covers
+	// 10:40->11:00, tx 10->100: a normal increase, not a reboot.
+	if !m[0].IsReboot {
+		t.Error("first bucket holds the 10:40 reboot")
+	}
 	if m[1].IsReboot {
-		t.Error("second bucket should NOT be flagged as reboot with LAST-value aggregation")
+		t.Error("second bucket should NOT be flagged as reboot")
 	}
 	if m[1].TxAirtimePct == nil {
 		t.Error("second bucket should have non-nil tx_airtime_pct")
 	}
-	_ = reboots // reboots list is informational
+	if len(reboots) != 1 || reboots[0] != "2026-04-05T10:40:00Z" {
+		t.Errorf("reboots = %v, want the raw 10:40 sample", reboots)
+	}
 }
 
 func TestParseWindowDuration(t *testing.T) {
@@ -1861,34 +1943,44 @@ func TestGetScopeStats(t *testing.T) {
 	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'd', ?, 1, NULL)`, now)
 	// Non-transport DIRECT (route_type=2) — inherently unscoped per MeshCore protocol (#1838)
 	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'e', ?, 2, NULL)`, now)
+	// FLOOD with a scope_name: the ingestor never writes one, but the counts
+	// must still treat FLOOD as unscoped, as the summary does.
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'f', ?, 1, '#x')`, now)
+	// TRANSPORT_DIRECT (route 3) with a scope: scoped, but not a flood.
+	db.conn.Exec(`INSERT INTO transmissions (raw_hex, hash, first_seen, route_type, scope_name) VALUES ('aa', 'g', ?, 3, '#belgium')`, now)
 
 	stats, err := db.GetScopeStats("24h")
 	if err != nil {
 		t.Fatalf("GetScopeStats: %v", err)
 	}
 	// TransportTotal still counts only routes 0+3 (transport-code-carrying).
-	if stats.Summary.TransportTotal != 3 {
-		t.Errorf("TransportTotal = %d, want 3", stats.Summary.TransportTotal)
+	if stats.Summary.TransportTotal != 4 {
+		t.Errorf("TransportTotal = %d, want 4", stats.Summary.TransportTotal)
 	}
-	if stats.Summary.Scoped != 2 {
-		t.Errorf("Scoped = %d, want 2", stats.Summary.Scoped)
+	if stats.Summary.Scoped != 3 {
+		t.Errorf("Scoped = %d, want 3", stats.Summary.Scoped)
 	}
 	// Unscoped now folds in non-transport (routes 1+2) — see #1838.
-	// 1 transport-NULL + 2 non-transport (routes 1 and 2) = 3.
-	if stats.Summary.Unscoped != 3 {
-		t.Errorf("Unscoped = %d, want 3 (1 transport-null + 2 non-transport)", stats.Summary.Unscoped)
+	// 1 transport-NULL + 3 non-transport (two route 1, one route 2) = 4.
+	if stats.Summary.Unscoped != 4 {
+		t.Errorf("Unscoped = %d, want 4 (1 transport-null + 3 non-transport)", stats.Summary.Unscoped)
 	}
 	if stats.Summary.UnknownScope != 1 {
 		t.Errorf("UnknownScope = %d, want 1", stats.Summary.UnknownScope)
 	}
 	// #2364: per-route split of Unscoped, and a Total the summary adds up to.
 	s := stats.Summary
-	if s.UnscopedTransport != 1 || s.UnscopedFlood != 1 || s.UnscopedDirect != 1 {
-		t.Errorf("unscoped split = transport %d / flood %d / direct %d, want 1/1/1",
+	if s.UnscopedTransport != 1 || s.UnscopedFlood != 2 || s.UnscopedDirect != 1 {
+		t.Errorf("unscoped split = transport %d / flood %d / direct %d, want 1/2/1",
 			s.UnscopedTransport, s.UnscopedFlood, s.UnscopedDirect)
 	}
-	if s.Total != 5 {
-		t.Errorf("Total = %d, want 5 (all routes)", s.Total)
+	if s.Total != 7 {
+		t.Errorf("Total = %d, want 7 (all routes)", s.Total)
+	}
+	// Floods are routes 0 and 1: a, b, c (route 0) plus d, f (route 1). Of
+	// those, a and b carry a scope; g (route 3) is scoped but no flood.
+	if s.FloodTotal != 5 || s.ScopedFlood != 2 {
+		t.Errorf("floodTotal %d / scopedFlood %d, want 5 / 2", s.FloodTotal, s.ScopedFlood)
 	}
 	if s.TransportTotal != s.Scoped+s.UnscopedTransport {
 		t.Errorf("transportTotal %d != scoped %d + unscopedTransport %d", s.TransportTotal, s.Scoped, s.UnscopedTransport)
@@ -1899,8 +1991,19 @@ func TestGetScopeStats(t *testing.T) {
 	if s.Total != s.Scoped+s.Unscoped {
 		t.Errorf("total %d != scoped %d + unscoped %d", s.Total, s.Scoped, s.Unscoped)
 	}
-	if len(stats.ByRegion) != 1 || stats.ByRegion[0].Name != "#belgium" || stats.ByRegion[0].Count != 1 {
-		t.Errorf("ByRegion = %+v, want [{#belgium 1}]", stats.ByRegion)
+	if len(stats.ByRegion) != 1 || stats.ByRegion[0].Name != "#belgium" || stats.ByRegion[0].Count != 2 {
+		t.Errorf("ByRegion = %+v, want [{#belgium 2}]", stats.ByRegion)
+	}
+	// The chart uses the card definitions: its buckets add up to Scoped and
+	// Unscoped. Before, the Unscoped line left out FLOOD and DIRECT.
+	var tsScoped, tsUnscoped int
+	for _, p := range stats.TimeSeries {
+		tsScoped += p.Scoped
+		tsUnscoped += p.Unscoped
+	}
+	if tsScoped != s.Scoped || tsUnscoped != s.Unscoped {
+		t.Errorf("time series sums scoped %d / unscoped %d, want %d / %d (the cards)",
+			tsScoped, tsUnscoped, s.Scoped, s.Unscoped)
 	}
 }
 

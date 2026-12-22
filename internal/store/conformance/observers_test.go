@@ -65,7 +65,7 @@ func TestObserversUpsertAndRetained(t *testing.T) {
 	eachObserversBackend(t, func(t *testing.T, b backend, w *observerstore.Writer) {
 		now := "2026-10-22T12:00:00Z"
 		// First message: no relay report, so can_relay defaults to 1 and is not "seen".
-		if err := w.Upsert("OBS1", "One", "TUL", "2026-10-22T10:00:00Z", now, observerstore.Meta{Model: "L1", NoiseFloor: -110.5}); err != nil {
+		if err := w.Upsert("OBS1", "One", "TUL", "2026-10-22T10:00:00Z", now, 1, observerstore.Meta{Model: "L1", NoiseFloor: -110.5}); err != nil {
 			t.Fatal(err)
 		}
 		checkCols(t, "insert", observerRow(t, b, "OBS1"), map[string]string{
@@ -73,7 +73,7 @@ func TestObserversUpsertAndRetained(t *testing.T) {
 			"packet_count": "1", "model": "L1", "noise_floor": "-110.5", "can_relay": "1", "can_relay_seen": "0"})
 
 		// Second: reports can_relay = 0; nil metadata keeps stored values.
-		if err := w.Upsert("OBS1", "One", "TUL", "2026-10-22T11:00:00Z", now, observerstore.Meta{CanRelay: 0, BatteryMv: 4000}); err != nil {
+		if err := w.Upsert("OBS1", "One", "TUL", "2026-10-22T11:00:00Z", now, 1, observerstore.Meta{CanRelay: 0, BatteryMv: 4000}); err != nil {
 			t.Fatal(err)
 		}
 		checkCols(t, "update", observerRow(t, b, "OBS1"), map[string]string{
@@ -95,7 +95,7 @@ func TestObserversUpsertAndRetained(t *testing.T) {
 
 		// Future-dated stored last_seen is clamped to ingestNow, then raised.
 		b.db.Exec(`UPDATE observers SET last_seen = '2030-01-01T00:00:00Z' WHERE id = 'OBS1'`)
-		w.Upsert("OBS1", "Renamed", "OKC", "2026-10-22T11:30:00Z", now, observerstore.Meta{})
+		w.Upsert("OBS1", "Renamed", "OKC", "2026-10-22T11:30:00Z", now, 1, observerstore.Meta{})
 		checkCols(t, "clamp", observerRow(t, b, "OBS1"), map[string]string{"last_seen": now})
 	})
 }
@@ -103,7 +103,7 @@ func TestObserversUpsertAndRetained(t *testing.T) {
 func TestObserversKeyTouchAndReactivate(t *testing.T) {
 	eachObserversBackend(t, func(t *testing.T, b backend, w *observerstore.Writer) {
 		for _, id := range []string{"A", "B"} {
-			if err := w.Upsert(id, id, "TUL", "2026-10-22T10:00:00Z", "2026-10-22T12:00:00Z", observerstore.Meta{}); err != nil {
+			if err := w.Upsert(id, id, "TUL", "2026-10-22T10:00:00Z", "2026-10-22T12:00:00Z", 1, observerstore.Meta{}); err != nil {
 				t.Fatal(err)
 			}
 		}

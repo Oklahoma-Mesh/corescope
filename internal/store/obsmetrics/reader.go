@@ -36,42 +36,28 @@ type Sample struct {
 	PacketsRecv *int
 }
 
+// noise_floor 0 is the firmware's value before its first calibration
+// (RadioLibWrappers.cpp sets _noise_floor = 0 on begin and reset), not a
+// reading, so every read in this file turns it into no value.
 const sampleCols = "noise_floor, tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv"
 
-// Series returns an observer's samples between since and until (either may be
-// empty), oldest first. resolution "1h" or "1d" keeps the LAST sample of each
-// bucket rather than the MAX: if a device reboots mid-bucket, the last sample
-// is the post-reboot baseline, not the pre-reboot high-water mark. Anything
-// else returns raw samples.
-func (r *Reader) Series(observerID, since, until, resolution string) ([]Sample, error) {
+// readCols is sampleCols as the readers select it.
+const readCols = "NULLIF(noise_floor, 0), tx_air_secs, rx_air_secs, recv_errors, battery_mv, packets_sent, packets_recv"
+
+// Series returns an observer's raw samples between since and until (either
+// may be empty), oldest first. The caller buckets them (1h, 1d) in Go.
+func (r *Reader) Series(observerID, since, until string) ([]Sample, error) {
 	args := []interface{}{observerID}
-	where := "observer_id = ?"
+	q := `SELECT timestamp, ` + readCols + ` FROM observer_metrics WHERE observer_id = ?`
 	if since != "" {
-		where += " AND timestamp >= ?"
+		q += " AND timestamp >= ?"
 		args = append(args, since)
 	}
 	if until != "" {
-		where += " AND timestamp <= ?"
+		q += " AND timestamp <= ?"
 		args = append(args, until)
 	}
-
-	var q string
-	switch resolution {
-	case "1h", "1d":
-		// The hour, or the UTC day for "1d", that the sample falls in, as RFC 3339.
-		f := `YYYY-MM-DD"T"HH24":00:00Z"`
-		if resolution == "1d" {
-			f = `YYYY-MM-DD"T00:00:00Z"`
-		}
-		b := `to_char("timestamp"::timestamptz AT TIME ZONE 'UTC', '` + f + `')`
-		q = `SELECT ts, ` + sampleCols + ` FROM (
-				SELECT ` + b + ` AS ts, ` + sampleCols + `,
-					ROW_NUMBER() OVER (PARTITION BY observer_id, ` + b + ` ORDER BY timestamp DESC) AS rn
-				FROM observer_metrics WHERE ` + where + `
-			) bucketed WHERE rn = 1 ORDER BY ts ASC`
-	default:
-		q = `SELECT timestamp, ` + sampleCols + ` FROM observer_metrics WHERE ` + where + ` ORDER BY timestamp ASC`
-	}
+	q += " ORDER BY timestamp ASC"
 
 	rows, err := r.db.Query(q, args...)
 	if err != nil {
@@ -112,15 +98,15 @@ type SummaryRow struct {
 func (r *Reader) Summary(since string) ([]SummaryRow, error) {
 	q := `
 		WITH ranked AS (
-			SELECT observer_id, noise_floor, battery_mv,
+			SELECT observer_id, NULLIF(noise_floor, 0) AS noise_floor, battery_mv,
 				ROW_NUMBER() OVER (PARTITION BY observer_id ORDER BY timestamp DESC) AS rn
 			FROM observer_metrics
 			WHERE timestamp >= ?
 		)
 		SELECT m.observer_id, o.name, COALESCE(o.iata, '') AS iata,
 			r.noise_floor AS current_nf,
-			AVG(m.noise_floor) AS avg_nf,
-			MAX(m.noise_floor) AS max_nf,
+			AVG(NULLIF(m.noise_floor, 0)) AS avg_nf,
+			MAX(NULLIF(m.noise_floor, 0)) AS max_nf,
 			r.battery_mv AS current_batt,
 			COUNT(*) AS sample_count
 		FROM observer_metrics m
@@ -149,7 +135,7 @@ func (r *Reader) Summary(since string) ([]SummaryRow, error) {
 // since, oldest first, keyed by observer ID: the summary sparklines, in one
 // query for the whole fleet.
 func (r *Reader) NoiseFloorSeries(since string) (map[string][]*float64, error) {
-	rows, err := r.db.Query(`SELECT observer_id, noise_floor FROM observer_metrics
+	rows, err := r.db.Query(`SELECT observer_id, NULLIF(noise_floor, 0) FROM observer_metrics
 		WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`, since)
 	if err != nil {
 		return nil, err

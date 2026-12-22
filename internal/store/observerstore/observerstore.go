@@ -66,12 +66,12 @@ func NewWriter(db *sql.DB) (*Writer, error) {
 	}
 	w.upsert = prep(`
 		INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, can_relay, can_relay_seen)
-		VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ` + relayIsNull + ` THEN 0 ELSE 1 END)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ` + relayIsNull + ` THEN 0 ELSE 1 END)
 		ON CONFLICT(id) DO UPDATE SET
 			name = COALESCE(?, observers.name),
 			iata = COALESCE(?, observers.iata),
 			last_seen = ` + minmax("last_seen") + `,
-			packet_count = observers.packet_count + 1,
+			packet_count = observers.packet_count + ?,
 			model = COALESCE(?, observers.model),
 			firmware = COALESCE(?, observers.firmware),
 			client_version = COALESCE(?, observers.client_version),
@@ -106,11 +106,12 @@ func (w *Writer) Close() error {
 
 // Upsert inserts an observer or refreshes it from a live message: non-nil
 // name, IATA and metadata replace the stored values, packet_count goes up by
-// one, and last_seen moves to max(min(stored, ingestNow), lastSeen).
-func (w *Writer) Upsert(id, name, iata, lastSeen, ingestNow string, m Meta) error {
+// packets (1 for a packet, 0 for a status message, which is a sign of life
+// and not a packet), and last_seen moves to max(min(stored, ingestNow), lastSeen).
+func (w *Writer) Upsert(id, name, iata, lastSeen, ingestNow string, packets int, m Meta) error {
 	_, err := w.upsert.Exec(
-		id, name, iata, lastSeen, lastSeen, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
-		name, iata, ingestNow, lastSeen, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
+		id, name, iata, lastSeen, lastSeen, packets, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
+		name, iata, ingestNow, lastSeen, packets, m.Model, m.Firmware, m.ClientVersion, m.Radio, m.BatteryMv, m.UptimeSecs, m.NoiseFloor, m.CanRelay, m.CanRelay,
 	)
 	return err
 }
@@ -190,8 +191,9 @@ func (w *Writer) Purge(ex Execer, cutoff string) (int64, error) {
 }
 
 // RecordNaiveSkew stores an observer's latest clock skew (creating the row if
-// needed) and counts such events over a rolling 24 h: the count restarts at 1
-// when the previous event is older than windowStart.
+// needed) and counts such events since windowStart (the caller passes the
+// start of the UTC day): the count restarts at 1 when the previous event is
+// older than that.
 func (w *Writer) RecordNaiveSkew(id string, deltaSec int64, now, windowStart string) error {
 	_, err := w.db.Exec(`
 		INSERT INTO observers (id, clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at)

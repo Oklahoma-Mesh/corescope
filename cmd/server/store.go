@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/meshcore-analyzer/lora"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/store/nodestore"
 	"golang.org/x/sync/singleflight"
@@ -964,8 +965,8 @@ func (s *PacketStore) Load() error {
 				ObserverName:   internStr(nullStrVal(observerName)),
 				ObserverIATA:   internStr(nullStrVal(observerIATA)),
 				Direction:      internStr(nullStrVal(direction)),
-				SNR:            nullFloatPtr(snr),
-				RSSI:           nullFloatPtr(rssi),
+				SNR:            obsSNR(snr, rssi),
+				RSSI:           obsRSSI(snr, rssi),
 				Score:          nullIntPtr(score),
 				PathJSON:       obsPJ,
 				Timestamp:      normalizeTimestamp(nullStrVal(obsTimestamp)),
@@ -1204,8 +1205,8 @@ func (s *PacketStore) loadChunk(from, to time.Time) error {
 				ObserverName:   internStr(nullStrVal(observerName)),
 				ObserverIATA:   internStr(nullStrVal(observerIATA)),
 				Direction:      internStr(nullStrVal(direction)),
-				SNR:            nullFloatPtr(snr),
-				RSSI:           nullFloatPtr(rssi),
+				SNR:            obsSNR(snr, rssi),
+				RSSI:           obsRSSI(snr, rssi),
 				Score:          nullIntPtr(score),
 				PathJSON:       obsPJ,
 				Timestamp:      normalizeTimestamp(nullStrVal(obsTimestamp)),
@@ -2903,8 +2904,8 @@ func (s *PacketStore) ingestNewFromDB(sinceID, limit int, clientCount func() int
 			relayHopHexLen: n,
 			reception:      reception,
 			scopeName:      nullStrPtr(scopeName),
-			snr:            nullFloatPtr(snrVal),
-			rssi:           nullFloatPtr(rssiVal),
+			snr:            obsSNR(snrVal, rssiVal),
+			rssi:           obsRSSI(snrVal, rssiVal),
 			score:          nullIntPtr(scoreVal),
 		}
 		if obsIDVal.Valid {
@@ -2975,6 +2976,7 @@ func (s *PacketStore) ingestNewFromDB(sinceID, limit int, clientCount func() int
 			}
 			s.byHash[r.hash] = tx
 			s.packets = append(s.packets, tx) // oldest-first; new items go to tail
+			atomic.AddInt64(&s.insertCount, 1)
 			s.byTxID[r.txID] = tx
 			if r.txID > s.maxTxID {
 				s.maxTxID = r.txID
@@ -3107,6 +3109,7 @@ func (s *PacketStore) ingestNewFromDB(sinceID, limit int, clientCount func() int
 				"payload_type":      intPtrOrNil(tx.PayloadType),
 				"decoded_json":      strOrNil(tx.DecodedJSON),
 				"observer_id":       strOrNil(obs.ObserverID),
+				"observed_at":       strOrNil(obs.Timestamp), // this reception; channel message time
 				"observer_name":     strOrNil(obs.ObserverName),
 				"snr":               floatPtrOrNil(obs.SNR),
 				"rssi":              floatPtrOrNil(obs.RSSI),
@@ -3243,8 +3246,8 @@ func (s *PacketStore) ingestNewObservations(sinceObsID, limit int, clientCount f
 			observerName:   internStr(nullStrVal(observerName)),
 			observerIATA:   internStr(nullStrVal(observerIATA)),
 			direction:      internStr(nullStrVal(direction)),
-			snr:            nullFloatPtr(snr),
-			rssi:           nullFloatPtr(rssi),
+			snr:            obsSNR(snr, rssi),
+			rssi:           obsRSSI(snr, rssi),
 			score:          nullIntPtr(score),
 			pathJSON:       nullStrVal(pathJSON),
 			relayHopHexLen: n,
@@ -3365,6 +3368,7 @@ func (s *PacketStore) ingestNewObservations(sinceObsID, limit int, clientCount f
 			"payload_type":      intPtrOrNil(tx.PayloadType),
 			"decoded_json":      strOrNil(tx.DecodedJSON),
 			"observer_id":       strOrNil(obs.ObserverID),
+			"observed_at":       strOrNil(obs.Timestamp), // this reception; channel message time
 			"observer_name":     strOrNil(obs.ObserverName),
 			"snr":               floatPtrOrNil(obs.SNR),
 			"rssi":              floatPtrOrNil(obs.RSSI),
@@ -4065,6 +4069,7 @@ func txToMap(tx *StoreTx, includeObservations ...bool) map[string]interface{} {
 		"hash":              strOrNil(tx.Hash),
 		"first_seen":        strOrNil(tx.FirstSeen),
 		"timestamp":         strOrNil(tx.FirstSeen),
+		"latest_seen":       strOrNil(tx.LatestSeen), // newest observation; not "latest", which packets.js sorts grouped rows by
 		"route_type":        intPtrOrNil(tx.RouteType),
 		"payload_type":      intPtrOrNil(tx.PayloadType),
 		"decoded_json":      strOrNil(tx.DecodedJSON),
@@ -4173,6 +4178,42 @@ func nullIntPtr(ni sql.NullInt64) *int {
 		return &v
 	}
 	return nil
+}
+
+// obsSNR and obsRSSI read an observation's signal as measured (internal/lora
+// signal.go): rows written before the ingestor normalized it still hold
+// wrapped RSSI bytes and 0/0 pairs.
+func obsSNR(snr, rssi sql.NullFloat64) *float64 {
+	if !snr.Valid || !lora.SNRMeasured(snr.Float64, rssi.Float64, rssi.Valid) {
+		return nil
+	}
+	v := snr.Float64
+	return &v
+}
+
+// measuredSNR is obsSNR as a NullFloat64, for code that passes the scanned value on.
+func measuredSNR(snr, rssi sql.NullFloat64) sql.NullFloat64 {
+	if p := obsSNR(snr, rssi); p != nil {
+		return sql.NullFloat64{Float64: *p, Valid: true}
+	}
+	return sql.NullFloat64{}
+}
+
+func obsRSSI(_, rssi sql.NullFloat64) *float64 {
+	if !rssi.Valid {
+		return nil
+	}
+	v, ok := lora.MeasuredRSSI(rssi.Float64)
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+// measuredSNRSQL is obsSNR for SQL aggregates over observations aliased p:
+// the SNR of a 0/0 pair is no reading.
+func measuredSNRSQL(p string) string {
+	return "CASE WHEN " + p + "snr = 0 AND " + p + "rssi = 0 THEN NULL ELSE " + p + "snr END"
 }
 
 func nullFloatPtr(nf sql.NullFloat64) *float64 {
@@ -5469,9 +5510,9 @@ func (s *PacketStore) GetChannelMessages(channelHash string, limit, offset int, 
 	}
 
 	type msgEntry struct {
-		Data      map[string]interface{}
-		Repeats   int
-		Observers []string
+		Data    map[string]interface{}
+		Repeats int
+		Txs     []*StoreTx
 	}
 	msgMap := map[string]*msgEntry{}
 	var msgOrder []string
@@ -5533,25 +5574,8 @@ func (s *PacketStore) GetChannelMessages(channelHash string, limit, offset int, 
 
 		if existing, ok := msgMap[dedupeKey]; ok {
 			existing.Repeats++
+			existing.Txs = append(existing.Txs, tx)
 			existing.Data["repeats"] = existing.Repeats
-			// Add observer if new
-			obsName := tx.ObserverName
-			if obsName == "" {
-				obsName = tx.ObserverID
-			}
-			if obsName != "" {
-				found := false
-				for _, o := range existing.Observers {
-					if o == obsName {
-						found = true
-						break
-					}
-				}
-				if !found {
-					existing.Observers = append(existing.Observers, obsName)
-					existing.Data["observers"] = existing.Observers
-				}
-			}
 		} else {
 			displaySender := sender
 			displayText := text
@@ -5605,13 +5629,14 @@ func (s *PacketStore) GetChannelMessages(channelHash string, limit, offset int, 
 					"packetHash":       strOrNil(tx.Hash),
 					"repeats":          1,
 					"observers":        observers,
+					"observer":         strOrNil(obsName),
 					"hops":             hops,
 					"snr":              snrVal,
 					"scope_name":       strPtrOrNil(tx.ScopeName),
 					"path_hash_size":   packetpath.HashSize(tx.RawHex),
 				},
-				Repeats:   1,
-				Observers: observers,
+				Repeats: 1,
+				Txs:     []*StoreTx{tx},
 			}
 			msgMap[dedupeKey] = entry
 			msgOrder = append(msgOrder, dedupeKey)
@@ -5648,9 +5673,52 @@ func (s *PacketStore) GetChannelMessages(channelHash string, limit, offset int, 
 
 	messages := make([]map[string]interface{}, 0, end-start)
 	for i := start; i < end; i++ {
-		messages = append(messages, msgMap[msgOrder[i]].Data)
+		e := msgMap[msgOrder[i]]
+		// Every observer that heard the message, and the reception with the
+		// longest path for hops, snr and observer; both limited to the region
+		// when one is selected. Only for the returned page.
+		if names, best := channelMessageObservers(e.Txs, regionObs); len(names) > 0 {
+			e.Data["observers"] = names
+			name := best.ObserverName
+			if name == "" {
+				name = best.ObserverID
+			}
+			e.Data["observer"] = strOrNil(name)
+			e.Data["hops"] = pathLen(best.PathJSON)
+			e.Data["snr"] = floatPtrOrNil(best.SNR)
+		}
+		messages = append(messages, e.Data)
 	}
 	return messages, total
+}
+
+// channelMessageObservers lists the distinct observers of txs, in the order
+// the store holds the observations, and returns the observation with the
+// longest path (the first on a tie), both limited to regionObs when it is set.
+func channelMessageObservers(txs []*StoreTx, regionObs map[string]bool) ([]string, *StoreObs) {
+	var names []string
+	var best *StoreObs
+	seen := map[string]bool{}
+	for _, tx := range txs {
+		for _, obs := range tx.Observations {
+			if regionObs != nil && !regionObs[obs.ObserverID] {
+				continue
+			}
+			if best == nil || pathLen(obs.PathJSON) > pathLen(best.PathJSON) {
+				best = obs
+			}
+			name := obs.ObserverName
+			if name == "" {
+				name = obs.ObserverID
+			}
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names, best
 }
 
 // GetAnalyticsChannels returns full channel analytics computed from in-memory packets.
@@ -5846,7 +5914,12 @@ func (s *PacketStore) computeAnalyticsChannels(region, area string, window TimeW
 			channelMap[chKey] = ch
 		}
 		ch.Messages++
-		ch.LastActivity = tx.FirstSeen
+		// byPayloadType is not in time order after a restart: background
+		// chunks of older days are appended after the hot window and live
+		// packets (loadChunk), so keep the newest, not the last iterated.
+		if tx.FirstSeen > ch.LastActivity {
+			ch.LastActivity = tx.FirstSeen
+		}
 		if !encrypted {
 			ch.Encrypted = false
 		}
@@ -6620,7 +6693,8 @@ type prefixMap struct {
 	// evidence for anyone (#2260, uniqueHopPrefix).
 	retired map[string]struct{}
 	// trust is the operator's pathTrust threshold: certainHopNode names no
-	// node for a shorter prefix. nil means the default, every length counts.
+	// node for a shorter prefix, nor does the Forwarded count. nil means the
+	// default of 2 bytes (packetpath.MeetsPathTrust).
 	trust *packetpath.TrustConfig
 }
 
@@ -7557,6 +7631,23 @@ func (s *PacketStore) GetAnalyticsHashSizes(region, area string) map[string]inte
 	return result
 }
 
+// unfilteredHashSizes returns the unfiltered hash-size result for a filtered
+// request's capability pass: the steady-state recomputer's snapshot when it
+// holds one, so a region or area request does not scan every transmission a
+// second time, else a fresh compute (fresh == true). The snapshot is the same
+// result the unfiltered endpoint serves, and it is only read here.
+func (s *PacketStore) unfilteredHashSizes() (m map[string]interface{}, fresh bool) {
+	s.analyticsRecomputerMu.RLock()
+	rc := s.recompHashSizes
+	s.analyticsRecomputerMu.RUnlock()
+	if rc != nil {
+		if m, ok := rc.Load().(map[string]interface{}); ok {
+			return m, false
+		}
+	}
+	return s.computeAnalyticsHashSizes("", ""), true
+}
+
 // computeAnalyticsHashSizesWithCapability runs computeAnalyticsHashSizes
 // then layers in the multiByteCapability augmentation. Extracted so the
 // steady-state recomputer (issue #1240) produces the same shape as the
@@ -7565,9 +7656,9 @@ func (s *PacketStore) computeAnalyticsHashSizesWithCapability(region, area strin
 	result := s.computeAnalyticsHashSizes(region, area)
 	// The capability snapshot below is shared by every caller, so its adopters
 	// come from the unfiltered result.
-	global := result
+	global, fresh := result, true
 	if region != "" || area != "" {
-		global = s.computeAnalyticsHashSizes("", "")
+		global, fresh = s.unfilteredHashSizes()
 	}
 	globalAdopterHS := make(map[string]int)
 	if mbNodes, ok := global["multiByteNodes"].([]map[string]interface{}); ok {
@@ -7581,6 +7672,12 @@ func (s *PacketStore) computeAnalyticsHashSizesWithCapability(region, area strin
 	}
 	mbEntries := s.computeMultiByteCapability(globalAdopterHS)
 	result["multiByteCapability"] = mbEntries
+	// Adopters read from the recomputer's snapshot can be older than the one
+	// the recomputer has just published: only a fresh compute replaces the
+	// shared index and the ingestor handoff.
+	if !fresh {
+		return result
+	}
 
 	// Build the O(1) lookup index OUTSIDE the cache lock — at Cascadia
 	// scale this is a ~2400-entry allocation + hash + insert per cycle.
@@ -8052,7 +8149,7 @@ func (s *PacketStore) computeHashCollisions(region, area string) map[string]inte
 	// Inconsistent nodes
 	var inconsistentNodes []collisionNode
 	for _, cn := range allCNodes {
-		if cn.HashSizeInconsistent && (cn.Role == "repeater" || cn.Role == "room_server") {
+		if cn.HashSizeInconsistent && (cn.Role == "repeater" || cn.Role == "room") {
 			inconsistentNodes = append(inconsistentNodes, cn)
 		}
 	}
@@ -8727,6 +8824,22 @@ func (s *PacketStore) computeMultiByteCapability(adopterHashSizes map[string]int
 		result = append(result, entry)
 	}
 
+	// An adopter can be missing from the nodes table: the ingestor moves a node
+	// to inactive_nodes after retention.nodeDays, while its adverts stay in the
+	// packet store for the longer packet window. It still advertised a
+	// multi-byte hash, so it is confirmed like any other adopter.
+	for pk, hs := range adopterHashSizes {
+		if _, ok := nodeByPK[pk]; ok {
+			continue
+		}
+		result = append(result, MultiByteCapEntry{
+			PublicKey:   pk,
+			Status:      "confirmed",
+			Evidence:    "advert",
+			MaxHashSize: hs,
+		})
+	}
+
 	// Sort: confirmed first, then suspected, then unknown; within each group by name
 	statusOrder := map[string]int{"confirmed": 0, "suspected": 1, "unknown": 2}
 	sort.Slice(result, func(i, j int) bool {
@@ -8734,7 +8847,12 @@ func (s *PacketStore) computeMultiByteCapability(adopterHashSizes map[string]int
 		if oi != oj {
 			return oi < oj
 		}
-		return strings.ToLower(result[i].Name) < strings.ToLower(result[j].Name)
+		ni, nj := strings.ToLower(result[i].Name), strings.ToLower(result[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		// Adopters without a nodes row have no name: keep their order fixed.
+		return result[i].PublicKey < result[j].PublicKey
 	})
 
 	return result
@@ -8877,7 +8995,7 @@ func (s *PacketStore) GetBulkHealth(limit int, region, area string) []map[string
 
 		directByObs := directHeard[strings.ToLower(n.pk)]
 		observerRows := buildDirectObserverRows(directByObs, nonRelaySet, seenSet)
-		relayObserverCount := relayOnlyObserverCount(relayObservers, directByObs)
+		relayObserverCount := relayOnlyObserverCount(relayObservers, directByObs, n.pk)
 
 		// Direct receptions only, see direct_heard.go.
 		avgSnr := directAvgSNR(directByObs)
@@ -9025,7 +9143,7 @@ func (s *PacketStore) GetNodeHealth(pubkey string) (map[string]interface{}, erro
 
 		directByObs := directHeard[strings.ToLower(pubkey)]
 		observerRows = buildDirectObserverRows(directByObs, nonRelaySet, seenSet)
-		relayObserverCount = relayOnlyObserverCount(relayObservers, directByObs)
+		relayObserverCount = relayOnlyObserverCount(relayObservers, directByObs, pubkey)
 
 		// Direct receptions only, see direct_heard.go.
 		avgSnr = directAvgSNR(directByObs)
@@ -9095,9 +9213,9 @@ const coverageSlack = time.Minute
 
 // minCoveredHours is the shortest covered window that yields availability
 // and packets/day. Below it the rates are extrapolation (5 packets in 6 min
-// read as 1200/day) and a partial first hour bucket weighs heavily. A
-// repeater floods an advert every 12 h by default (firmware docs/faq.md), so
-// a day holds at least two of them.
+// read as 1200/day) and a partial first hour bucket weighs heavily. It is not
+// tied to adverts: a repeater floods one every 47 h by default (firmware
+// simple_repeater MyMesh.cpp), so a day can hold none.
 const minCoveredHours = 24.0
 
 // Why the covered window starts after the requested range (#748).
@@ -9194,14 +9312,20 @@ func (s *PacketStore) GetNodeAnalytics(pubkey string, days int) (*NodeAnalyticsR
 	// Activity timeline (hourly buckets). Certain counts the packets that
 	// this node certainly transmitted (#2260); the rest are linked to it
 	// without that proof, such as packets addressed to it.
+	// Forwarded counts the certain packets it did not send: relays under a
+	// hop prefix only this node has, at least pathTrust bytes long.
 	timelineBuckets := map[string]int{}
 	certainBuckets := map[string]int{}
+	forwarded := 0
 	for _, p := range packets {
 		if len(p.FirstSeen) >= 13 {
 			bucket := p.FirstSeen[:13] + ":00:00Z"
 			timelineBuckets[bucket]++
 			if certainFor(p, pubkey, pm) {
 				certainBuckets[bucket]++
+				if !certainSent(p, pubkey) && certainForwarded(p, pubkey, pm, true) {
+					forwarded++
+				}
 			}
 		}
 	}
@@ -9416,11 +9540,12 @@ func (s *PacketStore) GetNodeAnalytics(pubkey string, days int) (*NodeAnalyticsR
 	totalPackets := len(packets)
 	distinctHours := len(certainKeys)
 	// Null under minCoveredHours: too short a window to extrapolate from.
-	var availabilityPct, avgPacketsPerDay *float64
+	var availabilityPct, avgPacketsPerDay, forwardedPerDay *float64
 	if coveredHours >= minCoveredHours {
 		avail := math.Min(round(float64(distinctHours)*100.0/coveredHours, 1), 100)
 		perDay := round(float64(totalPackets)*24/coveredHours, 1)
-		availabilityPct, avgPacketsPerDay = &avail, &perDay
+		fwdPerDay := round(float64(forwarded)*24/coveredHours, 1)
+		availabilityPct, avgPacketsPerDay, forwardedPerDay = &avail, &perDay, &fwdPerDay
 	}
 
 	longestSilenceMs, longestSilenceStart := longestSilence(certainKeys, coveredFrom, now)
@@ -9455,6 +9580,8 @@ func (s *PacketStore) GetNodeAnalytics(pubkey string, days int) (*NodeAnalyticsR
 			SnrMean:             round(snrMean, 1),
 			SnrStdDev:           round(snrStdDev, 1),
 			RelayPct:            relayPct,
+			ForwardedCertain:    forwarded,
+			ForwardedPerDay:     forwardedPerDay,
 			TotalPackets:        totalPackets,
 			UniqueObservers:     len(heardBy),
 			UniquePeers:         len(peerSlice),

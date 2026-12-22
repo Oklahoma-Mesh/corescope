@@ -53,10 +53,13 @@ func NewWriter(db *sql.DB) (*Writer, error) {
 		return st
 	}
 	w.upsert = prep(`
-		INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, foreign_advert)
-		VALUES (?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (
-			SELECT 1 FROM inactive_nodes WHERE public_key = ? AND foreign_advert = 1
-		) THEN 1 ELSE 0 END)
+		INSERT INTO nodes (public_key, name, role, lat, lon, last_seen, first_seen, foreign_advert, advert_count)
+		VALUES (?, ?, ?, ?, ?, ?,
+			LEAST(?, COALESCE((SELECT first_seen FROM inactive_nodes WHERE public_key = ?), ?)),
+			CASE WHEN EXISTS (
+				SELECT 1 FROM inactive_nodes WHERE public_key = ? AND foreign_advert = 1
+			) THEN 1 ELSE 0 END,
+			COALESCE((SELECT advert_count FROM inactive_nodes WHERE public_key = ?), 0))
 		ON CONFLICT(public_key) DO UPDATE SET
 			name = COALESCE(?, nodes.name),
 			role = COALESCE(?, nodes.role),
@@ -87,12 +90,14 @@ func (w *Writer) Close() error {
 	return nil
 }
 
-// Upsert inserts a node or refreshes it. A non-NULL name, role, lat or lon
+// Upsert inserts a node or refreshes it. A node returning from inactive_nodes
+// keeps its first_seen and advert_count: the archived row is its earlier
+// life. A non-NULL name, role, lat or lon
 // replaces the stored one (an empty string is not NULL and does replace it);
 // last_seen moves to max(min(stored, IngestNow), SeenAt).
 func (w *Writer) Upsert(u Upsert) error {
 	_, err := w.upsert.Exec(
-		u.PubKey, u.Name, u.Role, u.Lat, u.Lon, u.SeenAt, u.SeenAt, u.PubKey,
+		u.PubKey, u.Name, u.Role, u.Lat, u.Lon, u.SeenAt, u.SeenAt, u.PubKey, u.SeenAt, u.PubKey, u.PubKey,
 		u.Name, u.Role, u.Lat, u.Lon, u.IngestNow, u.SeenAt)
 	return err
 }

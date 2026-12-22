@@ -335,8 +335,8 @@ func (db *DB) scanTransmissionRow(rows *sql.Rows) map[string]interface{} {
 		"observer_id":       nullStr(observerID),
 		"observer_name":     nullStr(observerName),
 		"observer_iata":     nullStr(observerIATA),
-		"snr":               nullFloat(snr),
-		"rssi":              nullFloat(rssi),
+		"snr":               floatPtrOrNil(obsSNR(snr, rssi)),
+		"rssi":              floatPtrOrNil(obsRSSI(snr, rssi)),
 		"path_json":         nullStr(pathJSON),
 		"direction":         nullStr(direction),
 		"scope_name":        nullStr(scopeName),
@@ -683,8 +683,8 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 			"route_type":        nullInt(routeType),
 			"raw_hex":           nullStr(rawHex),
 			"decoded_json":      nullStr(decodedJSON),
-			"snr":               nullFloat(snr),
-			"rssi":              nullFloat(rssi),
+			"snr":               floatPtrOrNil(obsSNR(snr, rssi)),
+			"rssi":              floatPtrOrNil(obsRSSI(snr, rssi)),
 			"scope_name":        nullStr(scopeName),
 		})
 	}
@@ -1027,12 +1027,18 @@ func (db *DB) GetNodes(nq NodeQuery) ([]map[string]interface{}, int, map[string]
 	return out, total, counts, nil
 }
 
-// SearchNodes searches nodes by name or pubkey prefix.
-func (db *DB) SearchNodes(query string, limit int) ([]map[string]interface{}, error) {
+// SearchNodes searches nodes by name or pubkey prefix. With exact, only nodes
+// whose name equals query (ASCII case-insensitive) match, so a name shared by
+// many newer nodes with longer names is still found.
+func (db *DB) SearchNodes(query string, limit int, exact bool) ([]map[string]interface{}, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := db.conn.Query(nodestore.Search(db.nodeSelectCols()), "%"+query+"%", query+"%", limit)
+	q, args := nodestore.Search(db.nodeSelectCols()), []interface{}{"%" + query + "%", query + "%"}
+	if exact {
+		q, args = nodestore.SearchExactName(db.nodeSelectCols()), []interface{}{query}
+	}
+	rows, err := db.conn.Query(q, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -1227,8 +1233,8 @@ func (db *DB) getObservationsForTransmissions(txIDs []int) map[int][]map[string]
 			"observer_iata":   nullStr(observerIATA),
 			"radio":           strOrNil(observationRadio(obsID, observerID.String, strVal(ts))),
 			"direction":       nullStr(direction),
-			"snr":             nullFloat(snr),
-			"rssi":            nullFloat(rssi),
+			"snr":             floatPtrOrNil(obsSNR(snr, rssi)),
+			"rssi":            floatPtrOrNil(obsRSSI(snr, rssi)),
 			"path_json":       nullStr(pathJSON),
 			"timestamp":       ts,
 		}
@@ -1245,7 +1251,7 @@ func (db *DB) GetObservers() ([]Observer, error) {
 	// means the ingestor explicitly wrote a value, 0 means "unknown"
 	// and the server returns CanRelay=nil so the UI shows no badge.
 	rows, err := db.conn.Query(`SELECT id, name, iata, last_seen, first_seen, packet_count,
-		model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, last_packet_at,
+		model, firmware, client_version, radio, battery_mv, uptime_secs, NULLIF(noise_floor, 0), last_packet_at,
 		clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at,
 		COALESCE(can_relay, 1), COALESCE(can_relay_seen, 0)
 		FROM observers WHERE inactive IS NULL OR inactive = 0 ORDER BY last_seen DESC`)
@@ -1347,7 +1353,7 @@ func (db *DB) GetObserverByID(id string) (*Observer, error) {
 	var noiseFloor sql.NullFloat64
 	var canRelay, canRelaySeen int
 	err := db.conn.QueryRow(`SELECT id, name, iata, last_seen, first_seen, packet_count,
-		model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, last_packet_at,
+		model, firmware, client_version, radio, battery_mv, uptime_secs, NULLIF(noise_floor, 0), last_packet_at,
 		clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at,
 		COALESCE(can_relay, 1), COALESCE(can_relay_seen, 0)
 		FROM observers WHERE id = ?`, id).
@@ -1529,8 +1535,8 @@ func (db *DB) GetTraces(hash string) ([]map[string]interface{}, error) {
 			"observer":      nullStr(obsID),
 			"observer_name": nullStr(obsName),
 			"time":          nullStr(ts),
-			"snr":           nullFloat(snr),
-			"rssi":          nullFloat(rssi),
+			"snr":           floatPtrOrNil(obsSNR(snr, rssi)),
+			"rssi":          floatPtrOrNil(obsRSSI(snr, rssi)),
 			"path_json":     nullStr(pathJSON),
 		})
 	}
@@ -1624,7 +1630,7 @@ func (db *DB) GetChannels(region ...string) ([]map[string]interface{}, error) {
 			// WHERE). Bind the codes twice, subquery set first.
 			args = append(append(make([]interface{}, 0, len(regionCodes)*2), args...), args...)
 			querySQL = fmt.Sprintf(`SELECT t.channel_hash,
-					COUNT(*) AS msg_count,
+					COUNT(DISTINCT t.id) AS msg_count,
 					MAX(t.first_seen) AS last_activity,
 					(SELECT t2.decoded_json FROM transmissions t2
 					 JOIN observations o2 ON o2.transmission_id = t2.id
@@ -1745,7 +1751,7 @@ func (db *DB) GetEncryptedChannels(region ...string) ([]map[string]interface{}, 
 			}
 			regionPlaceholder := strings.Join(placeholders, ",")
 			querySQL = fmt.Sprintf(`SELECT t.channel_hash,
-					COUNT(*) AS msg_count,
+					COUNT(DISTINCT t.id) AS msg_count,
 					MAX(t.first_seen) AS last_activity
 				FROM transmissions t
 				JOIN observations o ON o.transmission_id = t.id
@@ -1944,9 +1950,10 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 		return empty, total, nil
 	}
 
-	// 3) Fetch observations for just this page of transmissions. We keep
-	//    the original "first observation wins" semantic for hops/snr/observer
-	//    by ordering observations by id ASC and breaking after first per tx.
+	// 3) Fetch observations for just this page of transmissions. hops, snr
+	//    and observer are of the reception with the longest path (in the
+	//    region, if one is set; the first by id on a tie), as on the
+	//    in-memory store; observers lists every observer (in the region).
 	idPlaceholders := make([]string, len(pageIDs))
 	obsArgs := make([]interface{}, len(pageIDs))
 	for i, id := range pageIDs {
@@ -1957,7 +1964,7 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 	// substr(t.raw_hex, 1, 12): packetpath.HashSize only reads the header,
 	// transport codes and path byte (6 bytes), not the whole packet.
 	obsSQL := `SELECT o.id, t.id, t.hash, t.decoded_json, t.first_seen, substr(t.raw_hex, 1, 12),
-			obs.id, obs.name, o.snr, o.path_json, o.timestamp, t.scope_name
+			obs.id, obs.name, o.snr, o.rssi, o.path_json, o.timestamp, COALESCE(obs.iata, ''), t.scope_name
 		FROM observations o
 		JOIN transmissions t ON t.id = o.transmission_id
 		LEFT JOIN observers obs ON obs.idx = o.observer_idx
@@ -1974,16 +1981,61 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 		Data        map[string]interface{}
 		Repeats     int
 		LatestEpoch int64 // max observation timestamp (unix seconds) — issue #1366
+		Observers   []string
+		BestHops    int // -1 until an observation in the region is seen
 	}
 	msgMap := make(map[int]*msg, len(pageIDs))
+	inRegion := map[string]bool{}
+	for _, code := range regionCodes {
+		inRegion[code] = true
+	}
+	// measure records one observation: its observer joins observers, and it
+	// becomes the shown reception when its path is the longest so far.
+	measure := func(m *msg, obsID, obsName, pathJSON sql.NullString, snr, rssi sql.NullFloat64, iata string) {
+		if len(inRegion) > 0 && !inRegion[strings.ToUpper(strings.TrimSpace(iata))] {
+			return
+		}
+		name := ""
+		if obsName.Valid && obsName.String != "" {
+			name = obsName.String
+		} else if obsID.Valid {
+			name = obsID.String
+		}
+		if name != "" {
+			seen := false
+			for _, o := range m.Observers {
+				if o == name {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				m.Observers = append(m.Observers, name)
+			}
+		}
+		hops := 0
+		if pathJSON.Valid {
+			var h []interface{}
+			if json.Unmarshal([]byte(pathJSON.String), &h) == nil {
+				hops = len(h)
+			}
+		}
+		if hops > m.BestHops {
+			m.BestHops = hops
+			m.Data["hops"] = hops
+			m.Data["snr"] = nullFloat(measuredSNR(snr, rssi))
+			m.Data["observer"] = strOrNil(name)
+		}
+	}
 
 	for rows.Next() {
 		var pktID, txID int
 		var pktHash, dj, fs, rawHexHead, obsID, obsName, pathJSON sql.NullString
-		var snr sql.NullFloat64
+		var snr, rssi sql.NullFloat64
 		var obsTs sql.NullInt64
 		var scopeName sql.NullString
-		rows.Scan(&pktID, &txID, &pktHash, &dj, &fs, &rawHexHead, &obsID, &obsName, &snr, &pathJSON, &obsTs, &scopeName)
+		var obsIATA string
+		rows.Scan(&pktID, &txID, &pktHash, &dj, &fs, &rawHexHead, &obsID, &obsName, &snr, &rssi, &pathJSON, &obsTs, &obsIATA, &scopeName)
 		if !dj.Valid {
 			continue
 		}
@@ -1992,6 +2044,7 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 			if obsTs.Valid && obsTs.Int64 > existing.LatestEpoch {
 				existing.LatestEpoch = obsTs.Int64
 			}
+			measure(existing, obsID, obsName, pathJSON, snr, rssi, obsIATA)
 			continue
 		}
 		var decoded map[string]interface{}
@@ -2013,13 +2066,6 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 				displayText = text[idx+2:]
 			}
 		}
-		var hops int
-		if pathJSON.Valid {
-			var h []interface{}
-			if json.Unmarshal([]byte(pathJSON.String), &h) == nil {
-				hops = len(h)
-			}
-		}
 		senderTs := decoded["sender_timestamp"]
 		m := &msg{
 			Data: map[string]interface{}{
@@ -2032,21 +2078,19 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 				"packetHash":       nullStr(pktHash),
 				"repeats":          1,
 				"observers":        []string{},
-				"hops":             hops,
-				"snr":              nullFloat(snr),
+				"observer":         nil,
+				"hops":             0,
+				"snr":              nil,
 				"scope_name":       nullStr(scopeName),
 				"path_hash_size":   packetpath.HashSize(rawHexHead.String),
 			},
-			Repeats: 1,
+			Repeats:  1,
+			BestHops: -1,
 		}
 		if obsTs.Valid {
 			m.LatestEpoch = obsTs.Int64
 		}
-		if obsName.Valid {
-			m.Data["observers"] = []string{obsName.String}
-		} else if obsID.Valid {
-			m.Data["observers"] = []string{obsID.String}
-		}
+		measure(m, obsID, obsName, pathJSON, snr, rssi, obsIATA)
 		msgMap[txID] = m
 	}
 
@@ -2069,6 +2113,7 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 			continue
 		}
 		m.Data["repeats"] = m.Repeats
+		m.Data["observers"] = append([]string{}, m.Observers...)
 		// Issue #1366: emit LatestSeen (max obs timestamp) as the rendered
 		// `timestamp` field. `first_seen` stays alongside for debug.
 		if m.LatestEpoch > 0 {
@@ -2460,43 +2505,108 @@ func (db *DB) metrics() *obsmetrics.Reader {
 // GetObserverMetrics returns time-series metrics with server-side delta computation.
 // resolution: "5m" (raw), "1h", "1d"
 // sampleIntervalSec: expected interval between samples (default 300)
+//
+// Every resolution reads the raw samples: reboots are found between raw
+// samples, so two reboots in one hour stay two, and a 1h or 1d point is the
+// rate over the time its samples actually cover, so the hour in progress is
+// not divided by a full hour.
 func (db *DB) GetObserverMetrics(observerID, since, until, resolution string, sampleIntervalSec int) ([]MetricsSample, []string, error) {
 	if sampleIntervalSec <= 0 {
 		sampleIntervalSec = 300
 	}
 
-	// Determine the effective bucket size for gap threshold scaling.
-	// For raw data (5m), use sampleIntervalSec. For aggregated resolutions,
-	// use the bucket duration so consecutive buckets aren't treated as gaps.
-	bucketSizeSec := sampleIntervalSec
+	var bucket time.Duration
 	switch resolution {
 	case "1h":
-		bucketSizeSec = 3600
+		bucket = time.Hour
 	case "1d":
-		bucketSizeSec = 86400
+		bucket = 24 * time.Hour
 	}
 
-	raw, err := db.metrics().Series(observerID, since, until, resolution)
+	raw, err := db.metrics().Series(observerID, since, until)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Compute deltas between consecutive samples.
-	// bucketSizeSec determines gap threshold: for raw data it's sampleIntervalSec,
-	// for aggregated resolutions it's the bucket duration (3600 for 1h, 86400 for 1d).
-	return computeDeltas(raw, bucketSizeSec)
+	if bucket == 0 {
+		return computeDeltas(raw, sampleIntervalSec)
+	}
+	return aggregateMetrics(raw, bucket)
+}
+
+// countersDecreased reports a counter reset: a cumulative counter went down.
+// That is a restart, a `clear stats` (CommonCLI.cpp, which zeroes the packet
+// and error counters without a restart) or a wrapped airtime counter. Either
+// way the sample is a new baseline with no rate across it, and it is listed
+// as a reboot. It holds across a gap in the samples too.
+func countersDecreased(prev, cur rawMetricsSample) bool {
+	down := func(p, c *int) bool { return p != nil && c != nil && *c < *p }
+	return down(prev.TxAirSecs, cur.TxAirSecs) || down(prev.RxAirSecs, cur.RxAirSecs) ||
+		down(prev.RecvErrors, cur.RecvErrors) || down(prev.PacketsSent, cur.PacketsSent) ||
+		down(prev.PacketsRecv, cur.PacketsRecv)
+}
+
+// intervalSecs is the time between two samples, ok=false when it cannot carry
+// a rate: unparseable, not increasing, or longer than gapThreshold.
+func intervalSecs(prev, cur rawMetricsSample, gapThreshold float64) (float64, bool) {
+	curT, err1 := time.Parse(time.RFC3339, cur.Timestamp)
+	prevT, err2 := time.Parse(time.RFC3339, prev.Timestamp)
+	if err1 != nil || err2 != nil {
+		return 0, false
+	}
+	return spanSecs(prevT, curT, gapThreshold)
+}
+
+// spanSecs is curT-prevT in seconds, ok=false when not increasing or longer
+// than gapThreshold.
+func spanSecs(prevT, curT time.Time, gapThreshold float64) (float64, bool) {
+	secs := curT.Sub(prevT).Seconds()
+	if secs <= 0 || secs > gapThreshold {
+		return 0, false
+	}
+	return secs, true
+}
+
+// counterDelta is c-p, ok=false when either is missing.
+func counterDelta(p, c *int) (float64, bool) {
+	if p == nil || c == nil {
+		return 0, false
+	}
+	return float64(*c - *p), true
+}
+
+// airtimePct is busySecs as a share of secs, clamped to 0..100, two decimals.
+func airtimePct(busySecs, secs float64) *float64 {
+	pct := (busySecs / secs) * 100.0
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	pct = math.Round(pct*100) / 100
+	return &pct
+}
+
+// recvErrorRate is errors as a share of all receptions, nil when there were none.
+func recvErrorRate(errors, recv float64) *float64 {
+	total := recv + errors
+	if total <= 0 {
+		return nil
+	}
+	rate := math.Round((errors/total)*100.0*100) / 100
+	return &rate
 }
 
 // computeDeltas computes per-interval rates from cumulative counters.
 // Handles reboots (counter reset) and gaps (missing samples).
-// bucketSizeSec is the expected interval between consecutive points
-// (sampleInterval for raw data, bucket duration for aggregated resolutions).
-func computeDeltas(raw []rawMetricsSample, bucketSizeSec int) ([]MetricsSample, []string, error) {
+// sampleIntervalSec is the expected interval between consecutive samples.
+func computeDeltas(raw []rawMetricsSample, sampleIntervalSec int) ([]MetricsSample, []string, error) {
 	if len(raw) == 0 {
 		return nil, nil, nil
 	}
 
-	gapThreshold := float64(bucketSizeSec) * 2.0
+	gapThreshold := float64(sampleIntervalSec) * 2.0
 	result := make([]MetricsSample, 0, len(raw))
 	var reboots []string
 
@@ -2506,103 +2616,133 @@ func computeDeltas(raw []rawMetricsSample, bucketSizeSec int) ([]MetricsSample, 
 			NoiseFloor: cur.NoiseFloor,
 			BatteryMv:  cur.BatteryMv,
 		}
-
 		if i == 0 {
-			// First sample: no delta possible
 			result = append(result, s)
 			continue
 		}
-
 		prev := raw[i-1]
 
-		// Check for gap
-		curT, err1 := time.Parse(time.RFC3339, cur.Timestamp)
-		prevT, err2 := time.Parse(time.RFC3339, prev.Timestamp)
-		if err1 != nil || err2 != nil {
-			result = append(result, s)
-			continue
-		}
-		intervalSecs := curT.Sub(prevT).Seconds()
-		if intervalSecs > gapThreshold {
-			// Gap detected: insert null deltas (don't interpolate)
-			result = append(result, s)
-			continue
-		}
-		if intervalSecs <= 0 {
-			result = append(result, s)
-			continue
-		}
-
-		// Detect reboot: any cumulative counter decreased
-		isReboot := false
-		if cur.TxAirSecs != nil && prev.TxAirSecs != nil && *cur.TxAirSecs < *prev.TxAirSecs {
-			isReboot = true
-		}
-		if cur.RxAirSecs != nil && prev.RxAirSecs != nil && *cur.RxAirSecs < *prev.RxAirSecs {
-			isReboot = true
-		}
-		if cur.RecvErrors != nil && prev.RecvErrors != nil && *cur.RecvErrors < *prev.RecvErrors {
-			isReboot = true
-		}
-		if cur.PacketsSent != nil && prev.PacketsSent != nil && *cur.PacketsSent < *prev.PacketsSent {
-			isReboot = true
-		}
-		if cur.PacketsRecv != nil && prev.PacketsRecv != nil && *cur.PacketsRecv < *prev.PacketsRecv {
-			isReboot = true
-		}
-
-		if isReboot {
+		// A reboot sample is a new baseline: no rate across it.
+		if countersDecreased(prev, cur) {
 			s.IsReboot = true
 			reboots = append(reboots, cur.Timestamp)
-			// Skip delta computation for reboot samples — use as new baseline
 			result = append(result, s)
 			continue
 		}
-
-		// Compute TX airtime percentage
-		if cur.TxAirSecs != nil && prev.TxAirSecs != nil {
-			delta := float64(*cur.TxAirSecs - *prev.TxAirSecs)
-			pct := (delta / intervalSecs) * 100.0
-			if pct < 0 {
-				pct = 0
-			}
-			if pct > 100 {
-				pct = 100
-			}
-			result_pct := math.Round(pct*100) / 100
-			s.TxAirtimePct = &result_pct
+		secs, ok := intervalSecs(prev, cur, gapThreshold)
+		if !ok {
+			// Gap: null rates, don't interpolate.
+			result = append(result, s)
+			continue
 		}
-
-		// Compute RX airtime percentage
-		if cur.RxAirSecs != nil && prev.RxAirSecs != nil {
-			delta := float64(*cur.RxAirSecs - *prev.RxAirSecs)
-			pct := (delta / intervalSecs) * 100.0
-			if pct < 0 {
-				pct = 0
-			}
-			if pct > 100 {
-				pct = 100
-			}
-			result_pct := math.Round(pct*100) / 100
-			s.RxAirtimePct = &result_pct
+		if d, ok := counterDelta(prev.TxAirSecs, cur.TxAirSecs); ok {
+			s.TxAirtimePct = airtimePct(d, secs)
 		}
-
-		// Compute recv error rate
-		if cur.RecvErrors != nil && prev.RecvErrors != nil &&
-			cur.PacketsRecv != nil && prev.PacketsRecv != nil {
-			deltaErrors := float64(*cur.RecvErrors - *prev.RecvErrors)
-			deltaRecv := float64(*cur.PacketsRecv - *prev.PacketsRecv)
-			total := deltaRecv + deltaErrors
-			if total > 0 {
-				rate := (deltaErrors / total) * 100.0
-				rate = math.Round(rate*100) / 100
-				s.RecvErrorRate = &rate
-			}
+		if d, ok := counterDelta(prev.RxAirSecs, cur.RxAirSecs); ok {
+			s.RxAirtimePct = airtimePct(d, secs)
 		}
-
+		dErr, okErr := counterDelta(prev.RecvErrors, cur.RecvErrors)
+		dRecv, okRecv := counterDelta(prev.PacketsRecv, cur.PacketsRecv)
+		if okErr && okRecv {
+			s.RecvErrorRate = recvErrorRate(dErr, dRecv)
+		}
 		result = append(result, s)
 	}
 
+	return result, reboots, nil
+}
+
+// metricsBucket sums the raw intervals that end inside one bucket.
+type metricsBucket struct {
+	sample                  MetricsSample
+	txBusy, txSecs          float64
+	rxBusy, rxSecs          float64
+	errs, recv              float64
+	hasTx, hasRx, hasErrors bool
+}
+
+// aggregateMetrics turns raw samples into one point per bucket (1h or 1d).
+// Each raw interval belongs to the bucket of its later sample. A bucket's
+// rate is its summed counter deltas over the seconds those intervals cover,
+// so a partial bucket (the hour in progress) is not divided by a full one.
+// Intervals across a reboot or longer than two buckets carry no rate.
+// Noise floor is the bucket's last reading, battery its last sample. Reboots are the raw
+// sample timestamps, and a bucket holding one has IsReboot set.
+func aggregateMetrics(raw []rawMetricsSample, bucket time.Duration) ([]MetricsSample, []string, error) {
+	if len(raw) == 0 {
+		return nil, nil, nil
+	}
+	gapThreshold := 2 * bucket.Seconds()
+	var buckets []*metricsBucket
+	var reboots []string
+	var prevT time.Time // parsed time of raw[i-1], zero when unparseable
+
+	for i, cur := range raw {
+		curT, err := time.Parse(time.RFC3339, cur.Timestamp)
+		lastT := prevT
+		prevT = curT
+		if err != nil {
+			prevT = time.Time{}
+			continue
+		}
+		label := curT.UTC().Truncate(bucket).Format(time.RFC3339)
+		if len(buckets) == 0 || buckets[len(buckets)-1].sample.Timestamp != label {
+			buckets = append(buckets, &metricsBucket{sample: MetricsSample{Timestamp: label}})
+		}
+		b := buckets[len(buckets)-1]
+		if cur.NoiseFloor != nil {
+			b.sample.NoiseFloor = cur.NoiseFloor
+		}
+		b.sample.BatteryMv = cur.BatteryMv
+		if i == 0 {
+			continue
+		}
+		prev := raw[i-1]
+		if countersDecreased(prev, cur) {
+			b.sample.IsReboot = true
+			reboots = append(reboots, cur.Timestamp)
+			continue
+		}
+		if lastT.IsZero() {
+			continue
+		}
+		secs, ok := spanSecs(lastT, curT, gapThreshold)
+		if !ok {
+			continue
+		}
+		if d, ok := counterDelta(prev.TxAirSecs, cur.TxAirSecs); ok {
+			b.txBusy += d
+			b.txSecs += secs
+			b.hasTx = true
+		}
+		if d, ok := counterDelta(prev.RxAirSecs, cur.RxAirSecs); ok {
+			b.rxBusy += d
+			b.rxSecs += secs
+			b.hasRx = true
+		}
+		dErr, okErr := counterDelta(prev.RecvErrors, cur.RecvErrors)
+		dRecv, okRecv := counterDelta(prev.PacketsRecv, cur.PacketsRecv)
+		if okErr && okRecv {
+			b.errs += dErr
+			b.recv += dRecv
+			b.hasErrors = true
+		}
+	}
+
+	result := make([]MetricsSample, 0, len(buckets))
+	for _, b := range buckets {
+		s := b.sample
+		if b.hasTx {
+			s.TxAirtimePct = airtimePct(b.txBusy, b.txSecs)
+		}
+		if b.hasRx {
+			s.RxAirtimePct = airtimePct(b.rxBusy, b.rxSecs)
+		}
+		if b.hasErrors {
+			s.RecvErrorRate = recvErrorRate(b.errs, b.recv)
+		}
+		result = append(result, s)
+	}
 	return result, reboots, nil
 }
 
@@ -2801,15 +2941,20 @@ func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 			COUNT(*) AS transport_total,
 			COUNT(scope_name) AS scoped,
 			COALESCE(SUM(CASE WHEN scope_name IS NULL THEN 1 ELSE 0 END), 0) AS unscoped,
-			COALESCE(SUM(CASE WHEN scope_name = '' THEN 1 ELSE 0 END), 0) AS unknown_scope
+			COALESCE(SUM(CASE WHEN scope_name = '' THEN 1 ELSE 0 END), 0) AS unknown_scope,
+			COALESCE(SUM(CASE WHEN route_type = 0 THEN 1 ELSE 0 END), 0) AS transport_flood,
+			COALESCE(SUM(CASE WHEN route_type = 0 AND scope_name IS NOT NULL THEN 1 ELSE 0 END), 0) AS scoped_flood
 		FROM transmissions
 		WHERE `+routeTypeTransportSQL+` AND first_seen >= ?
 	`, since)
+	var transportFlood int
 	if err := row.Scan(
 		&resp.Summary.TransportTotal,
 		&resp.Summary.Scoped,
 		&resp.Summary.UnscopedTransport,
 		&resp.Summary.UnknownScope,
+		&transportFlood,
+		&resp.Summary.ScopedFlood,
 	); err != nil {
 		return nil, fmt.Errorf("scope summary query: %w", err)
 	}
@@ -2831,6 +2976,7 @@ func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 	}
 	resp.Summary.Unscoped = resp.Summary.UnscopedTransport + resp.Summary.UnscopedFlood + resp.Summary.UnscopedDirect
 	resp.Summary.Total = resp.Summary.Scoped + resp.Summary.Unscoped
+	resp.Summary.FloodTotal = transportFlood + resp.Summary.UnscopedFlood
 
 	// Per-region counts (named regions only)
 	rows, err := db.conn.Query(scopeStatsByRegionQuery, since)
@@ -2851,13 +2997,17 @@ func (db *DB) GetScopeStats(window string) (*ScopeStatsResponse, error) {
 		resp.ByRegion = []ScopeRegionCount{}
 	}
 
-	// Time series
+	// Time series. Same definitions as the summary: scoped counts transport
+	// routes with a scope_name, unscoped counts transport routes without one
+	// plus every FLOOD and DIRECT transmission, so the chart's lines add up to
+	// the cards. route_type IN (0, 1, 2, 3) leaves out NULL route types, as
+	// the summary queries do.
 	tsQuery := fmt.Sprintf(`
 		SELECT %s AS bucket,
-			COUNT(scope_name) AS scoped,
-			SUM(CASE WHEN scope_name IS NULL THEN 1 ELSE 0 END) AS unscoped
+			SUM(CASE WHEN `+routeTypeTransportSQL+` AND scope_name IS NOT NULL THEN 1 ELSE 0 END) AS scoped,
+			SUM(CASE WHEN `+routeTypeNonTransportSQL+` OR scope_name IS NULL THEN 1 ELSE 0 END) AS unscoped
 		FROM transmissions
-		WHERE `+routeTypeTransportSQL+` AND first_seen >= ?
+		WHERE route_type IN (0, 1, 2, 3) AND first_seen >= ?
 		GROUP BY bucket
 		ORDER BY bucket
 	`, bucketExpr)
