@@ -114,6 +114,26 @@ function perfAgo(iso, nowMs) {
   return Math.round(s / 86400) + 'd ago';
 }
 
+// renderDamagedCard is one card for the packets the ingestor flagged as
+// damaged in transit (payload.damaged) since it started. The card shows the
+// total; hovering it gives the split by kind. src is the sources object of
+// /api/perf/write-sources. Pure, testable.
+function renderDamagedCard(src) {
+  if (!src || (src.damaged_length == null && src.damaged_tail == null)) return '';
+  var len = Number(src.damaged_length) || 0;
+  var tail = Number(src.damaged_tail) || 0;
+  var total = len + tail;
+  var stored = Number(src.tx_inserted) || 0;
+  var title = 'Impossible length: ' + len.toLocaleString() +
+    ' · Changed last bytes: ' + tail.toLocaleString() +
+    (stored > 0 ? ' · ' + (100 * total / stored).toFixed(2) + '% of the ' + stored.toLocaleString() + ' packets stored' : '') +
+    '. Counted since the ingestor started.';
+  return '<div style="display:flex;gap:16px;flex-wrap:wrap;margin:8px 0;">' +
+    '<div class="perf-card" id="perfDamagedCard" title="' + perfEsc(title) + '">' +
+    '<div class="perf-num">' + total.toLocaleString() + '</div>' +
+    '<div class="perf-label">Damaged Packets</div></div></div>';
+}
+
 function renderDatabaseSection(db, nowMs) {
   if (!db) return '';
   var warn = ' <svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg>';
@@ -314,6 +334,7 @@ function renderVersionCard(health) {
         const src = writeSources.sources;
         const keys = Object.keys(src).sort((a, b) => (src[b] || 0) - (src[a] || 0));
         html += '<h3>Write Sources</h3>';
+        html += renderDamagedCard(src);
         if (keys.length === 0) {
           html += '<p style="color:var(--text-muted)">No ingestor stats yet (waiting for /tmp/corescope-ingestor-stats.json)</p>';
         } else {

@@ -278,3 +278,27 @@ func TestCarryTailDamage(t *testing.T) {
 		}
 	}
 }
+
+// The damaged counters count stored packets by kind, once per packet: a
+// second reception of the same packet and a clean packet add nothing.
+func TestDamagedPacketsAreCounted(t *testing.T) {
+	s := newTestStore(t)
+	insert := func(hash, damaged string) {
+		t.Helper()
+		if _, err := s.InsertTransmission(&PacketData{
+			RawHex: "0A00D69FD7A5A7475DB07337749AE61FA53A4788E976", Timestamp: "2026-12-21T00:00:00Z",
+			ObserverID: "obs1", Hash: hash, RouteType: 1, PayloadType: 2, PathJSON: "[]",
+			DecodedJSON: `{"type":"TXT_MSG"}`, Damaged: damaged,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("dmgcount-len-1", damagedLength)
+	insert("dmgcount-len-1", damagedLength) // same packet heard again
+	insert("dmgcount-len-2", damagedLength)
+	insert("dmgcount-tail-1", damagedTail)
+	insert("dmgcount-clean", "")
+	if l, tl := s.Stats.DamagedLength.Load(), s.Stats.DamagedTail.Load(); l != 2 || tl != 1 {
+		t.Errorf("damaged counters: length %d, tail %d; want 2 and 1", l, tl)
+	}
+}

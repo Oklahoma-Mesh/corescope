@@ -38,6 +38,10 @@ type IngestorStatsSnapshot struct {
 	ObserverUpserts int64  `json:"observer_upserts"`
 	WriteErrors     int64  `json:"write_errors"`
 	SignatureDrops  int64  `json:"sig_drops"`
+	// DamagedLength and DamagedTail count stored packets flagged as damaged
+	// in transit, by kind (payload.damaged).
+	DamagedLength int64 `json:"damaged_length"`
+	DamagedTail   int64 `json:"damaged_tail"`
 	// ClientUnlinkedDropped counts client-topic messages dropped by the
 	// linked-only filter (clientRxCoverage.requireLinkedCompanion).
 	ClientUnlinkedDropped int64            `json:"client_unlinked_dropped"`
@@ -232,6 +236,8 @@ func StartStatsFileWriter(s *Store, interval time.Duration) (stop func()) {
 				ObserverUpserts:       s.Stats.ObserverUpserts.Load(),
 				WriteErrors:           s.Stats.WriteErrors.Load(),
 				SignatureDrops:        s.Stats.SignatureDrops.Load(),
+				DamagedLength:         s.Stats.DamagedLength.Load(),
+				DamagedTail:           s.Stats.DamagedTail.Load(),
 				ClientUnlinkedDropped: s.Stats.ClientUnlinkedDropped.Load(),
 				Commits:               s.Stats.Commits.Load(),
 				GroupCommitFlushes:    0, // group commit reverted (refs #1129)
