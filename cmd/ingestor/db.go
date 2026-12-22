@@ -34,6 +34,11 @@ type DBStats struct {
 	ObserverUpserts        atomic.Int64
 	WriteErrors            atomic.Int64
 	SignatureDrops         atomic.Int64
+	// DamagedLength and DamagedTail count the stored packets flagged as
+	// damaged in transit (payload.damaged, damage.go), once per packet,
+	// not once per reception.
+	DamagedLength atomic.Int64
+	DamagedTail   atomic.Int64
 	// ClientUnlinkedDropped counts meshcore/client/<pubkey>/... messages
 	// dropped by the linked-only filter (clientRxCoverage.requireLinkedCompanion).
 	ClientUnlinkedDropped atomic.Int64
@@ -299,6 +304,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 			return false, fmt.Errorf("insert transmission: %w", err)
 		}
 		s.Stats.TransmissionsInserted.Add(1)
+		s.Stats.countDamaged(data.Damaged)
 	}
 
 	if !isNew {
@@ -811,9 +817,19 @@ func (s *Store) backfillTransportCodes(batchSize int) (int, error) {
 	return total, nil
 }
 
+// countDamaged counts a newly stored packet by its payload.damaged kind.
+func (st *DBStats) countDamaged(kind string) {
+	switch kind {
+	case damagedLength:
+		st.DamagedLength.Add(1)
+	case damagedTail:
+		st.DamagedTail.Add(1)
+	}
+}
+
 // LogStats logs current operational metrics.
 func (s *Store) LogStats() {
-	log.Printf("[stats] tx_inserted=%d tx_dupes=%d obs_inserted=%d node_upserts=%d observer_upserts=%d write_errors=%d sig_drops=%d",
+	log.Printf("[stats] tx_inserted=%d tx_dupes=%d obs_inserted=%d node_upserts=%d observer_upserts=%d write_errors=%d sig_drops=%d damaged_length=%d damaged_tail=%d",
 		s.Stats.TransmissionsInserted.Load(),
 		s.Stats.DuplicateTransmissions.Load(),
 		s.Stats.ObservationsInserted.Load(),
@@ -821,6 +837,8 @@ func (s *Store) LogStats() {
 		s.Stats.ObserverUpserts.Load(),
 		s.Stats.WriteErrors.Load(),
 		s.Stats.SignatureDrops.Load(),
+		s.Stats.DamagedLength.Load(),
+		s.Stats.DamagedTail.Load(),
 	)
 }
 

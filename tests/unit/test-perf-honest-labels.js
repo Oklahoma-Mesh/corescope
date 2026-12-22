@@ -19,7 +19,8 @@ function test(name, fn) {
 
 // renderPerf loads public/perf.js in a vm sandbox, answers /api/perf with
 // perfData and /api/perf/sqlite with sqliteData, and returns the HTML.
-async function renderPerf(perfData, sqliteData) {
+// writeSources, if given, answers /api/perf/write-sources.
+async function renderPerf(perfData, sqliteData, writeSources) {
   let html = '';
   const pages = {};
   const ctx = {
@@ -45,6 +46,7 @@ async function renderPerf(perfData, sqliteData) {
       let body = null;
       if (url === '/api/perf') body = perfData;
       if (url === '/api/perf/sqlite') body = sqliteData || null;
+      if (url === '/api/perf/write-sources') body = writeSources || null;
       return Promise.resolve({ json: () => Promise.resolve(body) });
     },
   };
@@ -117,6 +119,26 @@ test('Memory Limit 0 (unset) reads as none, a set limit shows MB', async () => {
     'maxMB 0 must render as none, not 0MB');
   const set = await renderPerf(basePerf(ps(512)));
   assert.ok(set.includes('<div class="perf-num">512MB</div><div class="perf-label">Memory Limit'), 'set limit renders in MB');
+});
+
+test('Damaged Packets card shows the total, the split by kind on hover', async () => {
+  const html = await renderPerf(basePerf(), null, {
+    sampleAt: new Date().toISOString(),
+    sources: { tx_inserted: 2000, damaged_length: 3, damaged_tail: 11 },
+  });
+  const card = /<div class="perf-card" id="perfDamagedCard" title="([^"]*)"><div class="perf-num">([^<]*)<\/div><div class="perf-label">Damaged Packets<\/div>/.exec(html);
+  assert.ok(card, 'Damaged Packets card must render');
+  assert.strictEqual(card[2], '14', 'the card shows length + tail');
+  assert.ok(card[1].includes('Impossible length: 3'), 'hover names the length count');
+  assert.ok(card[1].includes('Changed last bytes: 11'), 'hover names the tail count');
+  assert.ok(card[1].includes('0.70% of the 2,000 packets stored'), 'hover gives the share of stored packets');
+  assert.ok(card[1].includes('since the ingestor started'), 'hover says what the count covers');
+});
+
+test('no Damaged Packets card when the ingestor does not report the counters', async () => {
+  const html = await renderPerf(basePerf(), null, { sampleAt: new Date().toISOString(), sources: { tx_inserted: 5 } });
+  assert.ok(html.includes('Write Sources'), 'Write Sources must render');
+  assert.ok(!html.includes('Damaged Packets'), 'no card without the counters');
 });
 
 Promise.all(pending).then(() => {
