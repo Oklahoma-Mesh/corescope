@@ -45,6 +45,7 @@ func TestObservationSignalReadsAsMeasured(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	syncTxLastSeen(t, db)
 	want := map[string][2]string{
 		"aaaaaaaaaaaaaa01": {"-14", "-137"},
 		"aaaaaaaaaaaaaa02": {"nil", "nil"},
