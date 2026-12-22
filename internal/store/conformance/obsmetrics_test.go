@@ -41,7 +41,7 @@ func TestUpsertReplacesWholeRow(t *testing.T) {
 		// Same key again with battery missing: INSERT OR REPLACE semantics
 		// store the new row as-is, so battery becomes NULL, not 4000.
 		put(t, w, "AA", "2026-10-20T10:00:00Z", Values{NoiseFloor: fp(-105)})
-		got, err := NewReader(b.db).Series("AA", "", "", "")
+		got, err := NewReader(b.db).Series("AA", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,7 +59,7 @@ func TestSeriesRawWindowAndOrder(t *testing.T) {
 			put(t, w, "AA", ts, Values{TxAirSecs: ip(1)})
 		}
 		put(t, w, "BB", "2026-10-20T10:05:00Z", Values{TxAirSecs: ip(9)})
-		got, err := NewReader(b.db).Series("AA", "2026-10-20T10:05:00Z", "2026-10-20T10:10:00Z", "5m")
+		got, err := NewReader(b.db).Series("AA", "2026-10-20T10:05:00Z", "2026-10-20T10:10:00Z")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,41 +73,44 @@ func TestSeriesRawWindowAndOrder(t *testing.T) {
 	})
 }
 
-func TestSeriesBucketsKeepLastSample(t *testing.T) {
+// noise_floor 0 is the radio's value before its first calibration, not a
+// reading: every read returns it as no value.
+func TestZeroNoiseFloorReadsAsNoValue(t *testing.T) {
 	eachObsBackend(t, func(t *testing.T, b backend) {
 		w := mustWriter(t, b)
-		// Hour 10: counter climbs then the device reboots at 10:50. The bucket
-		// must report the post-reboot value (2), not the maximum (500).
-		put(t, w, "AA", "2026-10-20T10:00:00Z", Values{TxAirSecs: ip(400)})
-		put(t, w, "AA", "2026-10-20T10:45:00Z", Values{TxAirSecs: ip(500)})
-		put(t, w, "AA", "2026-10-20T10:50:00Z", Values{TxAirSecs: ip(2)})
-		put(t, w, "AA", "2026-10-20T11:05:00Z", Values{TxAirSecs: ip(7)})
-		put(t, w, "AA", "2026-10-21T00:10:00Z", Values{TxAirSecs: ip(30)})
+		since := "2026-10-20T00:00:00Z"
+		put(t, w, "AA", "2026-10-20T10:00:00Z", Values{NoiseFloor: fp(0)})
+		put(t, w, "AA", "2026-10-20T10:05:00Z", Values{NoiseFloor: fp(-110)})
+		put(t, w, "AA", "2026-10-20T10:10:00Z", Values{NoiseFloor: fp(0)})
 		r := NewReader(b.db)
 
-		hourly, err := r.Series("AA", "", "", "1h")
+		got, err := r.Series("AA", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantH := []Sample{
-			{Timestamp: "2026-10-20T10:00:00Z", TxAirSecs: ip(2)},
-			{Timestamp: "2026-10-20T11:00:00Z", TxAirSecs: ip(7)},
-			{Timestamp: "2026-10-21T00:00:00Z", TxAirSecs: ip(30)},
+		want := []Sample{
+			{Timestamp: "2026-10-20T10:00:00Z"},
+			{Timestamp: "2026-10-20T10:05:00Z", NoiseFloor: fp(-110)},
+			{Timestamp: "2026-10-20T10:10:00Z"},
 		}
-		if !reflect.DeepEqual(hourly, wantH) {
-			t.Fatalf("1h: got %+v, want %+v", hourly, wantH)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("series: got %+v, want %+v", got, want)
 		}
 
-		daily, err := r.Series("AA", "", "", "1d")
+		spark, err := r.NoiseFloorSeries(since)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantD := []Sample{
-			{Timestamp: "2026-10-20T00:00:00Z", TxAirSecs: ip(7)},
-			{Timestamp: "2026-10-21T00:00:00Z", TxAirSecs: ip(30)},
+		if s := spark["AA"]; len(s) != 3 || s[0] != nil || s[1] == nil || *s[1] != -110 || s[2] != nil {
+			t.Fatalf("sparkline: got %v", s)
 		}
-		if !reflect.DeepEqual(daily, wantD) {
-			t.Fatalf("1d: got %+v, want %+v", daily, wantD)
+
+		sum, err := r.Summary(since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sum) != 1 || sum[0].CurrentNF != nil || sum[0].AvgNF == nil || *sum[0].AvgNF != -110 || sum[0].MaxNF == nil || *sum[0].MaxNF != -110 {
+			t.Fatalf("summary: got %+v", sum)
 		}
 	})
 }
@@ -223,7 +226,7 @@ func TestPrune(t *testing.T) {
 		if n != 2 || tagged != 1 {
 			t.Fatalf("pruned %d rows through %d execs, want 2 through 1", n, tagged)
 		}
-		left, _ := NewReader(b.db).Series("AA", "", "", "")
+		left, _ := NewReader(b.db).Series("AA", "", "")
 		if len(left) != 1 || left[0].Timestamp != "2026-10-03T00:00:00Z" {
 			t.Fatalf("left %+v", left)
 		}

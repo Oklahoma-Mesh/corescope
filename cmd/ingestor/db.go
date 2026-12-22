@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/meshcore-analyzer/lora"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/pgconn"
 	"github.com/meshcore-analyzer/store/advertevidence"
@@ -163,6 +164,12 @@ func OpenStore(dsn string, sampleIntervalSec int) (*Store, error) {
 	if err := s.prepareStatements(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing statements: %w", err)
+	}
+	if n, err := restoreArchivedNodeHistory(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("node_restore_archived_history_v1 migration: %w", err)
+	} else if n > 0 {
+		log.Printf("[migration] restored first_seen and advert_count of %d returned node(s)", n)
 	}
 	if n, err := seedObserverRadios(db); err != nil {
 		db.Close()
@@ -347,9 +354,10 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 
 	// The upsert returns the row id for a new and an existing observation
 	// alike (#1869).
+	snr, rssi := lora.NormalizeSignal(data.SNR, data.RSSI)
 	obsID, err := s.txWriter.InsertObservation(txstore.Obs{
 		TxID: txID, ObserverIdx: observerIdx, Direction: data.Direction,
-		SNR: data.SNR, RSSI: data.RSSI, Score: data.Score,
+		SNR: snr, RSSI: rssi, Score: data.Score,
 		PathJSON: data.PathJSON, Timestamp: epochTs, RawHex: data.RawHex,
 		ResolvedPath: resolvedJSON,
 	})
@@ -453,8 +461,8 @@ type ObserverMeta struct {
 }
 
 // UpsertObserver inserts or updates an observer using the current wall-clock
-// time as last_seen. Use UpsertObserverAt when the message envelope provides
-// an observer receive-time (e.g. MQTT status and data packet handlers).
+// time as last_seen, counting one packet. The MQTT packet handler uses
+// UpsertObserverAt, the live status handler UpsertObserverStatusAt.
 func (s *Store) UpsertObserver(id, name, iata string, meta *ObserverMeta) error {
 	return s.UpsertObserverAt(id, name, iata, meta, time.Now().UTC().Format(time.RFC3339))
 }
@@ -464,14 +472,27 @@ func (s *Store) UpsertObserver(id, name, iata string, meta *ObserverMeta) error 
 // SQL uses MAX so last_seen never moves backwards — a retained or replayed
 // message whose rxTime pre-dates the existing last_seen is a no-op for that
 // field, preventing offline observers from flashing as Online on reconnect.
+//
+// It counts one packet: packet_count is "Total Packets" on the observer
+// page. A status message goes through UpsertObserverStatusAt instead.
 func (s *Store) UpsertObserverAt(id, name, iata string, meta *ObserverMeta, lastSeen string) error {
+	return s.upsertObserverAt(id, name, iata, meta, lastSeen, 1)
+}
+
+// UpsertObserverStatusAt is UpsertObserverAt for a live status message: a
+// sign of life that is not a packet, so packet_count is left alone.
+func (s *Store) UpsertObserverStatusAt(id, name, iata string, meta *ObserverMeta, lastSeen string) error {
+	return s.upsertObserverAt(id, name, iata, meta, lastSeen, 0)
+}
+
+func (s *Store) upsertObserverAt(id, name, iata string, meta *ObserverMeta, lastSeen string, packets int) error {
 	ingestNow := time.Now().UTC().Format(time.RFC3339)
 	if lastSeen == "" {
 		lastSeen = ingestNow
 	}
 	normalizedIATA := strings.TrimSpace(strings.ToUpper(iata))
 
-	err := s.observersWriter.Upsert(id, name, normalizedIATA, lastSeen, ingestNow, observerMetaColumns(meta))
+	err := s.observersWriter.Upsert(id, name, normalizedIATA, lastSeen, ingestNow, packets, observerMetaColumns(meta))
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
 		return err
@@ -1189,17 +1210,19 @@ func (s *Store) UpdateNodeConfiguredScope(pubkey, scope, reportedAt string) erro
 // clock_skew_seconds / clock_skew_count_24h / clock_last_naive_at so the
 // server can surface a ⚠️ chip + banner in the UI.
 //
-// The count is reset to 1 (not incremented) if no event has been recorded in
-// the past 24h, otherwise incremented. deltaSec is signed: negative = observer
+// The count is reset to 1 (not incremented) on the first event of a UTC day,
+// otherwise incremented: it counts the events of the UTC day of
+// clock_last_naive_at. deltaSec is signed: negative = observer
 // clock is behind UTC, positive = ahead.
 func (s *Store) RecordNaiveSkew(observerID string, deltaSec int64, now time.Time) error {
 	if observerID == "" {
 		return nil
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
-	cutoff := now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
-	// One INSERT-or-UPDATE round trip. ON CONFLICT path resets the rolling
-	// counter when the previous event is older than the 24h window, otherwise
+	y, m, d := now.UTC().Date()
+	cutoff := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	// One INSERT-or-UPDATE round trip. ON CONFLICT path resets the counter
+	// when the previous event is before the start of the UTC day, otherwise
 	// increments it.
 	return s.observersWriter.RecordNaiveSkew(observerID, deltaSec, nowStr, cutoff)
 }

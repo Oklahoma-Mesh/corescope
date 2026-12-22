@@ -55,6 +55,7 @@ COPY internal/dbschema/ ../../internal/dbschema/
 COPY internal/geofilter/ ../../internal/geofilter/
 COPY internal/packetpath/ ../../internal/packetpath/
 COPY internal/perfio/ ../../internal/perfio/
+COPY internal/lora/ ../../internal/lora/
 COPY internal/pgconn/ ../../internal/pgconn/
 COPY internal/sigvalidate/ ../../internal/sigvalidate/
 COPY internal/store/ ../../internal/store/
