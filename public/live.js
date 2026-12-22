@@ -77,6 +77,9 @@
   let realisticPropagation = localStorage.getItem('live-realistic-propagation') === 'true';
   let showOnlyFavorites = localStorage.getItem('live-favorites-only') === 'true';
   let multibyteOnly = localStorage.getItem('live-multibyte-only') === 'true';
+  // Packets damaged in transit (payload.damaged) are listed in the feed and
+  // kept off the map unless this is on. `?damaged=1|0` in the URL wins.
+  let showDamaged = localStorage.getItem('live-show-damaged') === 'true';
   let matrixMode = localStorage.getItem('live-matrix-mode') === 'true';
   let matrixRain = localStorage.getItem('live-matrix-rain') === 'true';
   let colorByHash = localStorage.getItem('meshcore-color-packets-by-hash') !== 'false';
@@ -1162,6 +1165,18 @@
           localStorage.setItem('live-multibyte-only', multibyteOnly);
           rebuildFeedList();
         } },
+      { id: 'liveDamagedToggle',
+        restore: () => {
+          const q = typeof getHashParams === 'function' ? getHashParams().get('damaged') : null;
+          if (q === '1' || q === '0') showDamaged = q === '1';
+          return showDamaged;
+        },
+        onChange: (v) => {
+          showDamaged = v;
+          localStorage.setItem('live-show-damaged', showDamaged);
+          setLiveHashParam('damaged', v ? '1' : null);
+          rebuildFeedList();
+        } },
       { id: 'liveMatrixToggle',
         restore: () => matrixMode,
         onChange: (v) => {
@@ -1193,6 +1208,24 @@
     // applyLiveControlEffects() runs after the awaits. Safe before the map
     // exists -- hideHeatMap() guards on heatLayer, which is unset here.
     syncHeatToggleToMatrix(matrixMode);
+  }
+
+  /** Set or (value null) remove one query parameter of the #/live URL without
+   * a hashchange, which would re-init the page. */
+  function setLiveHashParam(name, value) {
+    const params = typeof getHashParams === 'function' ? getHashParams() : new URLSearchParams();
+    if (value == null) params.delete(name); else params.set(name, value);
+    const base = location.hash.split('?')[0] || '#/live';
+    const qs = params.toString();
+    try { history.replaceState(null, '', location.pathname + location.search + base + (qs ? '?' + qs : '')); } catch (_) {}
+  }
+
+  /** Feed badge for a packet damaged in transit, saying when that is why it
+   * is not on the map. '' for an intact packet. */
+  function feedDamageBadge(pkt) {
+    const payload = (pkt && pkt.decoded && pkt.decoded.payload) || null;
+    if (!packetDamage(payload)) return '';
+    return `<span class="badge badge-damaged" title="${escapeHtml(damageNote(payload))}">${showDamaged ? 'damaged' : 'damaged · off map'}</span>`;
   }
 
   /** Matrix mode owns the heat map: while it is on, heat is off and its toggle
@@ -1275,6 +1308,8 @@
             <span id="favDesc" class="sr-only">Show only favorited and claimed nodes</span>
             <label><input type="checkbox" id="liveMultibyteToggle" aria-describedby="multibyteDesc"> Multibyte only</label>
             <span id="multibyteDesc" class="sr-only">Show only multibyte (≥2-byte path-hash) packets; hide unreliable single-byte traffic</span>
+            <label><input type="checkbox" id="liveDamagedToggle" aria-describedby="damagedDesc"> Damaged</label>
+            <span id="damagedDesc" class="sr-only">Draw packets that were damaged in transit on the map. Off: they stay in the feed, marked, and off the map</span>
             <label id="liveGeoFilterLabel" style="display:none"><input type="checkbox" id="liveGeoFilterToggle"> Mesh live area</label>
             </div>
             <div class="live-toggles">
@@ -2934,7 +2969,7 @@
       item.innerHTML = `
         <span class="feed-icon" style="color:${color}">${icon}</span>
         <span class="feed-type" style="color:${color}">${typeName}</span>
-        ${dotHtml1}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}
+        ${dotHtml1}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}${feedDamageBadge(pkt)}
         <span class="feed-text">${escapeHtml(preview)}</span>
         <span class="feed-time" data-ts="${group.latestTs || Date.now()}">${formatLiveTimestampHtml(group.latestTs || Date.now())}</span>
       `;
@@ -3414,6 +3449,11 @@
         }
       }
     }
+
+    // --- Damaged in transit: listed in the feed above, kept off the map ---
+    // A length-damaged frame's "hops" are payload bytes, which resolve to
+    // repeaters anywhere; a tail-damaged copy repeats its original's route.
+    if (damageKeepsOffMap(payload, showDamaged, isReplay)) return;
 
     // --- Rain drops: one per observation ---
     var baseHops = (decoded.path?.hops || []).length || 1;
@@ -4410,7 +4450,7 @@
     item.innerHTML = `
       <span class="feed-icon" style="color:${color}">${icon}</span>
       <span class="feed-type" style="color:${color}">${typeName}</span>
-      ${dotHtml}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}${anomalyIcon}
+      ${dotHtml}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}${anomalyIcon}${feedDamageBadge(pkt)}
       <span class="feed-text">${escapeHtml(preview)}</span>
       <span class="feed-time" data-ts="${pkt._ts || Date.now()}">${formatLiveTimestampHtml(pkt._ts || Date.now())}</span>
     `;
@@ -4598,7 +4638,7 @@
     item.innerHTML = `
       <span class="feed-icon" style="color:${color}">${icon}</span>
       <span class="feed-type" style="color:${color}">${typeName}</span>
-      ${dotHtml3}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}
+      ${dotHtml3}${transportBadge(pkt.route_type)}${hopStr}${obsBadge}${iataBadge}${feedDamageBadge(pkt)}
       <span class="feed-text">${escapeHtml(preview)}</span>
       <span class="feed-time" data-ts="${pkt._ts || Date.now()}">${formatLiveTimestampHtml(pkt._ts || Date.now())}</span>
     `;
@@ -4645,6 +4685,7 @@
         <button class="fdc-close" aria-label="Close"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-x"/></svg></button>
       </div>
       ${text ? `<div class="fdc-text">${escapeHtml(text.length > 120 ? text.slice(0, 120) + '…' : text)}</div>` : ''}
+      ${packetDamage(payload) ? `<div class="fdc-damage">${escapeHtml(damageNote(payload))}${showDamaged ? '' : ' Tick "Damaged" to draw these, or use Replay for this one.'}</div>` : ''}
       <div class="fdc-meta">
         ${channel ? `<span><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-radio"/></svg> ${escapeHtml(channel)}</span>` : ''}
         ${hops.length ? `<span><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-shuffle"/></svg> ${hops.length} hops</span>` : ''}

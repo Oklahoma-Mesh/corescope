@@ -1172,6 +1172,7 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 			}
 		}
 
+		markTailDamage(recentPayloads, decoded, ComputeContentHash(rawHex), time.Now())
 		pktData := BuildPacketData(mqttMsg, decoded, observerID, region, regionSet)
 		pktData.Foreign = foreign
 		if observerID != "" {

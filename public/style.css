@@ -1539,6 +1539,20 @@ body.scroll-locked { overflow: hidden; }
   background: var(--transport-badge-bg, #f59e0b20); color: var(--transport-badge-fg, #d97706);
   letter-spacing: .5px; vertical-align: middle;
 }
+/* Packet damaged in transit (payload.damaged, flagged at ingest). */
+.badge-damaged {
+  display: inline-block; padding: 1px 5px; border-radius: 4px;
+  font-size: 9px; font-weight: 700; font-family: var(--mono);
+  background: color-mix(in srgb, var(--status-amber) 15%, transparent); color: var(--status-amber-text);
+  border: 1px dashed var(--status-amber);
+  letter-spacing: .5px; vertical-align: middle; cursor: help;
+}
+.damage-banner {
+  background: color-mix(in srgb, var(--status-amber) 15%, transparent); color: var(--text);
+  border-left: 3px solid var(--status-amber);
+  padding: 8px 12px; border-radius: 4px; margin-bottom: 8px; font-size: 0.9em;
+}
+.damage-banner a { color: var(--link-color); margin-left: 4px; }
 .badge-obs {
   display: inline-block; padding: 1px 6px; border-radius: 10px;
   font-size: 10px; font-weight: 600;

@@ -812,8 +812,9 @@ func (s *Store) LogStats() {
 // A frame the decoder rejected is no evidence either (server decodeFailed):
 // a flipped path-length byte turns payload bytes into "hops" (seen live:
 // 0x36 instead of 0x06 on an advert touched 19 unique-prefix repeaters).
+// So is a length-damaged frame the decoder accepted (damage.go).
 func pathHopsTransmitted(data *PacketData) bool {
-	if data.DecodeError != "" {
+	if data.DecodeError != "" || data.Damaged == damagedLength {
 		return false
 	}
 	return packetpath.PathHopsTransmitted(data.RouteType, byte(data.PayloadType))
@@ -1045,6 +1046,7 @@ type PacketData struct {
 	FromPubkey        string // pubkey of the originating node, for exact-match attribution (#1143)
 	RxRadioID         string // multi-radio observer: which of its radios heard it (#1869), "" otherwise
 	DecodeError       string // the decoder's Error: a corrupted frame, whose path is no evidence either
+	Damaged           string // payload.damaged: "length" (path is no evidence), "tail" (path is real) or ""
 }
 
 // nilIfEmpty returns nil for empty strings (for nullable DB columns).
@@ -1262,6 +1264,7 @@ func BuildPacketData(msg *MQTTPacketMessage, decoded *DecodedPacket, observerID,
 		RxRadioID:      msg.RxRadioID,
 		DecodedJSON:    PayloadJSON(&decoded.Payload),
 		DecodeError:    decoded.Payload.Error,
+		Damaged:        decoded.Payload.Damaged,
 	}
 
 	// Region priority: payload field > topic-derived parameter (#788)

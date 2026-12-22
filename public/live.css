@@ -825,6 +825,15 @@ body.live-fullscreen #liveFullscreenToggle:hover,
 }
 .fdc-close:hover { color: var(--text); background: color-mix(in srgb, var(--text) 12%, transparent); }
 
+/* Why a damaged packet's card has no map animation to go with it. */
+.fdc-damage {
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--status-amber) 15%, transparent);
+  border-left: 3px solid var(--status-amber);
+}
+.live-feed-item .badge-damaged { flex-shrink: 0; }
 .fdc-text {
   background: color-mix(in srgb, var(--text) 6%, transparent);
   border-radius: 6px;
