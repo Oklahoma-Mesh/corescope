@@ -244,6 +244,8 @@ type IngestorStats struct {
 	ObserverUpserts    int64            `json:"observer_upserts"`
 	WriteErrors        int64            `json:"write_errors"`
 	SignatureDrops     int64            `json:"sig_drops"`
+	DamagedLength      int64            `json:"damaged_length"` // stored packets with payload.damaged "length"
+	DamagedTail        int64            `json:"damaged_tail"`   // stored packets with payload.damaged "tail"
 	Commits            int64            `json:"commits"`
 	GroupCommitFlushes int64            `json:"groupCommitFlushes"`
 	BackfillUpdates    map[string]int64 `json:"backfillUpdates"`
@@ -416,6 +418,8 @@ func (s *Server) handlePerfWriteSources(w http.ResponseWriter, r *http.Request) 
 		"observer_upserts":   st.ObserverUpserts,
 		"write_errors":       st.WriteErrors,
 		"sig_drops":          st.SignatureDrops,
+		"damaged_length":     st.DamagedLength,
+		"damaged_tail":       st.DamagedTail,
 		"commits":            st.Commits,
 		"groupCommitFlushes": st.GroupCommitFlushes,
 	}

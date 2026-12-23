@@ -110,6 +110,13 @@ func Search(cols string) string {
 		" ORDER BY last_seen DESC NULLS LAST, public_key LIMIT ?"
 }
 
+// SearchExactName finds nodes whose name equals query (ASCII case ignored, as
+// SQLite's NOCASE did), most recently seen first. Arguments: query, limit.
+func SearchExactName(cols string) string {
+	return "SELECT " + cols + " FROM nodes WHERE LOWER(name) = LOWER(?)" +
+		" ORDER BY last_seen DESC NULLS LAST, public_key LIMIT ?"
+}
+
 // ByPrefix finds up to two nodes whose key starts with a prefix (any case):
 // two is enough to tell unique from ambiguous. Argument: "prefix%".
 func ByPrefix(cols string) string {

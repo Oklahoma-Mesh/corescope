@@ -43,3 +43,40 @@ func TestUndecodableFrameIsNoEvidence(t *testing.T) {
 		})
 	}
 }
+
+// A frame the ingestor flagged as length-damaged decoded without an error,
+// but its path/payload boundary moved, so its hops are payload bytes. A tail
+// copy is the opposite: a wrong payload on a path it really travelled.
+func TestLengthDamagedFrameIsNoEvidence(t *testing.T) {
+	at := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, decoded string
+		evidence      bool
+	}{
+		{"length damaged", `{"type":"GRP_TXT","channelHash":21,"damaged":"length"}`, false},
+		{"escaped key", `{"type":"GRP_TXT","\u0064amaged":"length"}`, false},
+		{"tail copy", `{"type":"TXT_MSG","damaged":"tail","damagedOf":"916637052777b950"}`, true},
+		{"not flagged", `{"type":"GRP_TXT","channelHash":21}`, true},
+		{"flag inside message text", `{"type":"CHAN","text":"\"damaged\":\"length\""}`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, pm := chStore(), chPM()
+			tx := chTx(1, 1, PayloadGRP_TXT, 1, at)
+			obs := chObservation(tx, chC)
+			tx.DecodedJSON = c.decoded
+			if got := tx.lengthDamaged(); got == c.evidence {
+				t.Fatalf("lengthDamaged = %v", got)
+			}
+			if got := tx.noEvidence(); got == c.evidence {
+				t.Fatalf("noEvidence = %v", got)
+			}
+			s.indexResolvedPathHops(tx, []string{chC}, map[string]bool{}, pm, obs)
+			if heard := s.certainHeard[chC] != ""; heard != c.evidence {
+				t.Errorf("relay hop heard = %v; want %v", heard, c.evidence)
+			}
+			if got := certainFor(tx, chC, pm); got != c.evidence {
+				t.Errorf("certainFor = %v; want %v", got, c.evidence)
+			}
+		})
+	}
+}

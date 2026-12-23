@@ -573,6 +573,38 @@ schema change and merge as is. What needed porting:
   test), and the musl thread-stack test. The cold-start memory table in
   `docs/deployment.md` is upstream's measurement on SQLite.
 
+*v3.21.0 (2026-12-21, upstream tag `v3.21.0`, commit `1559e050`, 51 commits,
+41 conflicts):* the packet detail and list fixes, the scope audit evidence,
+the planner's registered-repeater changes and the honest perf labels bring no
+schema change and merge as is. What needed porting:
+- A returned node gets its archived history back (#2655): the upsert reads
+  `first_seen`, `foreign_advert` and `advert_count` from `inactive_nodes`
+  (`nodestore`; SQLite's scalar `MIN` is `LEAST`, the numbered placeholders
+  are repeated arguments). The one-time repair of nodes that returned before
+  this is `restoreArchivedNodeHistory` (`cmd/ingestor`, an
+  `UPDATE ... FROM inactive_nodes`, recorded in `_migrations`).
+- An observer's status message no longer counts as a packet: the count is an
+  argument of `observerstore.Writer.Upsert`.
+- A naive observer clock is counted once per UTC day (`RecordNaiveSkew`).
+- SNR and RSSI go through `lora.NormalizeSignal` before the observation is
+  written (new module `internal/lora`, added to the ingestor's `go.mod` and
+  Docker stage); the server's readers use upstream's `measuredSNR` helpers
+  with the fork's `direction IS DISTINCT FROM 'tx'`.
+- A noise floor of 0 reads as no value: `NULLIF(noise_floor, 0)` in every
+  `obsmetrics.Reader` query. Hour and day buckets of observer metrics are now
+  built in Go (`aggregateMetrics`), so `Reader.Series` returns raw samples
+  only and its `to_char` bucketing is gone.
+- Channel lists count messages, not receptions (`COUNT(DISTINCT t.id)` in the
+  region queries); the channel message page also reads `rssi` and the
+  observer's region.
+- Exact node name search: `nodestore.SearchExactName`
+  (`LOWER(name) = LOWER(?)` for `COLLATE NOCASE`).
+- `/api/perf`: `slowQueriesTotal` is taken; the database block stays the
+  fork's Postgres one.
+- Not taken: the SQLite WAL cards and their tests (the fork never had them),
+  the v2-schema halves of the new channel tests, and
+  `BenchmarkHashSizesFiltered`, which opens a SQLite file.
+
 ## Data migration
 
 Each storage package exports `CopyToPostgres(sqlite, postgres)`, which copies

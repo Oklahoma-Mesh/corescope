@@ -108,15 +108,17 @@ function loadInCtx(ctx, file) {
 
 // The real pathHashSize from app.js, for sandboxes that stub app.js piece by
 // piece (loading app.js into them would replace their api/registerPage stubs).
-let _appPathHashSize = null;
-function realPathHashSize() {
-  if (!_appPathHashSize) {
-    const appCtx = makeSandbox();
-    loadInCtx(appCtx, 'public/roles.js');
-    loadInCtx(appCtx, 'public/app.js');
-    _appPathHashSize = appCtx.pathHashSize;
+let _appCtx = null;
+function realAppHelper(name) {
+  if (!_appCtx) {
+    _appCtx = makeSandbox();
+    loadInCtx(_appCtx, 'public/roles.js');
+    loadInCtx(_appCtx, 'public/app.js');
   }
-  return _appPathHashSize;
+  return _appCtx[name];
+}
+function realPathHashSize() {
+  return realAppHelper('pathHashSize');
 }
 
 // ===== APP.JS TESTS =====
@@ -380,6 +382,9 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     /function getStatusTooltip/,
     'window.__nodesExport.getStatusTooltip = getStatusTooltip; function getStatusTooltip'
   ).replace(
+    /function advertSignal/,
+    'window.__nodesExport.advertSignal = advertSignal; function advertSignal'
+  ).replace(
     /function getStatusInfo/,
     'window.__nodesExport.getStatusInfo = getStatusInfo; function getStatusInfo'
   ).replace(
@@ -397,6 +402,9 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
   ).replace(
     /function renderHashInconsistencyWarning/,
     'window.__nodesExport.renderHashInconsistencyWarning = renderHashInconsistencyWarning; function renderHashInconsistencyWarning'
+  ).replace(
+    /function advertHashSizeBadge/,
+    'window.__nodesExport.advertHashSizeBadge = advertHashSizeBadge; function advertHashSizeBadge'
   ).replace(
     /function dupNameBadge/,
     'window.__nodesExport.dupNameBadge = dupNameBadge; function dupNameBadge'
@@ -426,8 +434,28 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
 
   if (ex.getStatusTooltip) {
     const gst = ex.getStatusTooltip;
-    test('active repeater tooltip mentions 72h', () => {
-      assert.ok(gst('repeater', 'active').includes('72h'));
+    test('active repeater tooltip names the firmware flood advert default', () => {
+      assert.ok(gst('repeater', 'active').includes('flood-advertise every 47h by default (3-168h, or off)'));
+    });
+    test('advertSignal: SNR and RSSI only from a reception of the node itself', () => {
+      const sig = ex.advertSignal;
+      const pk = 'AABB';
+      const row = (o) => Object.assign({ observer_name: 'Obs A', observer_id: 'oa', snr: 7.5, rssi: -92 }, o);
+      assert.strictEqual(sig(row({ path_json: '[]' }), pk), ' · SNR 7.5dB · RSSI -92dBm');
+      assert.strictEqual(sig(row({ path_json: '[]', snr: 0, rssi: null }), pk), ' · SNR 0dB');
+      // A hop, a missing or unparsable path: no measurement of this node.
+      for (const path_json of ['["A1B2"]', null, '', 'not json', 'null', undefined]) {
+        assert.strictEqual(sig(row({ path_json }), pk), '', String(path_json));
+      }
+      // Its own logged transmission, or the node observing itself.
+      assert.strictEqual(sig(row({ path_json: '[]', direction: 'tx' }), pk), '');
+      assert.strictEqual(sig(row({ path_json: '[]', observer_id: 'aabb' }), pk), '');
+      // The row has the longest path; a direct reception among its observations is named.
+      const relayed = row({ path_json: '["A1B2"]', observations: [
+        { observer_name: 'Obs A', observer_id: 'oa', path_json: '["A1B2"]', snr: 7.5, rssi: -92 },
+        { observer_name: 'Obs <B>', observer_id: 'ob', path_json: '[]', snr: -3, rssi: -110 },
+      ] });
+      assert.strictEqual(sig(relayed, pk), ' · direct at Obs &lt;B&gt; · SNR -3dB · RSSI -110dBm');
     });
     test('stale companion tooltip mentions normal', () => {
       assert.ok(gst('companion', 'stale').includes('normal'));
@@ -498,7 +526,7 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     assert.strictEqual(silent.status, 'stale');
     assert.ok(silent.statusLabel.includes('Stale'));
     assert.strictEqual(silent.lastHeardMs, Date.parse(old));
-    assert.strictEqual(silent.explanation, 'Not heard for 4d — repeaters typically advertise every 12-24h');
+    assert.strictEqual(silent.explanation, 'Not heard for 4d — repeaters and rooms flood-advertise every 47h by default (3-168h, or off)');
     const never = statusInfo({ role: 'room', last_seen: null, last_heard: 'invalid', last_relayed: relayed });
     assert.strictEqual(never.status, 'stale');
     assert.strictEqual(never.lastHeardMs, 0);
@@ -513,6 +541,10 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
   });
 
   if (ex.renderNodeBadges) {
+    test('multibyte badge tooltip names the advert path byte, not Feat1/Feat2', () => {
+      const html = ex.renderNodeBadges({ role: 'repeater', public_key: 'abcdef1234', hash_size: 2, last_heard: new Date().toISOString() }, '#ff0000');
+      assert.ok(html.includes('path byte of its adverts') && !html.includes('Feat'), html);
+    });
     test('renderNodeBadges includes role', () => {
       const html = ex.renderNodeBadges({ role: 'repeater', public_key: 'abcdef1234', last_heard: new Date().toISOString() }, '#ff0000');
       assert.ok(html.includes('repeater'));
@@ -617,6 +649,29 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
       const html = dupNameBadge('Alpha', 'key1', m);
       assert.ok(html.includes('(3)'));
     });
+  }
+
+  // --- advertHashSizeBadge: the path byte follows the transport codes ---
+  if (ex.advertHashSizeBadge) {
+    const badge = ex.advertHashSizeBadge;
+    test('advertHashSizeBadge reads the path byte of a flood advert', () => {
+      assert.ok(badge('11' + '42' + 'aaaabbbb' + '00').includes('>2B<'));
+    });
+    test('advertHashSizeBadge skips the transport codes on a transport route', () => {
+      // Header 0x10 = ADVERT on TRANSPORT_FLOOD; codes c1ff 0000 (byte 1 = 0xC1
+      // read as a path byte gave 4-byte hashes, "4B"); path byte 0x81 = one
+      // 3-byte hop.
+      assert.ok(badge('10' + 'c1ff0000' + '81' + 'aabbcc' + '00').includes('>3B<'));
+    });
+    test('advertHashSizeBadge: a zero-hop flood advert carries its size, a direct zero-hop none', () => {
+      assert.ok(badge('11' + '40' + '00').includes('>2B<'));
+      assert.strictEqual(badge('12' + '00' + '00'), '');
+    });
+    test('advertHashSizeBadge is empty without raw_hex', () => {
+      assert.strictEqual(badge(null), '');
+    });
+  } else {
+    test('advertHashSizeBadge is exported', () => { assert.fail('not exported'); });
   }
 
   // --- renderHashInconsistencyWarning tests (fixes #190) ---
@@ -2503,6 +2558,24 @@ console.log('\n=== analytics.js: rfNFColumnChart ===');
     const reboots = [new Date('2024-01-01T00:30:00Z').getTime()];
     const svg = rfNFColumnChart(data, 700, 180, reboots);
     assert.ok(svg.includes('reboot'), 'should render reboot marker');
+  });
+
+  const rfDetailTimeRange = ctx2.window._analyticsRfDetailTimeRange;
+  test('a reboot in the newest hourly bucket is on the shared axis and drawn', () => {
+    // At 1h the metrics carry hour labels, the reboot its raw sample time.
+    const metrics = [{ timestamp: '2024-01-01T10:00:00Z' }, { timestamp: '2024-01-01T11:00:00Z' }];
+    const reboots = [new Date('2024-01-01T11:25:00Z').getTime()];
+    const r = rfDetailTimeRange(metrics, reboots);
+    assert.strictEqual(r.minT, new Date('2024-01-01T10:00:00Z').getTime());
+    assert.strictEqual(r.maxT, reboots[0]);
+    const data = [{ t: '2024-01-01T10:00:00Z', v: -105 }, { t: '2024-01-01T11:00:00Z', v: -95 }];
+    const svg = rfNFColumnChart(data, 700, 180, reboots, r.minT, r.maxT);
+    assert.ok(svg.includes('>reboot<'), 'the 11:25 reboot marker must be drawn');
+  });
+
+  test('without reboots the axis spans the metric timestamps', () => {
+    const r = rfDetailTimeRange([{ timestamp: '2024-01-01T10:00:00Z' }, { timestamp: '2024-01-01T12:00:00Z' }], []);
+    assert.strictEqual(r.maxT - r.minT, 2 * 3600 * 1000);
   });
 }
 
@@ -6045,6 +6118,7 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
   ftCtx.getPathLenOffset = (rt) => ftCtx.isTransportRoute(rt) ? 5 : 1;
   ftCtx.window.getPathLenOffset = ftCtx.getPathLenOffset;
   ftCtx.pathHashSize = ftCtx.window.pathHashSize = realPathHashSize();
+  ftCtx.packetAnomaly = ftCtx.window.packetAnomaly = realAppHelper('packetAnomaly');
   loadInCtx(ftCtx, 'public/packets.js');
   const { buildFieldTable, fieldRow } = ftCtx.window._packetsTestAPI;
 
@@ -6060,26 +6134,26 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     assert.ok(html.includes('>1<') || html.includes('data-offset="1"'),
       'FLOOD: Path Length row should reference byte offset 1');
     // Should NOT contain transport codes
-    assert.ok(!html.includes('Next Hop'), 'FLOOD: should not show Next Hop transport');
-    assert.ok(!html.includes('Last Hop'), 'FLOOD: should not show Last Hop transport');
+    assert.ok(!html.includes('Scope Code'), 'FLOOD: should not show Scope Code');
+    assert.ok(!html.includes('Code 2'), 'FLOOD: should not show Code 2');
   });
 
   test('TRANSPORT_FLOOD (route_type=0): transport codes at bytes 1-4, path_length at byte 5', () => {
-    // header=0x04 (route_type=0, payload=1), next_hop=1122, last_hop=3344, path_length=0x41
+    // header=0x04 (route_type=0, payload=1), scope code=1122, code 2=3344, path_length=0x41
     const raw = makeHex([0x04, 0x11, 0x22, 0x33, 0x44, 0x41, 0xAA, 0xBB]);
     const pkt = { raw_hex: raw, route_type: 0, payload_type: 1 };
     const html = buildFieldTable(pkt, {}, [], {});
     // Transport codes should appear
-    assert.ok(html.includes('Next Hop'), 'TRANSPORT_FLOOD: should show Next Hop');
-    assert.ok(html.includes('Last Hop'), 'TRANSPORT_FLOOD: should show Last Hop');
+    assert.ok(html.includes('Scope Code'), 'TRANSPORT_FLOOD: should show Scope Code');
+    assert.ok(html.includes('Code 2'), 'TRANSPORT_FLOOD: should show Code 2');
     // Path Length should be at offset 5, not 1
     // Check that Path Length row does NOT show offset 1
     const pathLenMatch = html.match(/Path Length/);
     assert.ok(pathLenMatch, 'TRANSPORT_FLOOD: should have Path Length row');
     // The field table renders offset in first <td>. Check transport codes come before path length
-    const nextHopIdx = html.indexOf('Next Hop');
+    const scopeIdx = html.indexOf('Scope Code');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(nextHopIdx < pathLenIdx,
+    assert.ok(scopeIdx < pathLenIdx,
       'TRANSPORT_FLOOD: transport codes should appear before Path Length in table order');
   });
 
@@ -6087,11 +6161,11 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     const raw = makeHex([0x0F, 0x11, 0x22, 0x33, 0x44, 0x41]);
     const pkt = { raw_hex: raw, route_type: 3, payload_type: 3 };
     const html = buildFieldTable(pkt, {}, [], {});
-    assert.ok(html.includes('Next Hop'), 'TRANSPORT_DIRECT: should show Next Hop');
-    assert.ok(html.includes('Last Hop'), 'TRANSPORT_DIRECT: should show Last Hop');
-    const nextHopIdx = html.indexOf('Next Hop');
+    assert.ok(html.includes('Scope Code'), 'TRANSPORT_DIRECT: should show Scope Code');
+    assert.ok(html.includes('Code 2'), 'TRANSPORT_DIRECT: should show Code 2');
+    const scopeIdx = html.indexOf('Scope Code');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(nextHopIdx < pathLenIdx,
+    assert.ok(scopeIdx < pathLenIdx,
       'TRANSPORT_DIRECT: transport codes should appear before Path Length');
   });
 
@@ -6099,14 +6173,14 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     const raw = makeHex([0x04, 0x11, 0x22, 0x33, 0x44, 0x41, 0xAA, 0xBB]);
     const pkt = { raw_hex: raw, route_type: 0, payload_type: 1 };
     const html = buildFieldTable(pkt, {}, [], {});
-    // Order: Header (0) → Next Hop (1) → Last Hop (3) → Path Length (5)
+    // Order: Header (0) → Scope Code (1) → Code 2 (3) → Path Length (5)
     const headerIdx = html.indexOf('Header Byte');
-    const nextHopIdx = html.indexOf('Next Hop');
-    const lastHopIdx = html.indexOf('Last Hop');
+    const scopeIdx = html.indexOf('Scope Code');
+    const code2Idx = html.indexOf('Code 2');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(headerIdx < nextHopIdx, 'Header should come before Next Hop');
-    assert.ok(nextHopIdx < lastHopIdx, 'Next Hop should come before Last Hop');
-    assert.ok(lastHopIdx < pathLenIdx, 'Last Hop should come before Path Length');
+    assert.ok(headerIdx < scopeIdx, 'Header should come before Scope Code');
+    assert.ok(scopeIdx < code2Idx, 'Scope Code should come before Code 2');
+    assert.ok(code2Idx < pathLenIdx, 'Code 2 should come before Path Length');
   });
 }
 
@@ -6136,6 +6210,7 @@ console.log('\n=== packets.js: buildFieldTable hop count from path_len (#844) ==
   ftCtx.getPathLenOffset = (rt) => ftCtx.isTransportRoute(rt) ? 5 : 1;
   ftCtx.window.getPathLenOffset = ftCtx.getPathLenOffset;
   ftCtx.pathHashSize = ftCtx.window.pathHashSize = realPathHashSize();
+  ftCtx.packetAnomaly = ftCtx.window.packetAnomaly = realAppHelper('packetAnomaly');
   loadInCtx(ftCtx, 'public/packets.js');
   const { buildFieldTable } = ftCtx.window._packetsTestAPI;
 

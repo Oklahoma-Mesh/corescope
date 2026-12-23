@@ -228,7 +228,7 @@ func TestDiagnosticsWriteSourcesFileResponses(t *testing.T) {
 		wantWriterPerf       bool
 	}{
 		{"malformed", "{invalid", "", 0, false},
-		{"published", `{"sampledAt":"2023-01-01T00:00:00Z","tx_inserted":7,"backfillUpdates":{"example":3}}`, "2023-01-01T00:00:00Z", 10, true},
+		{"published", `{"sampledAt":"2023-01-01T00:00:00Z","tx_inserted":7,"backfillUpdates":{"example":3}}`, "2023-01-01T00:00:00Z", 12, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			publish(tc.file)

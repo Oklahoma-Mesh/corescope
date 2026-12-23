@@ -156,6 +156,10 @@ type Payload struct {
 	TraceFlags *int      `json:"traceFlags,omitempty"`
 	RawHex     string    `json:"raw,omitempty"`
 	Error      string    `json:"error,omitempty"`
+	// Damaged marks a frame damaged in transit: "length" or "tail" (damage.go).
+	// DamagedOf is the content hash of the intact original of a tail copy.
+	Damaged   string `json:"damaged,omitempty"`
+	DamagedOf string `json:"damagedOf,omitempty"`
 	// MULTIPART (PAYLOAD_TYPE_MULTIPART=0x0A) inner fields, decoded per
 	// firmware/src/Mesh.cpp:289 — byte0 = (remaining<<4) | inner_type.
 	Remaining     *int   `json:"remaining,omitempty"`
@@ -560,6 +564,16 @@ func normalizeChannelName(name string) string {
 	return name
 }
 
+// channelKeyFitsHash reports whether key can have sent a packet carrying
+// channel hash byte hash. The firmware only tries channels whose hash byte
+// matches (BaseChatMesh::searchChannelsByHash) before the 2-byte MAC check;
+// trying every key lets a wrong one pass the MAC about once in 65,536 tries
+// and name the wrong channel. A key the hash cannot be computed for is tried.
+func channelKeyFitsHash(keyHex string, hash byte) bool {
+	hb, ok := channelKeyHashByte(keyHex)
+	return !ok || hb == hash
+}
+
 func decodeGrpTxt(buf []byte, channelKeys map[string]string) Payload {
 	if len(buf) < 3 {
 		return Payload{Type: "GRP_TXT", Error: "too short", RawHex: hex.EncodeToString(buf)}
@@ -574,6 +588,9 @@ func decodeGrpTxt(buf []byte, channelKeys map[string]string) Payload {
 	// Match Node.js: only attempt decryption if encrypted data >= 5 bytes (10 hex chars)
 	if hasKeys && len(encryptedData) >= 10 {
 		for name, key := range channelKeys {
+			if !channelKeyFitsHash(key, buf[0]) {
+				continue
+			}
 			result, err := decryptChannelMessage(encryptedData, mac, key)
 			if err != nil {
 				continue
@@ -630,6 +647,9 @@ func decodeGrpData(buf []byte, channelKeys map[string]string) Payload {
 	hasKeys := len(channelKeys) > 0
 	if hasKeys && len(encryptedData) >= 10 {
 		for name, key := range channelKeys {
+			if !channelKeyFitsHash(key, buf[0]) {
+				continue
+			}
 			plain, err := decryptChannelBlock(encryptedData, mac, key)
 			if err != nil {
 				continue
@@ -992,6 +1012,9 @@ func DecodePacket(hexString string, channelKeys map[string]string, validateSigna
 		return nil, fmt.Errorf("packet payload (%d bytes) exceeds firmware MAX_PACKET_PAYLOAD=%d (MeshCore.h:19)", len(payloadBuf), maxPacketPayload)
 	}
 	payload := decodePayload(header.PayloadType, payloadBuf, channelKeys, validateSignatures)
+	if impossiblePayloadLen(header.PayloadType, len(payloadBuf)) {
+		payload.Damaged = damagedLength
+	}
 
 	// TRACE packets store hop IDs in the payload (buf[9:]) rather than the header
 	// path field. Firmware always sends TRACE as DIRECT (route_type 2 or 3);

@@ -18,6 +18,7 @@ node tests/unit/test-a11y-axe-routes-coverage.js
 node tests/unit/test-admin-dashboard-ui.js
 node tests/unit/test-aging.js
 node tests/unit/test-analytics-channels-integration.js
+node tests/unit/test-subpath-signal-rounding.js
 node tests/unit/test-anl1-tooltip-render.js
 node tests/unit/test-anonymous-mode.js
 node tests/unit/test-api-base.js
@@ -43,6 +44,8 @@ node tests/unit/test-channel-ux-followup.js
 node tests/unit/test-channel-ux-round2.js
 node tests/unit/test-channels-approved-ui.js
 node tests/unit/test-channels-merge-1498-unit.js
+node tests/unit/test-channel-sender-link.js
+node tests/unit/test-clock-health-severity-counts.js
 node tests/unit/test-clear-filters.js
 node tests/unit/test-color-picker-ux.js
 node tests/unit/test-compare-flood-filter.js
@@ -65,6 +68,7 @@ node tests/unit/test-frontend-helpers.js
 node tests/unit/test-tools-landing-planner.js
 node tests/unit/test-geofilter-draft.js
 node tests/unit/test-hash-color.js
+node tests/unit/test-hash-stats-issues.js
 node tests/unit/test-health-status.js
 node tests/unit/test-hop-path-detail.js
 node tests/unit/test-hop-path-inference.js
@@ -170,6 +174,8 @@ node tests/unit/test-issue-1862-map-region-filter.js
 node tests/unit/test-issue-1868-control-decode.js
 node tests/unit/test-packet-detail-channel-escape.js
 node tests/unit/test-packet-detail-hash-size.js
+node tests/unit/test-packet-detail-fields.js
+node tests/unit/test-packets-list-sort.js
 node tests/unit/test-issue-1890-og-url.js
 node tests/unit/test-issue-1979-scope-adverts-by-role.js
 node tests/unit/test-issue-2364-scope-summary-cards.js
@@ -188,6 +194,7 @@ node tests/unit/test-live-beacon-composited.js
 node tests/unit/test-live-dt-cap-1524.js
 node tests/unit/test-live-legend-helper.js
 node tests/unit/test-live-multibyte-filter.js
+node tests/unit/test-packet-damage.js
 node tests/unit/test-live-region-filter.js
 node tests/unit/test-live.js
 node tests/unit/test-map-clustering.js
@@ -212,6 +219,8 @@ node tests/unit/test-observer-naive-clock-1478.js
 node tests/unit/test-observer-detail-ownership.js
 node tests/unit/test-observer-search-filter.js
 node tests/unit/test-observers-headings.js
+node tests/unit/test-observer-bucket-labels.js
+node tests/unit/test-observer-list-labels.js
 node tests/unit/test-packet-filter-time.js
 node tests/unit/test-packet-filter-ux.js
 node tests/unit/test-packet-filter.js
@@ -228,6 +237,7 @@ node tests/unit/test-perf-disk-io-1120.js
 node tests/unit/test-perf-go-runtime.js
 node tests/unit/test-perf-postgres.js
 node tests/unit/test-perf-render-1258.js
+node tests/unit/test-perf-honest-labels.js
 node tests/unit/test-preflight-xss-gate.js
 node tests/unit/test-pull-to-reconnect-1091.js
 node tests/unit/test-pull-to-reconnect.js
@@ -248,6 +258,7 @@ node tests/unit/test-rx-coverage-noise.js
 node tests/unit/test-rx-coverage-viewport.js
 node tests/unit/test-rx-coverage-app-qr.js
 node tests/unit/test-scope-audit-styles-linked.js
+node tests/unit/test-scope-audit-evidence.js
 node tests/unit/test-settings-sync.js
 node tests/unit/test-short-link.js
 node tests/unit/test-slideover-1056-rowsel-strict.js

@@ -50,3 +50,7 @@ replace github.com/meshcore-analyzer/store => ../../internal/store
 require github.com/meshcore-analyzer/pgconn v0.0.0
 
 replace github.com/meshcore-analyzer/pgconn => ../../internal/pgconn
+
+require github.com/meshcore-analyzer/lora v0.0.0
+
+replace github.com/meshcore-analyzer/lora => ../../internal/lora
