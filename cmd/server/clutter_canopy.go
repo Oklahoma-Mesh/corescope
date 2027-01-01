@@ -85,18 +85,27 @@ func (k canopyBlockKey) String() string {
 	return fmt.Sprintf("%s/%d,%d", k.file().quadkey(), k.bx%canopyFileBlocks, k.by%canopyFileBlocks)
 }
 
-// canopyPixel is the global pixel holding (lat, lon). ok is false outside
-// the map (beyond ±85° latitude, or NaN/Inf).
-func canopyPixel(lat, lon float64) (px, py int, ok bool) {
+// clutterGridXY is (lat, lon) on the global pixel grid the canopy map is
+// drawn on, as fractional pixels from the north-west corner: the grid both
+// clutter layers index by. ok is false outside the map (beyond ±85°
+// latitude, or NaN/Inf).
+func clutterGridXY(lat, lon float64) (x, y float64, ok bool) {
 	if !(lat >= -canopyMaxLatitude && lat <= canopyMaxLatitude && lon >= -180 && lon <= 180) {
 		return 0, 0, false
 	}
-	x := (lon + 180) / 360
 	s := math.Sin(lat * math.Pi / 180)
-	y := 0.5 - math.Log((1+s)/(1-s))/(4*math.Pi)
-	px = min(max(int(x*canopyWorldPx), 0), canopyWorldPx-1)
-	py = min(max(int(y*canopyWorldPx), 0), canopyWorldPx-1)
-	return px, py, true
+	x = (lon + 180) / 360 * canopyWorldPx
+	y = (0.5 - math.Log((1+s)/(1-s))/(4*math.Pi)) * canopyWorldPx
+	return x, y, true
+}
+
+// canopyPixel is the global pixel holding (lat, lon).
+func canopyPixel(lat, lon float64) (px, py int, ok bool) {
+	x, y, ok := clutterGridXY(lat, lon)
+	if !ok {
+		return 0, 0, false
+	}
+	return min(max(int(x), 0), canopyWorldPx-1), min(max(int(y), 0), canopyWorldPx-1), true
 }
 
 func canopyBlockOf(px, py int) canopyBlockKey {

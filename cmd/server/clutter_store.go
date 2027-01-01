@@ -211,6 +211,13 @@ func (s *clutterStore[K, V]) one(ctx context.Context, k K) (v V, has bool, err e
 	}
 }
 
+// drop forgets a cached value, so its next use loads it again.
+func (s *clutterStore[K, V]) drop(k K) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cache.Remove(k)
+}
+
 func (s *clutterStore[K, V]) negLocked(k K, now time.Time) bool {
 	exp, ok := s.neg[k]
 	if !ok {
@@ -325,13 +332,13 @@ func (s *clutterStore[K, V]) putNone(k K, ttl time.Duration) {
 	s.neg[k] = now.Add(ttl)
 }
 
-// clutterHTTPGet fetches url, with a byte range when n > 0, and returns at
-// most max bytes of body. The outcome classifies every failure: a missing
-// object is clutterAbsent, a network failure or 429/5xx clutterUpstream, and
-// anything else the server said clutterUnusable. A ranged request must be
-// answered 206 with exactly n bytes: a server that ignores Range would send
-// the whole object.
-func clutterHTTPGet(ctx context.Context, client srtmHTTPDoer, rawURL, userAgent string, off, n, max int64) ([]byte, clutterOutcome, error) {
+// clutterHTTPOpen requests url, with a byte range when n > 0, and returns
+// the body of the expected answer: 200, or 206 for a range (a server that
+// ignores Range would send the whole object). The caller closes it. The
+// outcome classifies every failure: a missing object is clutterAbsent, a
+// network failure or 429/5xx clutterUpstream, and anything else the server
+// said clutterUnusable.
+func clutterHTTPOpen(ctx context.Context, client srtmHTTPDoer, rawURL, userAgent string, off, n int64) (*http.Response, clutterOutcome, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, clutterUnusable, errors.New("bad URL")
@@ -341,7 +348,6 @@ func clutterHTTPGet(ctx context.Context, client srtmHTTPDoer, rawURL, userAgent 
 	if n > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
 		want = http.StatusPartialContent
-		max = n
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -352,17 +358,31 @@ func clutterHTTPGet(ctx context.Context, client srtmHTTPDoer, rawURL, userAgent 
 		}
 		return nil, clutterUpstream, fmt.Errorf("request failed: %w", err)
 	}
-	defer resp.Body.Close()
-	switch st := resp.StatusCode; {
-	case st == want:
+	st := resp.StatusCode
+	if st == want {
+		return resp, clutterLoaded, nil
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, clutterMaxErrDrain))
+	resp.Body.Close()
+	switch {
 	case st == http.StatusNotFound || st == http.StatusForbidden:
-		io.Copy(io.Discard, io.LimitReader(resp.Body, clutterMaxErrDrain))
 		return nil, clutterAbsent, fmt.Errorf("HTTP %d", st)
 	case st == http.StatusTooManyRequests || st >= 500:
-		io.Copy(io.Discard, io.LimitReader(resp.Body, clutterMaxErrDrain))
 		return nil, clutterUpstream, fmt.Errorf("HTTP %d", st)
-	default:
-		return nil, clutterUnusable, fmt.Errorf("HTTP %d, wanted %d", st, want)
+	}
+	return nil, clutterUnusable, fmt.Errorf("HTTP %d, wanted %d", st, want)
+}
+
+// clutterHTTPGet reads a whole body of at most max bytes into memory. With
+// n > 0 it reads that byte range, which must arrive as exactly n bytes.
+func clutterHTTPGet(ctx context.Context, client srtmHTTPDoer, rawURL, userAgent string, off, n, max int64) ([]byte, clutterOutcome, error) {
+	resp, outcome, err := clutterHTTPOpen(ctx, client, rawURL, userAgent, off, n)
+	if outcome != clutterLoaded {
+		return nil, outcome, err
+	}
+	defer resp.Body.Close()
+	if n > 0 {
+		max = n
 	}
 	if resp.ContentLength > max {
 		return nil, clutterUnusable, fmt.Errorf("body of %d bytes is over the %d-byte cap", resp.ContentLength, max)
