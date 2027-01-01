@@ -483,6 +483,7 @@ func main() {
 	// answers 404, without planner.enabled /api/planner/* does, and with
 	// neither no terrain tile is ever fetched.
 	srv.elevation, srv.planner = newTerrainServices(cfg, srv)
+	srv.clutter = newClutterService(cfg, srv.elevation, srv.planner)
 	logDuctingConfig(cfg.Ducting)
 
 	// Tropospheric ducting overlay (ducting_service.go). OPT-IN: without

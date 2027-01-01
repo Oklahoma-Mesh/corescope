@@ -1187,6 +1187,8 @@ type ClientConfigResponse struct {
 	LOS *LOSClientConfig `json:"los,omitempty"`
 	// Present only when planner.enabled (planner_config.go).
 	Planner *PlannerClientConfig `json:"planner,omitempty"`
+	// Present only when clutter is served (clutter_config.go).
+	Clutter *ClutterClientConfig `json:"clutter,omitempty"`
 	// Present only when ducting.enabled (ducting_config.go).
 	Ducting *DuctingClientConfig `json:"ducting,omitempty"`
 }
