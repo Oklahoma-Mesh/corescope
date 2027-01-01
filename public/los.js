@@ -134,16 +134,39 @@
     return t < 0 ? 0 : t > 1 ? 1 : t;
   }
 
+  var CLUTTER_COLS = 330;   // boxes a clutter layer is drawn with, at most (2 px each)
+
+  // The heights of one clutter layer for an, or null when it does not fit:
+  // sub values per interval between terrain samples, end to end.
+  function layerOf(an, a, sub) { return Array.isArray(a) && a.length === (an.n - 1) * sub + 1 ? a : null; }
+
+  // Terrain of an (with its earth bulge) at t = 0..1, between the samples.
+  function terrainAt(an, t) {
+    var x = t * (an.n - 1), i = Math.min(an.n - 2, Math.max(0, Math.floor(x))), f = x - i;
+    return an.terrainM[i] * (1 - f) + an.terrainM[i + 1] * f;
+  }
+
+  // opts: { nameA, nameB, clutter: { canopyM, buildingM, sub } }. A clutter
+  // layer is heights above ground (<= 0: nothing there or no data), sub of
+  // them per interval between terrain samples (default 1: one per sample),
+  // and is drawn standing on the terrain.
   function renderProfileSvg(an, opts) {
     if (!an) return '';
     opts = opts || {};
     var P = PLOT, n = an.n, D = an.distanceKm, i;
+    var sub = opts.clutter && opts.clutter.sub > 0 ? Math.floor(opts.clutter.sub) : 1;
+    var canopy = opts.clutter ? layerOf(an, opts.clutter.canopyM, sub) : null;
+    var bldg = opts.clutter ? layerOf(an, opts.clutter.buildingM, sub) : null;
     var x0 = P.ML, x1 = P.W - P.MR, yTop = P.MT, yBot = P.H - P.MB;
     var lo = Infinity, hi = -Infinity;
     for (i = 0; i < n; i++) {
       lo = Math.min(lo, an.terrainM[i], an.losM[i] - an.fresnelM[i]);
       hi = Math.max(hi, an.terrainM[i], an.losM[i] + an.fresnelM[i]);
     }
+    [canopy, bldg].forEach(function (a) {
+      if (!a) return;
+      for (var j = 0; j < a.length; j++) if (a[j] > 0) hi = Math.max(hi, terrainAt(an, j / (a.length - 1)) + a[j]);
+    });
     lo = Math.min(lo, an.terrainM[0] + an.antennaAM, an.terrainM[n - 1] + an.antennaBM);
     hi = Math.max(hi, an.terrainM[0] + an.antennaAM, an.terrainM[n - 1] + an.antennaBM);
     var pad = (hi - lo) * 0.06 + 2;
@@ -187,6 +210,28 @@
     out.push('<polygon class="mc-los-f1" points="' + up.concat(dn).join(' ') + '"/>');
     out.push('<polygon class="mc-los-f60" points="' + up6.concat(dn6).join(' ') + '"/>');
     out.push('<polygon class="mc-los-ground" points="' + gr.join(' ') + ' ' + num(x1) + ',' + yBot + ' ' + num(x0) + ',' + yBot + '"/>');
+    // One box per value that has something on it, as wide as the stretch of
+    // path the value stands for, its foot following the terrain. A layer
+    // with more values than CLUTTER_COLS is drawn in that many columns, each
+    // as tall as its tallest value.
+    function layerPath(a) {
+      var N = a.length, cols = Math.min(N, CLUTTER_COLS), tall = [], j, c, d = [];
+      for (c = 0; c < cols; c++) tall.push(0);
+      for (j = 0; j < N; j++) {
+        c = Math.round(j * (cols - 1) / (N - 1));
+        if (a[j] > tall[c]) tall[c] = a[j];
+      }
+      for (c = 0; c < cols; c++) {
+        if (!(tall[c] > 0)) continue;
+        var tl = Math.max(0, (c - 0.5) / (cols - 1)), tr = Math.min(1, (c + 0.5) / (cols - 1));
+        var top = terrainAt(an, c / (cols - 1)) + tall[c];
+        d.push('M' + pt(tl, terrainAt(an, tl)) + 'L' + pt(tl, top) + 'L' + pt(tr, top) + 'L' + pt(tr, terrainAt(an, tr)) + 'Z');
+      }
+      return d.join('');
+    }
+    var cp = canopy ? layerPath(canopy) : '', bp = bldg ? layerPath(bldg) : '';
+    if (cp) out.push('<path class="mc-los-canopy" d="' + cp + '"/>');
+    if (bp) out.push('<path class="mc-los-bldg" d="' + bp + '"/>');
     out.push('<polyline class="mc-los-line" fill="none" points="' + ln.join(' ') + '"/>');
     out.push('<circle class="mc-los-ant mc-los-ant-a" r="4" cx="' + num(X(0)) + '" cy="' + num(Y(an.terrainM[0] + an.antennaAM)) + '"/>');
     out.push('<circle class="mc-los-ant mc-los-ant-b" r="4" cx="' + num(X(1)) + '" cy="' + num(Y(an.terrainM[n - 1] + an.antennaBM)) + '"/>');

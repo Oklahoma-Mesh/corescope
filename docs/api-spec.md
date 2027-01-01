@@ -40,6 +40,7 @@
 - [GET /api/known-channels](#get-apiknown-channels)
 - [GET /api/rf-noise](#get-apirf-noise)
 - [GET /api/elevation/profile](#get-apielevationprofile)
+- [GET /api/clutter/profile](#get-apiclutterprofile)
 - [GET /api/planner/profile](#get-apiplannerprofile)
 - [GET /api/planner/relay](#get-apiplannerrelay)
 - [GET /api/planner/viewshed](#get-apiplannerviewshed)
@@ -1743,7 +1744,7 @@ The per-client budgets (this one and the planner's jobs per minute) need clients
 - `Cache-Control: public, max-age=86400` when every leg is OK or `too_long`; otherwise `no-store`.
 - Per client IP, a request takes one token from the client's [download budget](#terrain-tiles), shared with the planner, for each tile download it starts, all or nothing, before any starts. A request that would start more downloads than its tokens allow answers `429` with `Retry-After` and starts none. Tiles already in memory or already downloading (for any client, or for the planner) cost nothing. So do tiles the server-wide download limits have no room for: they are not downloaded, and their legs answer `upstream`. A request whose tiles are all in memory is never limited, and a poll after `202` costs nothing unless the server-wide limits have since made room for a tile they refused.
 - The request query may not exceed 2048 bytes.
-- Data: SRTM terrain only; trees and buildings are not modelled. The grid is about 90 m and a leg has at most 600 samples, so a narrow ridge can be missed (see [Terrain tiles](#terrain-tiles)): read `clear` as a best case.
+- Data: SRTM terrain only. Trees and buildings are not part of this answer; with `clutter.enabled` the views add them from [GET /api/clutter/profile](#get-apiclutterprofile). The grid is about 90 m and a leg has at most 600 samples, so a narrow ridge can be missed (see [Terrain tiles](#terrain-tiles)): read `clear` as a best case.
 
 ### Response `400`
 
@@ -1764,6 +1765,67 @@ Returned when the request would start more tile downloads than the client's [dow
 ```json
 { "error": "rate limited" }
 ```
+
+---
+
+## GET /api/clutter/profile
+
+Tree canopy and building heights along consecutive legs of a path, for the
+profile views of route line of sight and the repeater planner to draw over the
+terrain they already have. Only available when `clutter.enabled` is `true` in
+`config.json` and `los.enabled` or `planner.enabled` is too; otherwise the
+endpoint returns `404`. The terrain endpoints do not change when it is on.
+
+### Query Parameters
+
+| Param | Type   | Default | Description                                                              |
+|-------|--------|---------|--------------------------------------------------------------------------|
+| `pts` | string | -       | **Required.** Flat comma list `lat1,lon1,lat2,lon2,...`. 2 to 16 points: the same list the path's terrain profile was asked with |
+
+### Response `200`
+
+```json
+{"legs":[{"distance_km":12.345,"sub":9,"canopy_m":[0,0,14,"... values ..."],"building_m":[0,4.2,0,"... values ..."]},{"distance_km":41.2,"sub":9,"canopy_m":["..."],"building":"too_long"}]}
+```
+
+`legs[i]` runs from point `i` to point `i+1`. `canopy_m` and `building_m` are
+finer than that leg's terrain profile: `sub` values per interval between two
+terrain samples, evenly spaced from end to end. A leg whose `elev_m` has `n`
+samples has `(n-1)*sub+1` values, about 10 m apart, and value `j*sub` stands
+on `elev_m[j]`. Each value is the tallest tree canopy, or building, in metres
+above ground on the stretch of path it stands for, so a single tree or house
+keeps its own width instead of filling a 90 m terrain sample. `-1` means
+there is no data there. It never means "nothing there".
+
+A leg without an array names the reason in `canopy` or `building`:
+
+| Value | Meaning |
+|-------|---------|
+| `off` | That layer is disabled in the config |
+| `too_long` | The leg is over 100 km, or for buildings over `clutter.buildings.maxDistanceKm` (30 km by default) |
+| `out_of_area` | An endpoint is not where this server serves terrain profiles (a known node for route line of sight, near the mesh for the planner) |
+| `too_many` | The request spans more data than one request may load (192 canopy blocks, 8 building regions): ask for fewer legs |
+| `busy` | The data could not be loaded now (downloads paused or over budget). The answer is `no-store`; ask again later |
+
+A complete answer carries `Cache-Control: public, max-age=86400`.
+
+### Response `202`
+
+Data is still downloading. The body is the planner's job status
+(`state`, `progress`, `retry_after_s`), with a `Retry-After` header; poll the
+same URL. Polling costs nothing.
+
+### Response `429`
+
+The caller's download budget is spent (`Retry-After` says for how long). One
+token is charged per canopy block or building region a request starts
+downloading; what is already in memory or already downloading is free.
+
+### Notes
+
+- **Tree canopy** comes from the 10 m global canopy height map by Meta and the World Resources Institute (model estimates from imagery of about 2019). The server reads it in blocks of about 4 km with HTTP range requests, on demand, into memory only.
+- **Buildings** come from Microsoft's Global ML Building Footprints. A region of about 80 km loads whole, in the background, the first time a path crosses it (a few seconds for a city). Each building is kept as the box around its footprint plus its height; a building without a height counts as `clutter.buildings.defaultHeightM`. Heights of tall buildings are often understated in this data set.
+- **What the views do with it.** The line-of-sight verdict stays a terrain verdict. The profile draws canopy and buildings on the terrain and reports, beside the verdict, how far the path runs through trees with an estimated loss (ITU-R P.833: `clutter.foliageDbPerM` a metre, levelling off at `clutter.foliageMaxDb`), and how many buildings stand in it. The loss is an estimate: it varies with season and species.
 
 ---
 
@@ -1788,7 +1850,7 @@ These rules apply to all planner endpoints: this one, [`/api/planner/relay`](#ge
   | `planner.maxLegKm` | 100 | 10 to 200 | The A to B leg of a profile or relay. Only `range` values up to it are accepted |
 
   The server derives from these how many 1° terrain tiles one request may load, as the worst case anywhere within latitudes -56 to 60. At the defaults that is 12 tiles for each endpoint. Each resident tile takes about 2.9 MB, so larger limits cost memory, and the terrain cache never holds fewer tiles than one full view. The startup log prints the tile counts, the memory one view and the cache take, and how many tiles the cache has dropped that views still in use may briefly keep in memory (about a minute of downloads). `/api/config/client` reports the sizes in effect.
-- **Caveat.** Results are line of sight against bare terrain on a grid of about 90 m, which can miss a narrow ridge (see [Terrain tiles](#terrain-tiles)). Trees, buildings and other clutter are not modelled. The output is not a link budget: it has no transmit power, gain or receiver sensitivity.
+- **Caveat.** Results are line of sight against bare terrain on a grid of about 90 m, which can miss a narrow ridge (see [Terrain tiles](#terrain-tiles)). Trees and buildings are not part of the verdict; with `clutter.enabled` the profile view shows them (see [GET /api/clutter/profile](#get-apiclutterprofile)), the relay, viewshed and coverage results do not. The output is not a link budget: it has no transmit power, gain or receiver sensitivity.
 
 ### Job protocol
 
@@ -3288,6 +3350,8 @@ Client-side configuration values.
   "clientRfSamples":    boolean,         // opt-in flag; gates /api/rf-noise
   "los":                object,          // omitted unless los.enabled is true: frequencyMhz, antennaHeightM, kFactor, maxPoints, maxLegKm. frequencyMhz 910.525 is the US default; use 869.618 for EU/UK meshes (set los.frequencyMhz to your mesh's frequency). The planner reads frequencyMhz and kFactor from the los block even when los.enabled is false.
   "planner":            object,          // omitted unless planner.enabled is true: defaultRangeKm, rangesKm (only those up to maxLegKm), newAntennaM, existingAntennaM, frequencyMhz, kFactor, maxPoints, maxLegKm, maxAreaKm, nodeMarginKm, maxSites, minClearance
+  "clutter":            object,          // omitted unless clutter is served: canopy, buildings (which layers are on), maxPoints, maxLegKm,
+                                         // buildingsMaxKm, foliageDbPerM, foliageMaxDb, attribution (lines to show with the data)
   "clientRxAppUrl":     string           // omitted unless clientRxCoverage is on and clientRxCoverage.appUrl is an https URL
 }
 ```

@@ -165,6 +165,8 @@ type Server struct {
 	elevation *elevationService
 	// planner serves /api/planner/*; nil unless planner.enabled.
 	planner *plannerService
+	// clutter serves /api/clutter/profile; nil unless clutter.enabled.
+	clutter *clutterService
 	// ducting serves /api/ducting; nil unless ducting.enabled.
 	ducting *ductingService
 
@@ -406,6 +408,7 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/api/known-channels", s.handleKnownChannels).Methods("GET")
 	r.HandleFunc("/api/rf-params", s.handleRfParams).Methods("GET")
 	r.HandleFunc("/api/elevation/profile", s.handleElevationProfile).Methods("GET")
+	r.HandleFunc("/api/clutter/profile", s.handleClutterProfile).Methods("GET")
 	r.HandleFunc("/api/planner/profile", s.handlePlannerProfile).Methods("GET")
 	r.HandleFunc("/api/planner/relay", s.handlePlannerRelay).Methods("GET")
 	r.HandleFunc("/api/planner/viewshed", s.handlePlannerViewshed).Methods("GET")
@@ -639,6 +642,7 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		ShortLinks:                     s.clientShortLinks(),
 		LOS:                            s.cfg.LOS.clientConfig(),
 		Planner:                        s.cfg.Planner.clientConfig(s.cfg.LOS),
+		Clutter:                        clutterClientConfig(s.cfg),
 		Ducting:                        s.cfg.Ducting.clientConfig(),
 	})
 }

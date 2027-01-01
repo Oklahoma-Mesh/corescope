@@ -256,6 +256,10 @@ type Config struct {
 	// SRTM terrain tiles shared by route LOS and the planner
 	// (terrain_config.go). Read only while one of them is enabled.
 	Terrain *TerrainConfig `json:"terrain,omitempty"`
+
+	// Tree canopy and buildings on path profiles (clutter_config.go). OPT-IN:
+	// nil or enabled=false downloads nothing and /api/clutter/* answers 404.
+	Clutter *ClutterConfig `json:"clutter,omitempty"`
 }
 
 // CustomizerConfig holds operator-side knobs for the in-app customizer modal.

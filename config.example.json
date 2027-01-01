@@ -418,6 +418,23 @@
     "tileUrl": "https://s3.amazonaws.com/elevation-tiles-prod/skadi",
     "tileCacheTiles": 24
   },
+  "clutter": {
+    "_comment": "Tree canopy and buildings on the path profiles of route line-of-sight and the planner. OPT-IN, and it needs los.enabled or planner.enabled. The line-of-sight verdict stays a terrain verdict; the profile draws what stands on the ground and estimates the loss through trees (ITU-R P.833: foliageDbPerM a metre, levelling off at foliageMaxDb; the defaults are for about 900 MHz). Canopy: the 10 m global canopy height map by Meta and WRI, read in 4 km blocks on demand into server memory only (cacheBlocks of 262 KB each, 16-4000). Buildings: Microsoft Global ML Building Footprints, one region of about 80 km at a time, loaded whole in the background the first time a path crosses it (a city region is a few MB in memory; cacheMB 8-1024). A region with more than maxFileMB of compressed data is skipped, legs over maxDistanceKm get no buildings, and a building the data set has no height for counts as defaultHeightM. Either layer can be turned off with enabled: false. Downloads are budgeted per client and globally; the startup log prints what is on.",
+    "enabled": false,
+    "foliageDbPerM": 0.17,
+    "foliageMaxDb": 26.5,
+    "canopy": {
+      "enabled": true,
+      "cacheBlocks": 192
+    },
+    "buildings": {
+      "enabled": true,
+      "maxDistanceKm": 30,
+      "defaultHeightM": 5,
+      "maxFileMB": 96,
+      "cacheMB": 48
+    }
+  },
   "_comment_knownChannels": "Issue #1323. OPT-IN community-maintained hashtag-channels catalogue. Empty string (default) = DISABLED: no background HTTP fetch is started and GET /api/known-channels returns an empty snapshot. To enable, set knownChannelsUrl to a pinned-SHA URL such as \"https://raw.githubusercontent.com/marcelverdult/meshcore-channels/072bc25b6fc983aa2aa7e9d399a97a5f4899ea71/channels-by-country.json\". The URL should point at the channels-by-country.json shape: {generated_at, license, countries:{cc:[{channel,description,key?}]}}. Always pin to a specific commit SHA (not the moving 'main' branch) so a hostile or compromised future upstream commit cannot be silently fetched by your deployment; periodically bump the pin after reviewing upstream diffs. Fetched in the background every knownChannelsRefreshMs (default 86400000 = 24h). Stored in-memory only — no DB, no disk cache. Surfaced over GET /api/known-channels?region=XX. Cache is fail-soft: a failed refresh keeps the last-known snapshot in place. No credentials are sent.",
   "batteryThresholds": {
     "lowMv": 3300,

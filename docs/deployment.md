@@ -847,7 +847,7 @@ server {
 The `Upgrade` and `Connection` headers are required for the WebSocket.
 
 The `X-Forwarded-For` line matters for the per-client limits on
-`/api/elevation/profile` and `/api/planner/*`. Without it stock nginx passes
+`/api/elevation/profile`, `/api/clutter/profile` and `/api/planner/*`. Without it stock nginx passes
 the visitor's own header through untouched, and the entry CoreScope trusts is
 chosen by the visitor. `$proxy_add_x_forwarded_for` appends the real peer
 address.

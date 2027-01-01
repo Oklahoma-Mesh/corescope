@@ -795,6 +795,7 @@
     window.MC_LOS_CFG = (cfg.los && typeof cfg.los === 'object') ? cfg.los : null;
     // Repeater planner: present only when the server enables planner.
     window.MC_PLANNER_CFG = (cfg.planner && typeof cfg.planner === 'object') ? cfg.planner : null;
+    window.MC_CLUTTER_CFG = (cfg.clutter && typeof cfg.clutter === 'object') ? cfg.clutter : null;
     // Optional short links (short-link.js): true only when the server enables them.
     window.MC_SHORT_LINKS = !!(cfg.shortLinks && cfg.shortLinks.enabled);
     // #1574 — operator-configurable cap on /live map node count.
