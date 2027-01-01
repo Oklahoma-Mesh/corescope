@@ -112,6 +112,15 @@
       esc(fmtKm(an.worstKm)) + ' from ' + esc(nameA) + '.</p>';
   }
 
+  // Chart key for the clutter layers a profile draws.
+  function clutterKeyHtml(data) {
+    if (!data) return '';
+    return '<p class="mc-los-key">' +
+      (data.canopyM ? '<span><i class="mc-los-key-canopy" aria-hidden="true"></i>Tree canopy</span>' : '') +
+      (data.buildingM ? '<span><i class="mc-los-key-bldg" aria-hidden="true"></i>Buildings</span>' : '') +
+      '</p>';
+  }
+
   // Contents of a failed chart's box: a headline, the reason (optional) and
   // any extra markup, such as a retry button.
   function chartErrorHtml(headline, reason, extra) {
@@ -122,7 +131,9 @@
   // loading state; loading reserves the chart's full box, an error far less.
   function chartHtml(o) {
     if (o.an) {
-      return '<div class="mc-los-chart">' + LOS.renderProfileSvg(o.an, { nameA: o.nameA, nameB: o.nameB }) + '</div>' +
+      var data = o.clutter ? o.clutter.data : null;
+      return '<div class="mc-los-chart">' + LOS.renderProfileSvg(o.an, { nameA: o.nameA, nameB: o.nameB, clutter: data }) + '</div>' +
+        clutterKeyHtml(data) +
         '<p class="mc-los-readout">' + esc(o.hint) + '</p>';
     }
     if (o.error != null) {
@@ -139,14 +150,16 @@
   //   clearance  F1 clearance text, once analysed
   //   pill       { tone, label, title } verdict pill, once analysed
   //   error      chartErrorHtml() of a failed leg; null while loading
-  //   hint       readout text until the pointer is on the chart }
+  //   hint       readout text until the pointer is on the chart
+  //   clutter    MeshClutter.view() of the leg: { data, html }; null = none }
   function profileHtml(o) {
-    return metaHtml(o) + obstructionHtml(o.an, o.nameA) + chartHtml(o);
+    return metaHtml(o) + obstructionHtml(o.an, o.nameA) + (o.an && o.clutter ? o.clutter.html : '') + chartHtml(o);
   }
 
   // Readout for sample i: distance from A, terrain, LOS height and Fresnel
-  // clearance (fmtClearance gets the ratio; '—' at the two ends).
-  function readoutHtml(an, i, nameA, fmtClearance) {
+  // clearance (fmtClearance gets the ratio; '—' at the two ends), then any
+  // extra items (HTML) the caller has for the sample.
+  function readoutHtml(an, i, nameA, fmtClearance, extra) {
     var edge = i === 0 || i === an.n - 1;
     var c = (an.losM[i] - an.terrainM[i]) / an.fresnelM[i];
     return [
@@ -154,7 +167,7 @@
       'terrain <b>' + fmtM(an.terrainM[i]) + '</b>',
       'LOS <b>' + fmtM(an.losM[i]) + '</b>',
       'clearance <b>' + (edge ? '—' : esc(fmtClearance(c))) + '</b>'
-    ].map(function (s) { return '<span class="mc-los-ri">' + s + '</span>'; }).join(SEP);
+    ].concat(extra || []).map(function (s) { return '<span class="mc-los-ri">' + s + '</span>'; }).join(SEP);
   }
 
   // ─── Panel shell ────────────────────────────────────────────────────────
@@ -162,7 +175,9 @@
   // A dialog with a title, ‹ position › and close buttons, o.bodyHtml and a
   // footer. o: { className, ariaLabel, prevLabel, nextLabel, closeLabel,
   // bodyHtml, onStep(dir), onClose(), onEscape() (optional: Escape inside
-  // the panel) }. Clicks, drags and wheel inside it never reach the map.
+  // the panel), toggle (optional: { label, checked, onChange(checked) }, a
+  // switch above the footer) }. Clicks, drags and wheel inside it never
+  // reach the map.
   function buildPanel(o) {
     var el = document.createElement('div');
     el.className = 'mc-los-panel' + (o.className ? ' ' + o.className : '');
@@ -180,7 +195,12 @@
         '</div>' +
       '</div>' +
       (o.bodyHtml || '') +
+      (o.toggle ? '<label class="mc-los-toggle"><input type="checkbox"' + (o.toggle.checked ? ' checked' : '') + '> ' + esc(o.toggle.label) + '</label>' : '') +
       '<p class="mc-los-foot"></p>';
+    if (o.toggle) {
+      var tg = el.querySelector('.mc-los-toggle input');
+      tg.addEventListener('change', function () { o.toggle.onChange(tg.checked); });
+    }
 
     function step(btn, dir) {
       o.onStep(dir);

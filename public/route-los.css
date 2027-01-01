@@ -232,6 +232,34 @@ html body.mc-route-active .leaflet-overlay-pane svg path.mc-los-leg-active { dis
   font-weight: 600;
 }
 
+/* Trees and buildings in the line (clutter.js), under the terrain verdict. */
+.mc-los-clutter {
+  margin-top: 4px !important;
+  color: var(--text);
+  font-size: 12px;
+}
+.mc-los-key {
+  display: flex;
+  gap: 12px;
+  margin-top: 2px !important;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.mc-los-key span { display: inline-flex; align-items: center; gap: 4px; }
+.mc-los-key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.mc-los-key-canopy { background: var(--status-green); opacity: 0.5; }
+.mc-los-key-bldg { background: var(--text); opacity: 0.55; }
+.mc-los-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mc-los-toggle input { margin: 0; accent-color: var(--accent); }
+
 .mc-los-chart {
   position: relative;
   margin-top: 8px;
@@ -395,6 +423,9 @@ html body.mc-route-active .leaflet-overlay-pane svg path.mc-los-leg-active { dis
   stroke-width: 1.5;
   stroke-linejoin: round;
 }
+/* Tree canopy and buildings standing on the terrain (clutter.js). */
+.mc-los-canopy { fill: var(--status-green); fill-opacity: 0.5; stroke: none; }
+.mc-los-bldg { fill: var(--text); fill-opacity: 0.55; stroke: none; }
 .mc-los-line { fill: none; stroke: var(--text); stroke-width: 1.5; }
 .mc-los-ant { stroke: var(--surface-2); stroke-width: 2; }
 .mc-los-ant-a { fill: var(--status-amber); }

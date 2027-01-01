@@ -64,6 +64,7 @@
     open: null,       // { idx, key } of the leg shown in the panel
     panel: null, legLine: null, cursorMarker: null,
     crosshair: null,  // MeshLOSPanel.bindCrosshair() handle of the panel
+    unClutter: null,  // MeshClutter.subscribe() handle while the panel is up
     cursorT: null, debounce: 0,
     pendingLos: null, // &los= row index waiting for its leg's data
     sheetCollapsed: false,
@@ -137,11 +138,13 @@
     return out;
   }
 
-  function requestUrl(req) {
-    return '/api/elevation/profile?pts=' + req.pts.map(function (p) {
+  function ptsParam(pts) {
+    return pts.map(function (p) {
       return (p.rawLat != null ? p.rawLat : String(p.lat)) + ',' + (p.rawLon != null ? p.rawLon : String(p.lon));
     }).join(',');
   }
+
+  function requestUrl(req) { return '/api/elevation/profile?pts=' + ptsParam(req.pts); }
 
   function parseLosParam(hash) {
     var h = String(hash || '');
@@ -611,6 +614,7 @@
   function buildPanel() {
     var close = function () { closePanel({ restoreFocus: true }); };
     var el = UI.buildPanel({
+      toggle: window.MeshClutter ? window.MeshClutter.toggleOption() : null,
       ariaLabel: 'Line of sight',
       prevLabel: 'Previous link', nextLabel: 'Next link', closeLabel: 'Close line of sight',
       bodyHtml: '<div class="mc-los-body"></div>' +
@@ -659,8 +663,21 @@
 
   // Panel footer: the terrain attribution the server sent (body.source), and
   // what the ~90 m grid cannot see, so "clear" is read as a best case.
+  // With trees and buildings shown (clutter.js) their attribution replaces
+  // the "not modelled" part.
   function footText(source) {
-    return 'Elevation: ' + (source || 'SRTM') + ' · ~90 m terrain only: a narrow ridge can be missed, trees and buildings are not modelled';
+    var terrain = 'Elevation: ' + (source || 'SRTM') + ' · ~90 m terrain';
+    var base = terrain + ' only: a narrow ridge can be missed, trees and buildings are not modelled';
+    return window.MeshClutter ? window.MeshClutter.footText(base, terrain + ': a narrow ridge can be missed') : base;
+  }
+
+  // Trees and buildings for the open leg (null when off): asks for them once
+  // the terrain is analysed; the answer re-renders the panel (ensurePanel).
+  function clutterFor(leg, an) {
+    var C = window.MeshClutter;
+    if (!C || !an) return null;
+    C.request(leg.key, ptsParam([leg.a, leg.b]));
+    return C.view(leg.key, an);
   }
 
   // The panel body. Every node-controlled string (leg.nameA/nameB) goes
@@ -674,6 +691,7 @@
 
   function panelBodyHtml(leg, an, st) {
     return UI.profileHtml({
+      clutter: clutterFor(leg, an),
       an: an,
       km: leg.result && leg.result.distanceKm != null ? leg.result.distanceKm : legKm(leg),
       nameA: leg.nameA,
@@ -726,6 +744,12 @@
         hideMapCursor();
       }
     });
+    if (window.MeshClutter && !S.unClutter) {
+      // Data for the open leg arrived, or the switch changed.
+      S.unClutter = window.MeshClutter.subscribe(function (key) {
+        if (S.open && (key == null || key === S.open.key)) renderPanel();
+      });
+    }
     UI.mountPanel(S.panel, container);
     return S.panel;
   }
@@ -803,6 +827,7 @@
     S.cursorMarker = null;
     UI.unmountPanel(S.panel);
     S.panel = null;
+    if (S.unClutter) { S.unClutter(); S.unClutter = null; }
     if (document.body) document.body.classList.remove('mc-los-panel-open');
     S.legs.forEach(function (l) { if (l.chip) l.chip.setAttribute('aria-expanded', 'false'); });
     if (!wasOpen) return;
@@ -869,7 +894,8 @@
 
   // Hover readout for sample i of the open leg.
   function readoutHtml(leg, an, i) {
-    return UI.readoutHtml(an, i, leg.nameA, fmtClearance);
+    var C = window.MeshClutter, v = C ? C.view(leg.key, an) : null;
+    return UI.readoutHtml(an, i, leg.nameA, fmtClearance, v ? C.readoutItems(v.data, i) : null);
   }
 
   function setCursorT(t) {

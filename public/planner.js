@@ -45,6 +45,7 @@
   var CONFIG_ZOOM = 9;          // zoom for a configured map center that names none
   var mapCenter = null;         // [lat, lon] from /api/config/map, once known
   var FOOTER = 'Terrain: SRTM ~90 m (a narrow ridge can be missed; may include some trees and buildings) · line of sight only, not a link budget · survey before you build';
+  var FOOTER_TERRAIN = 'Terrain: SRTM ~90 m (a narrow ridge can be missed) · line of sight only, not a link budget · survey before you build';
   var READOUT_HINT = 'Move along a profile to read the terrain at each point';
   var CFG_DEFAULTS = {
     defaultRangeKm: 30, rangesKm: [10, 15, 20, 30, 40, 50, 60], newAntennaM: 10, existingAntennaM: 5,
@@ -660,12 +661,26 @@
   // One stacked profile: title "A → B", then MeshLOSPanel's meta (distance,
   // FSPL, F1 clearance, verdict), obstruction note, chart (or its
   // loading/error state) and readout.
+  // Trees and buildings for a profile leg (null when off): asked for once
+  // its terrain is analysed; the answer re-renders the sections (ensurePanel).
+  function clutterFor(leg) {
+    var C = window.MeshClutter;
+    if (!C || !leg.an) return null;
+    C.request(leg.key, serializePts([leg.a, leg.b]));
+    return C.view(leg.key, leg.an);
+  }
+
+  function footerText() {
+    return window.MeshClutter ? window.MeshClutter.footText(FOOTER, FOOTER_TERRAIN) : FOOTER;
+  }
+
   function profileSectionHtml(leg, k) {
     var an = leg.an;
     var v = an ? (verdictOf(an.verdict) || { label: an.verdict, detail: '', tone: 'muted' }) : null;
     return '<section class="mc-pl-prof" data-prof="' + k + '">' +
       '<h3 class="mc-pl-prof-title" title="' + esc(leg.a.name + ' → ' + leg.b.name) + '">' + esc(leg.a.name) + ' <span aria-hidden="true">→</span><span class="sr-only"> to </span> ' + esc(leg.b.name) + '</h3>' +
       UI.profileHtml({
+        clutter: clutterFor(leg),
         an: an,
         km: leg.distanceKm,
         nameA: leg.a.name,
@@ -680,7 +695,8 @@
 
   // Hover readout for sample i of a profile leg.
   function readoutHtml(leg, an, i) {
-    return UI.readoutHtml(an, i, leg.a.name, function (c) { return fmtClearance(c * 100); });
+    var C = window.MeshClutter, v = C ? C.view(leg.key, an) : null;
+    return UI.readoutHtml(an, i, leg.a.name, function (c) { return fmtClearance(c * 100); }, v ? C.readoutItems(v.data, i) : null);
   }
 
   function legDistanceKm(leg) {
@@ -2286,6 +2302,7 @@
       className: 'mc-pl-profile',
       prevLabel: 'Previous leg', nextLabel: 'Next leg', closeLabel: 'Close terrain profile',
       bodyHtml: '<div class="mc-pl-profs"></div>',
+      toggle: window.MeshClutter ? window.MeshClutter.toggleOption() : null,
       onStep: stepPanel,
       onClose: function () { closePanel({ restoreFocus: true }); }
     });
@@ -2302,6 +2319,15 @@
       move: setCursor,
       leave: hideCursor
     });
+    if (window.MeshClutter && !P.unClutter) {
+      // Data for a shown leg arrived, or the switch changed.
+      P.unClutter = window.MeshClutter.subscribe(function (key) {
+        if (!S || !S.panel.el) return;
+        if (key != null && !S.panel.legs.some(function (l) { return l.key === key; })) return;
+        renderPanelSections();
+        S.panel.el.querySelector('.mc-los-foot').textContent = footerText();
+      });
+    }
     UI.mountPanel(el, S.els.map);
     P.el = el;
   }
@@ -2317,7 +2343,7 @@
     var profs = el.querySelector('.mc-pl-profs');
     profs.classList.toggle('mc-pl-profs-grid', P.legs.length > 1);
     profs.innerHTML = P.legs.map(profileSectionHtml).join('');
-    el.querySelector('.mc-los-foot').textContent = FOOTER;
+    el.querySelector('.mc-los-foot').textContent = footerText();
   }
 
   function stepPanel(d) {
@@ -2334,6 +2360,7 @@
     var P = S.panel;
     if (P.ctrl) { P.ctrl.abort(); P.ctrl = null; }
     if (P.crosshair) { P.crosshair.cancel(); P.crosshair = null; }
+    if (P.unClutter) { P.unClutter(); P.unClutter = null; }
     var wasOpen = !!P.el;
     var shown = [];
     P.legs.forEach(function (l) { shown.push(l.a, l.b); });
