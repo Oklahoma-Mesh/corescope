@@ -7,13 +7,16 @@ package main
 //	pts   flat comma list of 2..clutterMaxPoints points (lat,lon,lat,lon…),
 //	      the same list the terrain profile of the path was asked with
 //
-// 200: {"legs":[{"distance_km":…, "canopy_m":[…], "building_m":[…]}]}
-// with legs[i] running from point i to point i+1. Each array has one value
-// per sample of that leg's terrain profile (legSamplePoints), so value j
-// belongs on terrain sample j: the tallest tree canopy, or building, in
-// metres above ground, anywhere along the stretch of path that sample stands
-// for (the path is checked about every 10 m, so nothing narrow is stepped
-// over). -1 means no data for that stretch, never "nothing there".
+// 200: {"legs":[{"distance_km":…, "sub":…, "canopy_m":[…], "building_m":[…]}]}
+// with legs[i] running from point i to point i+1. The arrays are finer than
+// the leg's terrain profile (legSamplePoints): "sub" values per terrain
+// sample interval, evenly spaced from end to end, so a leg of n terrain
+// samples has (n-1)*sub+1 values, about 10 m apart, and value j*sub stands
+// on terrain sample j. Each is the tallest tree canopy, or building, in
+// metres above ground over the stretch of path it stands for (checked at
+// clutterChecks positions). -1 means no data there, never "nothing there".
+// A single tree therefore stays about 10 m wide instead of filling a 90 m
+// terrain sample, which is what the loss estimate through foliage needs.
 //
 // A leg without an array says why in "canopy" / "building": "off" (layer
 // disabled), "too_long", "out_of_area" (an endpoint is not where this server
@@ -39,7 +42,8 @@ const (
 	clutterMaxBlocks  = 192 // canopy blocks one request may need: a 100 km leg crosses about 40
 	clutterMaxRegions = 8   // building regions one request may need
 	clutterStepM      = 10.0
-	clutterMaxSub     = 24 // checks per profile sample, at most
+	clutterMaxSub     = 24 // values per terrain sample interval, at most
+	clutterChecks     = 3  // positions checked per value: the canopy map's pixels are under 10 m
 	clutterWait       = 4 * time.Second
 	clutterPollAfterS = 2
 
@@ -57,9 +61,10 @@ type ClutterProfileResponse struct {
 	Legs []ClutterLeg `json:"legs"`
 }
 
-// ClutterLeg is one leg's clutter, sample for sample with its terrain.
+// ClutterLeg is one leg's clutter: Sub values per interval of its terrain.
 type ClutterLeg struct {
 	DistanceKm float64   `json:"distance_km"`
+	Sub        int       `json:"sub,omitempty"`
 	CanopyM    []float64 `json:"canopy_m,omitempty"`
 	BuildingM  []float64 `json:"building_m,omitempty"`
 	Canopy     string    `json:"canopy,omitempty"`   // why canopy_m is absent
@@ -99,8 +104,8 @@ func (s *Server) handleClutterProfile(w http.ResponseWriter, r *http.Request) {
 	s.clutter.serve(w, r, pts)
 }
 
-// clutterLegPlan is one leg's checks: fine holds the positions checked,
-// sub of them per terrain sample.
+// clutterLegPlan is one leg's checks: sub values per terrain sample
+// interval, and fine, the positions checked (clutterChecks per value).
 type clutterLegPlan struct {
 	res     ClutterLeg
 	samples int
@@ -110,10 +115,13 @@ type clutterLegPlan struct {
 	regions []buildingRegionKey
 }
 
-// span is the range of fine positions terrain sample i stands for: half a
-// sample spacing either side of it.
-func (l *clutterLegPlan) span(i int) (from, to int) {
-	return max(i*l.sub-l.sub/2, 0), min(i*l.sub+l.sub/2, len(l.fine)-1)
+// values is the length of the leg's arrays.
+func (l *clutterLegPlan) values() int { return (l.samples-1)*l.sub + 1 }
+
+// span is the range of fine positions value j stands for: half a value
+// spacing either side of it.
+func (l *clutterLegPlan) span(j int) (from, to int) {
+	return max(j*clutterChecks-clutterChecks/2, 0), min(j*clutterChecks+clutterChecks/2, len(l.fine)-1)
 }
 
 // plan decides what each leg needs and collects the distinct canopy blocks
@@ -141,7 +149,7 @@ func (c *clutterService) plan(pts []geoPoint) ([]clutterLegPlan, []canopyBlockKe
 		l.samples = len(legSamplePoints(a, b))
 		stepM := d * 1000 / float64(max(l.samples-1, 1))
 		l.sub = min(max(int(math.Ceil(stepM/clutterStepM)), 1), clutterMaxSub)
-		l.fine = greatCircleSamples(a, b, (l.samples-1)*l.sub+1)
+		l.fine = greatCircleSamples(a, b, (l.values()-1)*clutterChecks+1)
 
 		switch {
 		case c.canopy == nil:
@@ -295,6 +303,9 @@ func (c *clutterService) serve(w http.ResponseWriter, r *http.Request, pts []geo
 				l.res.BuildingM = l.tallest(built.HeightAt, 10)
 			}
 		}
+		if l.res.CanopyM != nil || l.res.BuildingM != nil {
+			l.res.Sub = l.sub
+		}
 		if l.res.Canopy == clutterBusy || l.res.Building == clutterBusy {
 			cc = "no-store"
 		}
@@ -313,11 +324,11 @@ func clutterAnyIn[K comparable](keys []K, set map[K]bool) bool {
 	return false
 }
 
-// tallest is, for each terrain sample, the greatest height over the stretch
-// it stands for, rounded to 1/scale metres; -1 where no position of the
-// stretch has data.
+// tallest is, for each value of the leg, the greatest height over the
+// stretch it stands for, rounded to 1/scale metres; -1 where no position of
+// the stretch has data.
 func (l *clutterLegPlan) tallest(heightAt func(lat, lon float64) (float64, bool), scale float64) []float64 {
-	out := make([]float64, l.samples)
+	out := make([]float64, l.values())
 	for i := range out {
 		best := -1.0
 		from, to := l.span(i)

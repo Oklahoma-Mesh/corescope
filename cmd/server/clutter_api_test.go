@@ -109,8 +109,9 @@ var (
 )
 
 func TestClutterProfileFindsNarrowObstacles(t *testing.T) {
-	// A line of 14 m trees two pixels (19 m) wide crossing the path, and one
-	// 20 m building on it: both far narrower than the 47 m between samples.
+	// A line of 14 m trees two pixels wide crossing the path, and one 20 m
+	// building on it: both far narrower than the 47 m between terrain
+	// samples. Each must be found, and must stay narrow in the answer.
 	treeLon, buildingLon := -95.9950, -95.9800
 	treePx, _, _ := canopyPixel(clutterA.Lat, treeLon)
 	ct := newClutterTest(t, []geoPoint{clutterA, clutterB}, func(px, py int) byte {
@@ -122,36 +123,34 @@ func TestClutterProfileFindsNarrowObstacles(t *testing.T) {
 
 	leg := ct.legs(t, clutterA, clutterB)[0]
 	n := len(legSamplePoints(clutterA, clutterB))
-	if n != 64 || len(leg.CanopyM) != n || len(leg.BuildingM) != n || leg.Canopy != "" || leg.Building != "" {
-		t.Fatalf("%d terrain samples; canopy %d (%q), buildings %d (%q)", n, len(leg.CanopyM), leg.Canopy, len(leg.BuildingM), leg.Building)
+	// 47.6 m between terrain samples: 5 values per interval, 9.5 m apart.
+	vals := (n-1)*leg.Sub + 1
+	if n != 64 || leg.Sub != 5 || len(leg.CanopyM) != vals || len(leg.BuildingM) != vals || leg.Canopy != "" || leg.Building != "" {
+		t.Fatalf("%d terrain samples, sub %d; canopy %d (%q), buildings %d (%q)", n, leg.Sub, len(leg.CanopyM), leg.Canopy, len(leg.BuildingM), leg.Building)
 	}
 	at := func(lon float64) int {
-		return int(math.Round((lon - clutterA.Lon) / (clutterB.Lon - clutterA.Lon) * float64(n-1)))
+		return int(math.Round((lon - clutterA.Lon) / (clutterB.Lon - clutterA.Lon) * float64(vals-1)))
 	}
-	for i, v := range leg.CanopyM {
-		want := 0.0
-		if i == at(treeLon) {
-			want = 14
+	// found counts the values equal to want; each must lie within two
+	// values of where the obstacle is, and every other value must be 0.
+	found := func(name string, got []float64, want float64, lon float64) int {
+		hit := 0
+		for i, v := range got {
+			switch {
+			case v == want && i >= at(lon)-2 && i <= at(lon)+2:
+				hit++
+			case v != 0:
+				t.Errorf("%s[%d] = %v, want 0 (the obstacle is at %d)", name, i, v, at(lon))
+			}
 		}
-		// The line may straddle the boundary between two samples' stretches.
-		if v != want && !(v == 14 && (i == at(treeLon)-1 || i == at(treeLon)+1)) {
-			t.Errorf("canopy_m[%d] = %v, want %v", i, v, want)
-		}
+		return hit
 	}
-	if leg.CanopyM[at(treeLon)] != 14 {
-		t.Errorf("the tree line is missing: canopy_m[%d] = %v", at(treeLon), leg.CanopyM[at(treeLon)])
+	// About 15 m of trees and 20 m of building on values 9.5 m apart.
+	if hit := found("canopy_m", leg.CanopyM, 14, treeLon); hit < 1 || hit > 3 {
+		t.Errorf("the tree line fills %d values around %d, want 1 to 3", hit, at(treeLon))
 	}
-	hit := 0
-	for i, v := range leg.BuildingM {
-		switch {
-		case v == 22.5 && i >= at(buildingLon)-1 && i <= at(buildingLon)+1:
-			hit++
-		case v != 0:
-			t.Errorf("building_m[%d] = %v", i, v)
-		}
-	}
-	if hit == 0 {
-		t.Errorf("the building is missing around sample %d: %v", at(buildingLon), leg.BuildingM)
+	if hit := found("building_m", leg.BuildingM, 22.5, buildingLon); hit < 1 || hit > 4 {
+		t.Errorf("the building fills %d values around %d, want 1 to 4", hit, at(buildingLon))
 	}
 }
 
@@ -360,7 +359,7 @@ func TestClutterProfileWarmSpeed(t *testing.T) {
 			best = d
 		}
 	}
-	t.Logf("warm 30 km profile: %s (%d samples)", best, len(leg.CanopyM))
+	t.Logf("warm 30 km profile: %s (%d values, %d per terrain interval)", best, len(leg.CanopyM), leg.Sub)
 	if best > 50*time.Millisecond {
 		t.Errorf("a warm 30 km profile took %s, want under 50ms", best)
 	}

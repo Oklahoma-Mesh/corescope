@@ -1785,16 +1785,17 @@ endpoint returns `404`. The terrain endpoints do not change when it is on.
 ### Response `200`
 
 ```json
-{"legs":[{"distance_km":12.345,"canopy_m":[0,0,14,"... N values ..."],"building_m":[0,4.2,0,"... N values ..."]},{"distance_km":41.2,"canopy_m":["..."],"building":"too_long"}]}
+{"legs":[{"distance_km":12.345,"sub":9,"canopy_m":[0,0,14,"... values ..."],"building_m":[0,4.2,0,"... values ..."]},{"distance_km":41.2,"sub":9,"canopy_m":["..."],"building":"too_long"}]}
 ```
 
-`legs[i]` runs from point `i` to point `i+1`. `canopy_m` and `building_m` hold
-one value per sample of that leg's terrain profile, in the same order, so value
-`j` belongs on `elev_m[j]`: the tallest tree canopy, or building, in metres
-above ground anywhere along the stretch of path that sample stands for. The
-path is checked about every 10 m, so an obstacle narrower than the spacing of
-the terrain samples is still found. `-1` means there is no data for that
-stretch. It never means "nothing there".
+`legs[i]` runs from point `i` to point `i+1`. `canopy_m` and `building_m` are
+finer than that leg's terrain profile: `sub` values per interval between two
+terrain samples, evenly spaced from end to end. A leg whose `elev_m` has `n`
+samples has `(n-1)*sub+1` values, about 10 m apart, and value `j*sub` stands
+on `elev_m[j]`. Each value is the tallest tree canopy, or building, in metres
+above ground on the stretch of path it stands for, so a single tree or house
+keeps its own width instead of filling a 90 m terrain sample. `-1` means
+there is no data there. It never means "nothing there".
 
 A leg without an array names the reason in `canopy` or `building`:
 
